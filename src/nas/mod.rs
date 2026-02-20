@@ -1,0 +1,90 @@
+//! NAS connectivity and storage management module
+//! Supports SMB/CIFS, NFS, and network paths
+
+mod storage;
+mod connection;
+
+pub use storage::{StorageLocation, StorageType};
+pub use connection::{NasConnection, NasStatus, ConnectionConfig};
+
+use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+
+/// Configuration for a NAS storage target
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NasConfig {
+    /// Display name
+    pub name: String,
+    /// Storage type
+    pub storage_type: StorageType,
+    /// Host address or IP
+    pub host: String,
+    /// Share name (for SMB) or export path (for NFS)
+    pub share: String,
+    /// Username (optional)
+    pub username: Option<String>,
+    /// Password (stored encrypted in config)
+    #[serde(skip_serializing)]
+    pub password: Option<String>,
+    /// Mount point / local path
+    pub mount_point: PathBuf,
+    /// Auto-mount on startup
+    pub auto_mount: bool,
+    /// Default save directory on NAS
+    pub default_save_path: PathBuf,
+}
+
+impl Default for NasConfig {
+    fn default() -> Self {
+        Self {
+            name: "NAS Storage".to_string(),
+            storage_type: StorageType::Smb,
+            host: String::new(),
+            share: String::new(),
+            username: None,
+            password: None,
+            mount_point: PathBuf::new(),
+            auto_mount: false,
+            default_save_path: PathBuf::from("Downloads"),
+        }
+    }
+}
+
+impl NasConfig {
+    /// Get the full UNC/network path
+    pub fn network_path(&self) -> String {
+        match self.storage_type {
+            StorageType::Smb => format!("//{}/{}", self.host, self.share),
+            StorageType::Nfs => format!("{}:{}", self.host, self.share),
+            StorageType::Local => self.mount_point.display().to_string(),
+            StorageType::WebDav => format!("https://{}/{}", self.host, self.share),
+        }
+    }
+    
+    /// Get the full save path
+    pub fn full_save_path(&self) -> PathBuf {
+        self.mount_point.join(&self.default_save_path)
+    }
+    
+    /// Validate the configuration
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.is_empty() {
+            return Err("Name cannot be empty".to_string());
+        }
+        
+        if self.storage_type != StorageType::Local {
+            if self.host.is_empty() {
+                return Err("Host address is required".to_string());
+            }
+            if self.share.is_empty() {
+                return Err("Share name is required".to_string());
+            }
+        }
+        
+        if self.mount_point.as_os_str().is_empty() {
+            return Err("Mount point is required".to_string());
+        }
+        
+        Ok(())
+    }
+}

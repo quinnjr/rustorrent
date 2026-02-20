@@ -1,0 +1,25 @@
+[Unit]
+Description=Rustorrent RSS Feed Monitor
+Documentation=https://github.com/jquinn/rustorrent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/rustorrent-rss
+Restart=on-failure
+RestartSec=30
+
+# Logging
+Environment=RUST_LOG=rustorrent_rss=info
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/rustorrent-rss
+ReadWritePaths=%h/.config/rustorrent-rss
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

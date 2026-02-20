@@ -1,0 +1,56 @@
+# Maintainer: Joseph R. Quinn <quinn.josephr@protonmail.com>
+pkgname=rustorrent-rss-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="RSS feed monitor that auto-downloads torrents into Rustorrent with category assignment"
+arch=('x86_64' 'aarch64')
+url="https://github.com/jquinn/rustorrent"
+license=('MIT')
+depends=('gcc-libs' 'openssl')
+makedepends=('git' 'cargo' 'rust')
+provides=('rustorrent-rss')
+conflicts=('rustorrent-rss')
+source=("git+${url}.git"
+        "rustorrent-rss.service")
+sha256sums=('SKIP'
+            'SKIP')
+
+pkgver() {
+    cd "$srcdir/rustorrent"
+    printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+    cd "$srcdir/rustorrent"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$CARCH-unknown-linux-gnu"
+}
+
+build() {
+    cd "$srcdir/rustorrent"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --release --locked -p rustorrent-rss
+}
+
+check() {
+    cd "$srcdir/rustorrent"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo test --release --locked -p rustorrent-rss
+}
+
+package() {
+    cd "$srcdir/rustorrent"
+
+    # Binary
+    install -Dm755 "target/release/rustorrent-rss" \
+        "$pkgdir/usr/bin/rustorrent-rss"
+
+    # Systemd user service
+    install -Dm644 "$srcdir/rustorrent-rss.service" \
+        "$pkgdir/usr/lib/systemd/user/rustorrent-rss.service"
+
+    # License
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

@@ -1,0 +1,47 @@
+[package]
+name = "rustorrent-rss"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "RSS feed monitor that auto-downloads torrents into Rustorrent with category assignment"
+authors = ["Joseph R. Quinn <quinn.josephr@protonmail.com>"]
+license = "MIT"
+
+[[bin]]
+name = "rustorrent-rss"
+path = "src/main.rs"
+
+[dependencies]
+# RSS/Atom parsing
+rss = "2"
+
+# HTTP client for feeds + API
+reqwest = { version = "0.12", features = ["json", "multipart", "stream", "cookies"] }
+
+# Async runtime
+tokio = { version = "1.42", features = ["macros", "rt-multi-thread", "time", "signal", "fs"] }
+
+# Config
+toml = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Regex for search patterns
+regex = "1"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Error handling
+thiserror = "2.0"
+anyhow = "1.0"
+
+# Time
+chrono = { version = "0.4", features = ["serde"] }
+
+# XDG directory paths
+dirs = "6"
+
+[dev-dependencies]
+tempfile = "3.15"

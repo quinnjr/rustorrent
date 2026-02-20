@@ -1,0 +1,11 @@
+target/
+data/
+*.redb
+.git/
+.gitignore
+.cursor/
+pkg/
+*.md
+LICENSE
+assets/node_modules/
+assets/dist/

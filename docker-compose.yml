@@ -1,0 +1,44 @@
+version: "3"
+
+services:
+  rustorrent:
+    build: .
+    image: rustorrent:latest
+    container_name: rustorrent
+    restart: unless-stopped
+    volumes:
+      - data:/var/lib/rustorrent
+      - ${DOWNLOAD_DIR:-./downloads}:/downloads
+      - ${QB_BT_BACKUP:-/dev/null}:/bt_backup:ro
+    environment:
+      - RUSTORRENT_DATA=/var/lib/rustorrent
+      - RUSTORRENT_RSS_CONFIG=/var/lib/rustorrent/rss-config.toml
+      - RUSTORRENT_PORT=8085
+      - RUSTORRENT_INCOMPLETE_DIR=/downloads/incomplete
+      - RUSTORRENT_ADMIN_PASSWORD=${RUSTORRENT_ADMIN_PASSWORD:-}
+      - RUSTORRENT_BT_BACKUP=/bt_backup
+      - RUST_LOG=rustorrent=info,tower_http=info
+    # Host networking for mDNS peer discovery on the LAN and direct port binding
+    network_mode: host
+
+  rustorrent-rss:
+    image: rustorrent:latest
+    container_name: rustorrent-rss
+    restart: unless-stopped
+    entrypoint: ["tini", "--"]
+    command: ["rustorrent-rss", "-c", "/var/lib/rustorrent/rss-config.toml"]
+    volumes:
+      - data:/var/lib/rustorrent:ro
+      - rss-state:/var/lib/rustorrent-rss
+    environment:
+      - RUST_LOG=rustorrent_rss=info
+      - XDG_DATA_HOME=/var/lib/rustorrent-rss
+      - RUSTORRENT_ADMIN_PASSWORD=${RUSTORRENT_ADMIN_PASSWORD:-}
+    depends_on:
+      - rustorrent
+    # Host networking so localhost:8085 reaches the main container
+    network_mode: host
+
+volumes:
+  data:
+  rss-state:

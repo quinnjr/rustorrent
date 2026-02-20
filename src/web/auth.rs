@@ -1,0 +1,215 @@
+//! JWT cookie-based authentication middleware.
+//!
+//! When `RUSTORRENT_ADMIN_PASSWORD` is set, all routes (except the login
+//! endpoints) require a valid JWT in a cookie.  The JWT is signed with
+//! an HS256 key that is persisted to `<data_dir>/jwt_secret.key` so
+//! that tokens survive server restarts.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::{
+    body::Body,
+    extract::State,
+    http::{Request, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use jsonwebtoken::{
+    decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation,
+};
+use serde::{Deserialize, Serialize};
+
+/// JWT claims embedded in every token.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Claims {
+    /// Subject (always "admin" for now).
+    pub sub: String,
+    /// Issued-at (Unix timestamp).
+    pub iat: u64,
+    /// Expiration (Unix timestamp).
+    pub exp: u64,
+}
+
+/// How long a JWT is valid, in seconds.  Default: 30 days.
+const TOKEN_LIFETIME_SECS: u64 = 60 * 60 * 24 * 30;
+
+/// Cookie name for the JWT.
+pub const SESSION_COOKIE: &str = "rustorrent_token";
+
+/// Shared authentication state.
+#[derive(Clone)]
+pub struct AuthState {
+    /// `None` means auth is disabled (no password configured).
+    inner: Option<Arc<AuthInner>>,
+}
+
+struct AuthInner {
+    /// The admin password (plaintext, from env var).
+    password: String,
+    /// HS256 signing key (persisted to disk).
+    encoding_key: EncodingKey,
+    /// HS256 validation key.
+    decoding_key: DecodingKey,
+}
+
+impl AuthState {
+    /// Create a new auth state.  Pass `None` to disable authentication.
+    ///
+    /// `secret_path` is the file where the HS256 key is stored/loaded.
+    /// If the file doesn't exist, a new random 32-byte key is generated
+    /// and persisted.
+    pub fn new(password: Option<String>, secret_path: PathBuf) -> Self {
+        let inner = password.map(|pw| {
+            let secret = load_or_create_secret(&secret_path);
+            Arc::new(AuthInner {
+                password: pw,
+                encoding_key: EncodingKey::from_secret(&secret),
+                decoding_key: DecodingKey::from_secret(&secret),
+            })
+        });
+        Self { inner }
+    }
+
+    /// Whether authentication is enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    /// Validate a password and return a signed JWT on success.
+    pub fn login(&self, password: &str) -> Option<String> {
+        let inner = self.inner.as_ref()?;
+        if constant_time_eq(password.as_bytes(), inner.password.as_bytes()) {
+            Some(self.issue_token())
+        } else {
+            None
+        }
+    }
+
+    /// Check whether a JWT is valid (signature + expiration).
+    pub fn validate_token(&self, token: &str) -> bool {
+        let Some(inner) = &self.inner else { return true };
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.set_required_spec_claims(&["exp", "sub", "iat"]);
+        validation.sub = Some("admin".to_string());
+        decode::<Claims>(token, &inner.decoding_key, &validation).is_ok()
+    }
+
+    /// Issue a new JWT with standard claims.
+    fn issue_token(&self) -> String {
+        let inner = self.inner.as_ref().expect("auth enabled");
+        let now = now_unix();
+        let claims = Claims {
+            sub: "admin".to_string(),
+            iat: now,
+            exp: now + TOKEN_LIFETIME_SECS,
+        };
+        encode(&Header::default(), &claims, &inner.encoding_key)
+            .expect("JWT encoding should never fail")
+    }
+}
+
+/// Load the HS256 secret from `path`, or generate + persist a new one.
+fn load_or_create_secret(path: &PathBuf) -> Vec<u8> {
+    if let Ok(data) = std::fs::read(path) {
+        if data.len() >= 32 {
+            tracing::debug!("Loaded JWT secret from {}", path.display());
+            return data;
+        }
+        tracing::warn!(
+            "JWT secret file {} is too short ({} bytes), regenerating",
+            path.display(),
+            data.len()
+        );
+    }
+
+    // Generate a new 32-byte random secret.
+    let mut secret = vec![0u8; 32];
+    for b in &mut secret {
+        *b = rand::random();
+    }
+
+    // Persist it.
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::write(path, &secret) {
+        Ok(()) => tracing::info!("Generated new JWT secret at {}", path.display()),
+        Err(e) => tracing::warn!(
+            "Failed to persist JWT secret to {} (tokens will not survive restart): {}",
+            path.display(),
+            e
+        ),
+    }
+
+    secret
+}
+
+/// Current Unix timestamp in seconds.
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock before UNIX epoch")
+        .as_secs()
+}
+
+/// Constant-time byte comparison to avoid timing attacks on password checks.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Axum middleware that enforces authentication.
+///
+/// Unauthenticated requests to anything other than the login endpoints
+/// receive a `401 Unauthorized`.  The login page itself (`/login`,
+/// `/api/login`) is always accessible.
+pub async fn require_auth(
+    State(auth): State<AuthState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    // If auth is disabled, pass through.
+    if !auth.is_enabled() {
+        return next.run(req).await;
+    }
+
+    let path = req.uri().path();
+
+    // Always allow login endpoints.
+    if path == "/login" || path == "/api/login" {
+        return next.run(req).await;
+    }
+
+    // Check for a valid JWT cookie.
+    if let Some(cookie_header) = req.headers().get(header::COOKIE) {
+        if let Ok(cookies) = cookie_header.to_str() {
+            for part in cookies.split(';') {
+                let part = part.trim();
+                if let Some(value) = part.strip_prefix(&format!("{}=", SESSION_COOKIE)) {
+                    if auth.validate_token(value) {
+                        return next.run(req).await;
+                    }
+                }
+            }
+        }
+    }
+
+    // Not authenticated.  API calls get 401 JSON; browser requests
+    // get redirected to the login page.
+    if path.starts_with("/api/") || path == "/ws" {
+        (StatusCode::UNAUTHORIZED, "Authentication required").into_response()
+    } else {
+        Response::builder()
+            .status(StatusCode::SEE_OTHER)
+            .header(header::LOCATION, "/login")
+            .body(Body::empty())
+            .unwrap()
+    }
+}

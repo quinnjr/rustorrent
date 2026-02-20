@@ -1,0 +1,6 @@
+/target
+/data
+*.redb# Asset build artifacts (generated from TS sources)
+assets/node_modules/
+assets/dist/
+assets/index.html

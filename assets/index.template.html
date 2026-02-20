@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="en" class="h-full">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Rustorrent</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" integrity="sha512-DTOQO9RWCH3ppGqcWaEA1BIZOC6xxalwEsw9c2QQeAIftl+Vegovlnee1c9QX4TctnWMn13TZye+giMm8e2LwA==" crossorigin="anonymous" referrerpolicy="no-referrer" />
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        surface: { 900: '#0f1117', 800: '#181a24', 700: '#232636', 600: '#2e3247' },
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        @keyframes pulse-slow { 0%, 100% { opacity: 1; } 50% { opacity: .6; } }
+        .animate-pulse-slow { animation: pulse-slow 2s ease-in-out infinite; }
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: #374151; border-radius: 3px; }
+        ::-webkit-scrollbar-thumb:hover { background: #4b5563; }
+        .torrent-row:hover { background: rgba(59,130,246,0.06); }
+        .torrent-row.selected { background: rgba(59,130,246,0.12); border-left: 3px solid #3b82f6; }
+    </style>
+</head>
+<body class="h-full bg-surface-900 text-gray-100 dark overflow-hidden">
+    <div id="app" class="h-full flex flex-col">
+        <!-- Header -->
+        <header class="bg-surface-800 border-b border-gray-700/50 px-4 py-2.5 flex items-center gap-4 shrink-0">
+            <div class="flex items-center gap-2">
+                <div class="w-7 h-7 bg-blue-600 rounded-lg flex items-center justify-center text-sm"><i class="fa-solid fa-bolt"></i></div>
+                <h1 class="text-base font-semibold tracking-tight">Rustorrent</h1>
+            </div>
+            <!-- Toolbar -->
+            <div class="flex items-center gap-2 ml-4">
+                <button data-action="show-modal" data-modal="addModal" class="bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium px-3 py-1.5 rounded-md transition"><i class="fa-solid fa-plus mr-1.5"></i>Add Torrent</button>
+                <button data-action="show-modal" data-modal="importModal" class="bg-surface-600 hover:bg-surface-700 text-gray-200 text-xs font-medium px-3 py-1.5 rounded-md border border-gray-600/50 transition"><i class="fa-solid fa-file-import mr-1.5"></i>Import qBittorrent</button>
+            </div>
+            <div class="flex-1"></div>
+            <!-- Global Stats -->
+            <div class="flex items-center gap-4 text-xs">
+                <span class="flex items-center gap-1.5"><i class="fa-solid fa-arrow-down text-green-400 text-[10px]"></i><span id="globalDown" class="font-mono text-green-400">0 B/s</span></span>
+                <span class="flex items-center gap-1.5"><i class="fa-solid fa-arrow-up text-purple-400 text-[10px]"></i><span id="globalUp" class="font-mono text-purple-400">0 B/s</span></span>
+                <span class="text-gray-500">|</span>
+                <span class="text-gray-400"><i class="fa-solid fa-circle-play text-[10px] mr-1 opacity-60"></i><span id="activeTorrents">0</span> active</span>
+                <span class="text-gray-400"><i class="fa-solid fa-users text-[10px] mr-1 opacity-60"></i><span id="totalPeers">0</span> peers</span>
+            </div>
+            <!-- RSS & Settings & Auth -->
+            <button data-action="show-modal" data-modal="rssModal" class="text-gray-400 hover:text-gray-200 p-1.5 rounded transition" title="RSS Feeds">
+                <i class="fa-solid fa-rss"></i>
+            </button>
+            <button data-action="show-modal" data-modal="settingsModal" class="text-gray-400 hover:text-gray-200 p-1.5 rounded transition" title="Settings">
+                <i class="fa-solid fa-gear"></i>
+            </button>
+            <a href="/logout" class="text-gray-400 hover:text-gray-200 p-1.5 rounded transition" title="Sign Out" id="logoutBtn" style="display:none">
+                <i class="fa-solid fa-right-from-bracket"></i>
+            </a>
+        </header>
+
+        <!-- Main Content -->
+        <div class="flex flex-1 overflow-hidden">
+            <!-- Sidebar -->
+            <aside class="w-52 bg-surface-800 border-r border-gray-700/50 flex flex-col shrink-0 overflow-y-auto">
+                <!-- Status Filters -->
+                <div class="p-3">
+                    <h3 class="text-[10px] font-semibold uppercase tracking-wider text-gray-500 mb-2">Status</h3>
+                    <nav id="filterNav" class="space-y-0.5">
+                        <a href="#" data-filter="all" class="filter-item active flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md bg-blue-600/10 text-blue-400">
+                            <i class="fa-solid fa-list w-4 text-center text-[10px]"></i><span class="flex-1">All Torrents</span><span id="countAll" class="tabular-nums text-[10px] bg-surface-600 px-1.5 py-0.5 rounded-full">0</span>
+                        </a>
+                        <a href="#" data-filter="Downloading" class="filter-item flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md text-gray-400 hover:bg-surface-700 hover:text-gray-200 transition">
+                            <i class="fa-solid fa-arrow-down w-4 text-center text-[10px] text-blue-400"></i><span class="flex-1">Downloading</span><span id="countDownloading" class="tabular-nums text-[10px] text-gray-600">0</span>
+                        </a>
+                        <a href="#" data-filter="Seeding" class="filter-item flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md text-gray-400 hover:bg-surface-700 hover:text-gray-200 transition">
+                            <i class="fa-solid fa-arrow-up w-4 text-center text-[10px] text-green-400"></i><span class="flex-1">Seeding</span><span id="countSeeding" class="tabular-nums text-[10px] text-gray-600">0</span>
+                        </a>
+                        <a href="#" data-filter="Completed" class="filter-item flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md text-gray-400 hover:bg-surface-700 hover:text-gray-200 transition">
+                            <i class="fa-solid fa-circle-check w-4 text-center text-[10px] text-green-400"></i><span class="flex-1">Completed</span><span id="countCompleted" class="tabular-nums text-[10px] text-gray-600">0</span>
+                        </a>
+                        <a href="#" data-filter="Paused" class="filter-item flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md text-gray-400 hover:bg-surface-700 hover:text-gray-200 transition">
+                            <i class="fa-solid fa-pause w-4 text-center text-[10px] text-amber-400"></i><span class="flex-1">Paused</span><span id="countPaused" class="tabular-nums text-[10px] text-gray-600">0</span>
+                        </a>
+                        <a href="#" data-filter="Error" class="filter-item flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md text-gray-400 hover:bg-surface-700 hover:text-gray-200 transition">
+                            <i class="fa-solid fa-triangle-exclamation w-4 text-center text-[10px] text-red-400"></i><span class="flex-1">Error</span><span id="countError" class="tabular-nums text-[10px] text-gray-600">0</span>
+                        </a>
+                    </nav>
+                </div>
+                <hr class="border-gray-700/50 mx-3">
+                <!-- Categories -->
+                <div class="p-3 flex-1">
+                    <h3 class="text-[10px] font-semibold uppercase tracking-wider text-gray-500 mb-2"><i class="fa-solid fa-tags mr-1"></i>Categories</h3>
+                    <div id="categoryList" class="space-y-0.5">
+                        <p class="text-xs text-gray-600 px-2.5 py-1">No categories</p>
+                    </div>
+                </div>
+            </aside>
+
+            <!-- Main Panel -->
+            <main class="flex-1 flex flex-col overflow-hidden">
+                <!-- Search Bar -->
+                <div class="px-4 py-2 bg-surface-800/50 border-b border-gray-700/30 flex items-center gap-3 shrink-0">
+                    <div class="relative flex-1 max-w-md">
+                        <i class="fa-solid fa-magnifying-glass text-gray-500 absolute left-2.5 top-1/2 -translate-y-1/2 text-[10px]"></i>
+                        <input id="searchInput" type="text" placeholder="Search torrents..." class="w-full bg-surface-700 border border-gray-600/40 rounded-md pl-8 pr-3 py-1.5 text-xs text-gray-200 placeholder-gray-500 focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition">
+                    </div>
+                    <!-- Bulk actions -->
+                    <div class="flex items-center gap-1 ml-auto">
+                        <button data-action="bulk" data-bulk="start" title="Start All" class="p-1.5 text-gray-500 hover:text-green-400 rounded transition"><i class="fa-solid fa-play text-xs"></i></button>
+                        <button data-action="bulk" data-bulk="pause" title="Pause All" class="p-1.5 text-gray-500 hover:text-amber-400 rounded transition"><i class="fa-solid fa-pause text-xs"></i></button>
+                    </div>
+                </div>
+
+                <!-- Torrent Table -->
+                <div class="flex-1 overflow-y-auto">
+                    <table class="w-full text-xs">
+                        <thead class="sticky top-0 bg-surface-800 z-10">
+                            <tr class="border-b border-gray-700/50" id="sortHeader">
+                                <th data-sort="name" class="text-left px-4 py-2 font-medium text-gray-400 w-[40%] cursor-pointer select-none hover:text-gray-200 transition">Name <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="total_size" class="text-right px-3 py-2 font-medium text-gray-400 w-20 cursor-pointer select-none hover:text-gray-200 transition">Size <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="progress" class="text-left px-3 py-2 font-medium text-gray-400 w-36 cursor-pointer select-none hover:text-gray-200 transition">Progress <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="status" class="text-center px-3 py-2 font-medium text-gray-400 w-24 cursor-pointer select-none hover:text-gray-200 transition">Status <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="seeds" class="text-center px-3 py-2 font-medium text-gray-400 w-14 cursor-pointer select-none hover:text-gray-200 transition">Seeds <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="peers" class="text-center px-3 py-2 font-medium text-gray-400 w-14 cursor-pointer select-none hover:text-gray-200 transition">Peers <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="download_speed" class="text-right px-3 py-2 font-medium text-gray-400 w-20 cursor-pointer select-none hover:text-gray-200 transition">Down <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="upload_speed" class="text-right px-3 py-2 font-medium text-gray-400 w-20 cursor-pointer select-none hover:text-gray-200 transition">Up <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="ratio" class="text-right px-3 py-2 font-medium text-gray-400 w-14 cursor-pointer select-none hover:text-gray-200 transition">Ratio <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="eta" class="text-right px-3 py-2 font-medium text-gray-400 w-16 cursor-pointer select-none hover:text-gray-200 transition">ETA <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th class="px-3 py-2 w-16"></th>
+                            </tr>
+                        </thead>
+                        <tbody id="torrentList" class="divide-y divide-gray-700/30">
+                            <tr><td colspan="11" class="text-center py-16 text-gray-600">
+                                <div class="flex flex-col items-center gap-3">
+                                    <i class="fa-solid fa-cloud-arrow-up text-4xl text-gray-700"></i>
+                                    <p>No torrents yet</p>
+                                    <p class="text-gray-700 text-[10px]">Add a torrent or import from qBittorrent to get started</p>
+                                </div>
+                            </td></tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <!-- Detail Panel -->
+                <div id="detailPanel" class="hidden border-t border-gray-700/50 bg-surface-800 shrink-0" style="height:220px">
+                    <div class="flex items-center border-b border-gray-700/30 px-4">
+                        <div id="detailTabs" class="flex gap-0 text-xs">
+                            <button data-tab="general" class="detail-tab px-3 py-2 text-blue-400 border-b-2 border-blue-400 font-medium"><i class="fa-solid fa-circle-info mr-1.5"></i>General</button>
+                            <button data-tab="files" class="detail-tab px-3 py-2 text-gray-500 hover:text-gray-300 border-b-2 border-transparent transition"><i class="fa-regular fa-file mr-1.5"></i>Files</button>
+                            <button data-tab="trackers" class="detail-tab px-3 py-2 text-gray-500 hover:text-gray-300 border-b-2 border-transparent transition"><i class="fa-solid fa-server mr-1.5"></i>Trackers</button>
+                        </div>
+                        <div class="flex-1"></div>
+                        <button data-action="close-detail" class="text-gray-500 hover:text-gray-300 p-1 rounded transition"><i class="fa-solid fa-xmark"></i></button>
+                    </div>
+                    <div id="detailContent" class="p-4 overflow-y-auto" style="height:calc(100% - 36px)">
+                        <div id="tabGeneral" class="grid grid-cols-3 gap-x-8 gap-y-2 text-xs">
+                            <div><span class="text-gray-500">Name:</span> <span id="detName" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Info Hash:</span> <span id="detHash" class="text-gray-200 ml-1 font-mono text-[10px]">—</span></div>
+                            <div><span class="text-gray-500">Source:</span> <span id="detSource" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Save Path:</span> <span id="detPath" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Total Size:</span> <span id="detSize" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Added:</span> <span id="detAdded" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Downloaded:</span> <span id="detDownloaded" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Uploaded:</span> <span id="detUploaded" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Ratio:</span> <span id="detRatio" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Category:</span> <span id="detCategory" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Tags:</span> <span id="detTags" class="text-gray-200 ml-1">—</span></div>
+                            <div class="col-span-3 mt-2 flex gap-2">
+                                <button data-action="edit-selected" class="px-3 py-1 text-[11px] font-medium bg-amber-600/20 text-amber-400 hover:bg-amber-600/40 rounded transition"><i class="fa-solid fa-pen-to-square mr-1"></i>Edit</button>
+                                <button data-action="verify-selected" class="px-3 py-1 text-[11px] font-medium bg-blue-600/20 text-blue-400 hover:bg-blue-600/40 rounded transition"><i class="fa-solid fa-magnifying-glass-chart mr-1"></i>Verify &amp; Seed</button>
+                                <button data-action="recheck-selected" class="px-3 py-1 text-[11px] font-medium bg-gray-600/20 text-gray-400 hover:bg-gray-600/40 rounded transition"><i class="fa-solid fa-rotate mr-1"></i>Quick Recheck</button>
+                            </div>
+                        </div>
+                        <div id="tabFiles" class="hidden text-xs text-gray-400">File information not available for this torrent.</div>
+                        <div id="tabTrackers" class="hidden text-xs text-gray-400">Tracker information not available for this torrent.</div>
+                    </div>
+                </div>
+            </main>
+        </div>
+    </div>
+
+    <!-- Add Torrent Modal -->
+    <div id="addModal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+        <div class="bg-surface-800 border border-gray-700/50 rounded-xl shadow-2xl w-full max-w-md mx-4">
+            <div class="flex items-center justify-between px-5 py-3.5 border-b border-gray-700/50">
+                <h2 class="text-sm font-semibold"><i class="fa-solid fa-plus-circle mr-2 text-blue-400"></i>Add Torrent</h2>
+                <button data-action="close-modal" data-modal="addModal" class="text-gray-500 hover:text-gray-300 transition"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <form id="addForm" data-submit="add-torrent" class="p-5 space-y-4">
+                <div>
+                    <label class="block text-xs text-gray-400 mb-1.5">Torrent File</label>
+                    <input type="file" id="torrentFile" accept=".torrent" class="block w-full text-xs text-gray-400 file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-medium file:bg-surface-600 file:text-gray-200 hover:file:bg-surface-700 file:cursor-pointer file:transition">
+                </div>
+                <div class="flex items-center gap-3"><hr class="flex-1 border-gray-700/50"><span class="text-[10px] text-gray-600 uppercase">or</span><hr class="flex-1 border-gray-700/50"></div>
+                <div>
+                    <label class="block text-xs text-gray-400 mb-1.5">Magnet Link</label>
+                    <input type="text" id="magnetInput" placeholder="magnet:?xt=urn:btih:..." class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-2 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500/50 transition">
+                </div>
+                <div>
+                    <label class="block text-xs text-gray-400 mb-1.5">Category (optional)</label>
+                    <select id="addCategory" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-2 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition">
+                        <option value="">None</option>
+                        <option value="__new__">+ New category...</option>
+                    </select>
+                    <input type="text" id="addNewCategory" placeholder="Enter new category name" class="hidden w-full mt-1.5 bg-surface-700 border border-gray-600/40 rounded-md px-3 py-2 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500/50 transition">
+                </div>
+                <div>
+                    <label class="block text-xs text-gray-400 mb-1.5">Save Path (optional)</label>
+                    <input type="text" id="savePath" placeholder="Default save location" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-2 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500/50 transition">
+                </div>
+                <div class="flex justify-end gap-2 pt-2">
+                    <button type="button" data-action="close-modal" data-modal="addModal" class="px-4 py-1.5 text-xs text-gray-400 hover:text-gray-200 rounded-md border border-gray-600/50 hover:bg-surface-700 transition">Cancel</button>
+                    <button type="submit" class="px-4 py-1.5 text-xs text-white bg-blue-600 hover:bg-blue-500 rounded-md font-medium transition"><i class="fa-solid fa-plus mr-1.5"></i>Add Torrent</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Import qBittorrent Modal -->
+    <div id="importModal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+        <div class="bg-surface-800 border border-gray-700/50 rounded-xl shadow-2xl w-full max-w-md mx-4">
+            <div class="flex items-center justify-between px-5 py-3.5 border-b border-gray-700/50">
+                <h2 class="text-sm font-semibold"><i class="fa-solid fa-file-import mr-2 text-blue-400"></i>Import from qBittorrent</h2>
+                <button data-action="close-modal" data-modal="importModal" class="text-gray-500 hover:text-gray-300 transition"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <div class="p-5 space-y-4">
+                <p class="text-xs text-gray-400">Import torrents and their configuration from an existing qBittorrent installation.</p>
+                <div>
+                    <label class="block text-xs text-gray-400 mb-1.5">qBittorrent Data Path</label>
+                    <input type="text" id="qbtPath" placeholder="Auto-detect (leave empty)" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-2 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500/50 transition">
+                    <p class="text-[10px] text-gray-600 mt-1">Linux: ~/.local/share/qBittorrent &bull; macOS: ~/Library/Application Support/qBittorrent</p>
+                </div>
+                <div id="importResult" class="hidden text-xs p-3 rounded-md"></div>
+                <div class="flex justify-end gap-2 pt-2">
+                    <button data-action="close-modal" data-modal="importModal" class="px-4 py-1.5 text-xs text-gray-400 hover:text-gray-200 rounded-md border border-gray-600/50 hover:bg-surface-700 transition">Cancel</button>
+                    <button data-action="import" id="importBtn" class="px-4 py-1.5 text-xs text-white bg-blue-600 hover:bg-blue-500 rounded-md font-medium transition"><i class="fa-solid fa-file-import mr-1.5"></i>Import</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Settings Modal -->
+    <div id="settingsModal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+        <div class="bg-surface-800 border border-gray-700/50 rounded-xl shadow-2xl w-full max-w-lg mx-4">
+            <div class="flex items-center justify-between px-5 py-3.5 border-b border-gray-700/50">
+                <h2 class="text-sm font-semibold"><i class="fa-solid fa-gear mr-2 text-blue-400"></i>Settings</h2>
+                <button data-action="close-modal" data-modal="settingsModal" class="text-gray-500 hover:text-gray-300 transition"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <form id="settingsForm" data-submit="save-settings" class="p-5 space-y-4 max-h-[70vh] overflow-y-auto">
+                <fieldset>
+                    <legend class="text-[10px] font-semibold uppercase tracking-wider text-gray-500 mb-3"><i class="fa-solid fa-network-wired mr-1"></i>Web Server</legend>
+                    <div class="grid grid-cols-2 gap-3">
+                        <div><label class="block text-xs text-gray-400 mb-1">Bind Address</label><input type="text" id="cfgBindAddr" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition"></div>
+                        <div><label class="block text-xs text-gray-400 mb-1">Port</label><input type="number" id="cfgPort" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition"></div>
+                    </div>
+                </fieldset>
+                <fieldset>
+                    <legend class="text-[10px] font-semibold uppercase tracking-wider text-gray-500 mb-3"><i class="fa-solid fa-download mr-1"></i>Downloads</legend>
+                    <div class="space-y-3">
+                        <div><label class="block text-xs text-gray-400 mb-1">Default Save Path</label><input type="text" id="cfgSavePath" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition"></div>
+                        <div><label class="block text-xs text-gray-400 mb-1">Incomplete Downloads Path <span class="text-gray-600">(blank = download directly to save path)</span></label><input type="text" id="cfgIncompletePath" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition" placeholder="/mnt/nas/Downloads/incomplete"></div>
+                        <div class="grid grid-cols-2 gap-3">
+                            <div><label class="block text-xs text-gray-400 mb-1">Max Concurrent Downloads</label><input type="number" id="cfgMaxDl" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition"></div>
+                            <div><label class="block text-xs text-gray-400 mb-1">Max Peers Per Torrent</label><input type="number" id="cfgMaxPeers" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition"></div>
+                        </div>
+                        <div class="grid grid-cols-2 gap-3">
+                            <div><label class="block text-xs text-gray-400 mb-1">Download Limit (B/s, 0=unlimited)</label><input type="number" id="cfgDlLimit" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition"></div>
+                            <div><label class="block text-xs text-gray-400 mb-1">Upload Limit (B/s, 0=unlimited)</label><input type="number" id="cfgUlLimit" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition"></div>
+                        </div>
+                        <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer"><input type="checkbox" id="cfgAutoStart" class="rounded border-gray-600 bg-surface-700 text-blue-600 focus:ring-blue-500/20"> Auto-start new downloads</label>
+                        <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer"><input type="checkbox" id="cfgDht" class="rounded border-gray-600 bg-surface-700 text-blue-600 focus:ring-blue-500/20"> Enable DHT</label>
+                        <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer"><input type="checkbox" id="cfgPex" class="rounded border-gray-600 bg-surface-700 text-blue-600 focus:ring-blue-500/20"> Enable Peer Exchange</label>
+                    </div>
+                </fieldset>
+                <fieldset>
+                    <legend class="text-[10px] font-semibold uppercase tracking-wider text-gray-500 mb-3"><i class="fa-solid fa-arrow-up-from-bracket mr-1"></i>Seeding</legend>
+                    <div class="space-y-2">
+                        <div><label class="block text-xs text-gray-400 mb-1">Seed Ratio Limit <span class="text-gray-600">(0 = seed forever)</span></label><input type="number" id="cfgSeedRatio" step="0.1" min="0" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition" placeholder="e.g. 1.5"></div>
+                        <p class="text-[10px] text-gray-600">Stop seeding a torrent once its share ratio (uploaded / downloaded) reaches this value. For example, 2.0 means stop after uploading 2x the download size.</p>
+                    </div>
+                </fieldset>
+                <div class="flex justify-end gap-2 pt-2">
+                    <button type="button" data-action="close-modal" data-modal="settingsModal" class="px-4 py-1.5 text-xs text-gray-400 rounded-md border border-gray-600/50 hover:bg-surface-700 transition">Cancel</button>
+                    <button type="submit" class="px-4 py-1.5 text-xs text-white bg-blue-600 hover:bg-blue-500 rounded-md font-medium transition"><i class="fa-solid fa-floppy-disk mr-1.5"></i>Save Settings</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- RSS Feeds Modal -->
+    <div id="rssModal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+        <div class="bg-surface-800 border border-gray-700/50 rounded-xl shadow-2xl w-full max-w-2xl mx-4">
+            <div class="flex items-center justify-between px-5 py-3.5 border-b border-gray-700/50">
+                <h2 class="text-sm font-semibold"><i class="fa-solid fa-rss mr-2 text-orange-400"></i>RSS Feed Scanner</h2>
+                <button data-action="close-modal" data-modal="rssModal" class="text-gray-500 hover:text-gray-300 transition"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <div class="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
+                <!-- Global RSS Settings -->
+                <fieldset>
+                    <legend class="text-[10px] font-semibold uppercase tracking-wider text-gray-500 mb-3"><i class="fa-solid fa-clock mr-1"></i>Scanner Settings</legend>
+                    <div class="flex items-end gap-3">
+                        <div class="flex-1">
+                            <label class="block text-xs text-gray-400 mb-1">Poll Interval (seconds)</label>
+                            <input type="number" id="rssPollInterval" min="30" step="30" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition" placeholder="300">
+                        </div>
+                        <button data-action="rss-save-settings" class="px-3 py-1.5 text-xs text-white bg-blue-600 hover:bg-blue-500 rounded-md font-medium transition shrink-0"><i class="fa-solid fa-floppy-disk mr-1.5"></i>Save</button>
+                    </div>
+                    <p id="rssConfigPathInfo" class="text-[10px] text-gray-600 mt-1.5"></p>
+                </fieldset>
+
+                <hr class="border-gray-700/50">
+
+                <!-- Feed List -->
+                <div>
+                    <div class="flex items-center justify-between mb-3">
+                        <h3 class="text-[10px] font-semibold uppercase tracking-wider text-gray-500"><i class="fa-solid fa-list mr-1"></i>Configured Feeds</h3>
+                        <button data-action="rss-show-add" class="text-xs text-blue-400 hover:text-blue-300 transition"><i class="fa-solid fa-plus mr-1"></i>Add Feed</button>
+                    </div>
+                    <div id="rssFeedList" class="space-y-2">
+                        <p class="text-xs text-gray-600 px-3 py-4 text-center">No RSS feeds configured</p>
+                    </div>
+                </div>
+
+                <hr class="border-gray-700/50">
+
+                <!-- Add/Edit Feed Form (hidden by default) -->
+                <div id="rssFormSection" class="hidden">
+                    <h3 id="rssFormTitle" class="text-[10px] font-semibold uppercase tracking-wider text-gray-500 mb-3"><i class="fa-solid fa-plus-circle mr-1"></i>Add Feed</h3>
+                    <form id="rssForm" data-submit="rss-feed" class="space-y-3">
+                        <input type="hidden" id="rssEditLabel" value="">
+                        <div class="grid grid-cols-2 gap-3">
+                            <div>
+                                <label class="block text-xs text-gray-400 mb-1">Label <span class="text-gray-600">(unique name)</span></label>
+                                <input type="text" id="rssLabel" required class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition" placeholder="e.g. linux-isos">
+                            </div>
+                            <div>
+                                <label class="block text-xs text-gray-400 mb-1">Category</label>
+                                <input type="text" id="rssCategory" required class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition" placeholder="e.g. Linux ISOs">
+                            </div>
+                        </div>
+                        <div>
+                            <label class="block text-xs text-gray-400 mb-1">Feed URL</label>
+                            <input type="url" id="rssUrl" required class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition" placeholder="https://example.com/rss">
+                        </div>
+                        <div>
+                            <label class="block text-xs text-gray-400 mb-1">Search Pattern <span class="text-gray-600">(regex matched against title)</span></label>
+                            <input type="text" id="rssSearch" required class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 font-mono focus:outline-none focus:border-blue-500/50 transition" placeholder="(?i)ubuntu.*amd64">
+                        </div>
+                        <div class="flex items-center gap-4">
+                            <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer"><input type="checkbox" id="rssEnabled" checked class="rounded border-gray-600 bg-surface-700 text-blue-600 focus:ring-blue-500/20"> Enabled</label>
+                            <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer"><input type="checkbox" id="rssSearchDesc" class="rounded border-gray-600 bg-surface-700 text-blue-600 focus:ring-blue-500/20"> Also search description</label>
+                        </div>
+                        <div id="rssFormError" class="hidden text-xs p-2 rounded-md bg-red-500/10 text-red-400"></div>
+                        <div class="flex justify-end gap-2 pt-1">
+                            <button type="button" data-action="rss-cancel-form" class="px-3 py-1.5 text-xs text-gray-400 rounded-md border border-gray-600/50 hover:bg-surface-700 transition">Cancel</button>
+                            <button type="submit" class="px-3 py-1.5 text-xs text-white bg-blue-600 hover:bg-blue-500 rounded-md font-medium transition"><i class="fa-solid fa-floppy-disk mr-1.5"></i><span id="rssFormSubmitText">Add Feed</span></button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Edit Torrent Modal -->
+    <div id="editModal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+        <div class="bg-surface-800 border border-gray-700/50 rounded-xl shadow-2xl w-full max-w-md mx-4">
+            <div class="flex items-center justify-between px-5 py-3.5 border-b border-gray-700/50">
+                <h2 class="text-sm font-semibold"><i class="fa-solid fa-pen-to-square mr-2 text-blue-400"></i>Edit Torrent</h2>
+                <button data-action="close-modal" data-modal="editModal" class="text-gray-500 hover:text-gray-300 transition"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <form id="editForm" data-submit="edit-torrent" class="p-5 space-y-4">
+                <input type="hidden" id="editHash" value="">
+                <div>
+                    <label class="block text-xs text-gray-400 mb-1">Name</label>
+                    <div id="editName" class="text-xs text-gray-300 bg-surface-700/50 border border-gray-700/30 rounded-md px-3 py-2 truncate select-all"></div>
+                </div>
+                <div>
+                    <label class="block text-xs text-gray-400 mb-1.5">Category</label>
+                    <select id="editCategory" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-2 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition">
+                        <option value="">None</option>
+                        <option value="__new__">+ New category...</option>
+                    </select>
+                    <input type="text" id="editNewCategory" placeholder="Enter new category name" class="hidden w-full mt-1.5 bg-surface-700 border border-gray-600/40 rounded-md px-3 py-2 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500/50 transition">
+                </div>
+                <div>
+                    <label class="block text-xs text-gray-400 mb-1.5">Save Path</label>
+                    <input type="text" id="editSavePath" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-2 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500/50 transition" placeholder="/downloads/complete">
+                    <p class="text-[10px] text-gray-600 mt-1">Leave empty to auto-compute from category. Set explicitly to override.</p>
+                </div>
+                <div id="editResult" class="hidden text-xs p-2.5 rounded-md"></div>
+                <div class="flex justify-end gap-2 pt-2">
+                    <button type="button" data-action="close-modal" data-modal="editModal" class="px-4 py-1.5 text-xs text-gray-400 hover:text-gray-200 rounded-md border border-gray-600/50 hover:bg-surface-700 transition">Cancel</button>
+                    <button type="submit" class="px-4 py-1.5 text-xs text-white bg-blue-600 hover:bg-blue-500 rounded-md font-medium transition"><i class="fa-solid fa-floppy-disk mr-1.5"></i>Save Changes</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+<!-- {{INLINE_SCRIPT}} -->
+</body>
+</html>

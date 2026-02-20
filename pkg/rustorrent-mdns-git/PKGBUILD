@@ -1,0 +1,50 @@
+# Maintainer: Joseph R. Quinn <quinn.josephr@protonmail.com>
+pkgname=rustorrent-mdns-git
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc="mDNS listener for Rustorrent torrent completion announcements"
+arch=('x86_64' 'aarch64')
+url="https://github.com/jquinn-rs/rustorrent"
+license=('MIT')
+depends=('gcc-libs')
+makedepends=('git' 'cargo' 'rust')
+provides=('rustorrent-mdns')
+conflicts=('rustorrent-mdns')
+source=("git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd rustorrent
+    git describe --long --tags --abbrev=7 2>/dev/null | sed 's/^v//;s/-/.r/;s/-/./' ||
+    printf "0.1.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+    cd rustorrent
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+    cd rustorrent
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo build --release --locked -p rustorrent-mdns --bin rustorrent-mdns
+}
+
+check() {
+    cd rustorrent
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
+    cargo test --release --locked -p rustorrent-mdns
+}
+
+package() {
+    cd rustorrent
+
+    # Binary
+    install -Dm755 "target/release/rustorrent-mdns" "${pkgdir}/usr/bin/rustorrent-mdns"
+
+    # License
+    install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE" 2>/dev/null || true
+}

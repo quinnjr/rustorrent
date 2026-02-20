@@ -1,0 +1,409 @@
+//! Tracker communication
+
+use std::net::SocketAddr;
+use anyhow::{Result, Context, bail};
+use reqwest::Client;
+use url::Url;
+use bendy::decoding::{Object, Decoder};
+
+/// Announce event types
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnounceEvent {
+    None,
+    Started,
+    Stopped,
+    Completed,
+}
+
+impl AnnounceEvent {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Started => "started",
+            Self::Stopped => "stopped",
+            Self::Completed => "completed",
+        }
+    }
+}
+
+/// Response from a tracker
+#[derive(Debug, Clone)]
+pub struct TrackerResponse {
+    /// Interval between announces (seconds)
+    pub interval: u32,
+    /// Minimum interval (optional)
+    pub min_interval: Option<u32>,
+    /// Tracker ID for subsequent requests
+    pub tracker_id: Option<String>,
+    /// Number of seeders
+    pub complete: u32,
+    /// Number of leechers  
+    pub incomplete: u32,
+    /// List of peers
+    pub peers: Vec<SocketAddr>,
+    /// Warning message (optional)
+    pub warning_message: Option<String>,
+    /// Failure reason (if request failed)
+    pub failure_reason: Option<String>,
+}
+
+impl Default for TrackerResponse {
+    fn default() -> Self {
+        Self {
+            interval: 1800,
+            min_interval: None,
+            tracker_id: None,
+            complete: 0,
+            incomplete: 0,
+            peers: Vec::new(),
+            warning_message: None,
+            failure_reason: None,
+        }
+    }
+}
+
+/// Tracker client
+pub struct TrackerClient {
+    info_hash: String,
+    trackers: Vec<String>,
+    http_client: Client,
+    peer_id: [u8; 20],
+    port: u16,
+    uploaded: u64,
+    downloaded: u64,
+    left: u64,
+}
+
+impl TrackerClient {
+    /// Create a new tracker client
+    pub fn new(info_hash: String, trackers: Vec<String>) -> Self {
+        // Generate peer ID
+        let mut peer_id = [0u8; 20];
+        peer_id[0..8].copy_from_slice(b"-RT0001-");
+        for i in 8..20 {
+            peer_id[i] = rand::random();
+        }
+        
+        Self {
+            info_hash,
+            trackers,
+            http_client: Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap_or_default(),
+            peer_id,
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 0,
+        }
+    }
+    
+    /// Set peer ID (to match the one used in handshakes).
+    pub fn set_peer_id(&mut self, id: [u8; 20]) {
+        self.peer_id = id;
+    }
+
+    /// Set download statistics
+    pub fn set_stats(&mut self, uploaded: u64, downloaded: u64, left: u64) {
+        self.uploaded = uploaded;
+        self.downloaded = downloaded;
+        self.left = left;
+    }
+    
+    /// Set listening port
+    pub fn set_port(&mut self, port: u16) {
+        self.port = port;
+    }
+    
+    /// Announce to trackers
+    pub async fn announce(&self, event: AnnounceEvent) -> Result<TrackerResponse> {
+        for tracker_url in &self.trackers {
+            match self.announce_single(tracker_url, event).await {
+                Ok(response) => {
+                    if response.failure_reason.is_none() {
+                        return Ok(response);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Tracker {} failed: {}", tracker_url, e);
+                }
+            }
+        }
+        
+        bail!("All trackers failed");
+    }
+    
+    /// Announce to a single tracker
+    async fn announce_single(&self, tracker_url: &str, event: AnnounceEvent) -> Result<TrackerResponse> {
+        let url = Url::parse(tracker_url)
+            .context("Invalid tracker URL")?;
+        
+        // Handle different tracker protocols
+        match url.scheme() {
+            "http" | "https" => {
+                let announce_url = self.build_http_announce_url(&url, event)?;
+                self.http_announce(announce_url).await
+            }
+            "udp" => self.udp_announce(url).await,
+            scheme => bail!("Unsupported tracker protocol: {}", scheme),
+        }
+    }
+
+    /// Build the HTTP announce URL with properly percent-encoded info_hash and peer_id.
+    ///
+    /// info_hash and peer_id must be raw percent-encoded bytes in the query string.
+    /// Using url.query_pairs_mut().append_pair() would double-encode the `%` chars,
+    /// so we construct the query string manually.
+    fn build_http_announce_url(&self, base: &Url, event: AnnounceEvent) -> Result<Url> {
+        let info_hash_bytes = super::info_hash_to_bytes(&self.info_hash)
+            .context("Invalid info hash for HTTP announce")?;
+
+        let ih_enc = url_encode_bytes(&info_hash_bytes);
+        let pid_enc = url_encode_bytes(&self.peer_id);
+
+        let mut query = format!(
+            "info_hash={}&peer_id={}&port={}&uploaded={}&downloaded={}&left={}&compact=1&numwant=50",
+            ih_enc,
+            pid_enc,
+            self.port,
+            self.uploaded,
+            self.downloaded,
+            self.left,
+        );
+
+        let event_str = event.as_str();
+        if !event_str.is_empty() {
+            query.push_str(&format!("&event={}", event_str));
+        }
+
+        let mut url = base.clone();
+        url.set_query(Some(&query));
+        Ok(url)
+    }
+    
+    /// HTTP tracker announce
+    async fn http_announce(&self, url: Url) -> Result<TrackerResponse> {
+        let response = self.http_client
+            .get(url.as_str())
+            .send()
+            .await
+            .context("HTTP request failed")?;
+        
+        let bytes = response.bytes().await
+            .context("Failed to read response")?;
+        
+        self.parse_tracker_response(&bytes)
+    }
+    
+    /// UDP tracker announce (basic implementation)
+    async fn udp_announce(&self, url: Url) -> Result<TrackerResponse> {
+        // UDP tracker protocol requires connection ID exchange
+        // This is a simplified implementation
+        
+        let host = url.host_str().context("Missing host")?;
+        let port = url.port().unwrap_or(80);
+        let addr = format!("{}:{}", host, port);
+        
+        let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
+        socket.connect(&addr).await?;
+        
+        // Connection request
+        let txn_id: u32 = rand::random();
+        let mut connect_req = [0u8; 16];
+        connect_req[0..8].copy_from_slice(&0x41727101980u64.to_be_bytes()); // Protocol ID
+        connect_req[8..12].copy_from_slice(&0u32.to_be_bytes()); // Action: connect
+        connect_req[12..16].copy_from_slice(&txn_id.to_be_bytes());
+        
+        socket.send(&connect_req).await?;
+        
+        // Connection response
+        let mut buf = [0u8; 16];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            socket.recv(&mut buf)
+        ).await??;
+        
+        let connection_id = u64::from_be_bytes(buf[8..16].try_into()?);
+        
+        // Announce request
+        let info_hash_bytes = super::info_hash_to_bytes(&self.info_hash)
+            .context("Invalid info hash for UDP announce")?;
+        let mut announce_req = vec![0u8; 98];
+
+        announce_req[0..8].copy_from_slice(&connection_id.to_be_bytes());
+        announce_req[8..12].copy_from_slice(&1u32.to_be_bytes()); // Action: announce
+        announce_req[12..16].copy_from_slice(&(txn_id + 1).to_be_bytes());
+        announce_req[16..36].copy_from_slice(&info_hash_bytes);
+        announce_req[36..56].copy_from_slice(&self.peer_id);
+        announce_req[56..64].copy_from_slice(&self.downloaded.to_be_bytes());
+        announce_req[64..72].copy_from_slice(&self.left.to_be_bytes());
+        announce_req[72..80].copy_from_slice(&self.uploaded.to_be_bytes());
+        announce_req[80..84].copy_from_slice(&0u32.to_be_bytes()); // Event
+        announce_req[84..88].copy_from_slice(&0u32.to_be_bytes()); // IP
+        announce_req[88..92].copy_from_slice(&0u32.to_be_bytes()); // Key
+        announce_req[92..96].copy_from_slice(&50i32.to_be_bytes()); // Num want
+        announce_req[96..98].copy_from_slice(&self.port.to_be_bytes());
+        
+        socket.send(&announce_req).await?;
+        
+        // Announce response
+        let mut buf = vec![0u8; 1024];
+        let len = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            socket.recv(&mut buf)
+        ).await??;
+        
+        buf.truncate(len);
+        self.parse_udp_response(&buf)
+    }
+    
+    /// Parse HTTP tracker response (bencoded)
+    fn parse_tracker_response(&self, data: &[u8]) -> Result<TrackerResponse> {
+        let mut decoder = Decoder::new(data);
+        let dict = decoder.next_object()
+            .ok()
+            .flatten()
+            .context("Empty response")?;
+        
+        let Object::Dict(mut dict_decoder) = dict else {
+            bail!("Expected dictionary");
+        };
+        
+        let mut response = TrackerResponse::default();
+        
+        while let Ok(Some(pair)) = dict_decoder.next_pair() {
+            let (key, value) = pair;
+            let key = String::from_utf8_lossy(key);
+            
+            match key.as_ref() {
+                "interval" => {
+                    if let Object::Integer(int_str) = value {
+                        response.interval = int_str.parse().unwrap_or(1800);
+                    }
+                }
+                "min interval" => {
+                    if let Object::Integer(int_str) = value {
+                        response.min_interval = int_str.parse().ok();
+                    }
+                }
+                "complete" => {
+                    if let Object::Integer(int_str) = value {
+                        response.complete = int_str.parse().unwrap_or(0);
+                    }
+                }
+                "incomplete" => {
+                    if let Object::Integer(int_str) = value {
+                        response.incomplete = int_str.parse().unwrap_or(0);
+                    }
+                }
+                "peers" => {
+                    match value {
+                        // Compact format (6 bytes per peer)
+                        Object::Bytes(bytes) => {
+                            for chunk in bytes.chunks(6) {
+                                if chunk.len() == 6 {
+                                    let ip = std::net::Ipv4Addr::new(
+                                        chunk[0], chunk[1], chunk[2], chunk[3]
+                                    );
+                                    let port = u16::from_be_bytes([chunk[4], chunk[5]]);
+                                    response.peers.push(SocketAddr::new(ip.into(), port));
+                                }
+                            }
+                        }
+                        // Dictionary format
+                        Object::List(mut list) => {
+                            while let Ok(Some(item)) = list.next_object() {
+                                if let Object::Dict(mut peer_dict) = item {
+                                    let mut ip: Option<String> = None;
+                                    let mut port: u16 = 0;
+                                    
+                                    while let Ok(Some((k, v))) = peer_dict.next_pair() {
+                                        match String::from_utf8_lossy(k).as_ref() {
+                                            "ip" => {
+                                                if let Object::Bytes(b) = v {
+                                                    ip = Some(String::from_utf8_lossy(b).to_string());
+                                                }
+                                            }
+                                            "port" => {
+                                                if let Object::Integer(int_str) = v {
+                                                    port = int_str.parse().unwrap_or(0);
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    
+                                    if let Some(ip_str) = ip {
+                                        if let Ok(addr) = format!("{}:{}", ip_str, port).parse() {
+                                            response.peers.push(addr);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "failure reason" => {
+                    if let Object::Bytes(bytes) = value {
+                        response.failure_reason = Some(String::from_utf8_lossy(bytes).to_string());
+                    }
+                }
+                "warning message" => {
+                    if let Object::Bytes(bytes) = value {
+                        response.warning_message = Some(String::from_utf8_lossy(bytes).to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        
+        Ok(response)
+    }
+    
+    /// Parse UDP tracker response
+    fn parse_udp_response(&self, data: &[u8]) -> Result<TrackerResponse> {
+        if data.len() < 20 {
+            bail!("Response too short");
+        }
+        
+        let action = u32::from_be_bytes(data[0..4].try_into()?);
+        if action != 1 {
+            bail!("Unexpected action: {}", action);
+        }
+        
+        let mut response = TrackerResponse {
+            interval: u32::from_be_bytes(data[8..12].try_into()?),
+            incomplete: u32::from_be_bytes(data[12..16].try_into()?),
+            complete: u32::from_be_bytes(data[16..20].try_into()?),
+            ..Default::default()
+        };
+        
+        // Parse peers (6 bytes each: 4 IP + 2 port)
+        for chunk in data[20..].chunks(6) {
+            if chunk.len() == 6 {
+                let ip = std::net::Ipv4Addr::new(
+                    chunk[0], chunk[1], chunk[2], chunk[3]
+                );
+                let port = u16::from_be_bytes([chunk[4], chunk[5]]);
+                response.peers.push(SocketAddr::new(ip.into(), port));
+            }
+        }
+        
+        Ok(response)
+    }
+}
+
+/// URL-encode bytes (for info_hash and peer_id)
+fn url_encode_bytes(bytes: &[u8]) -> String {
+    bytes.iter()
+        .map(|&b| {
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'~' {
+                format!("{}", b as char)
+            } else {
+                format!("%{:02X}", b)
+            }
+        })
+        .collect()
+}

@@ -1,0 +1,419 @@
+//! Rustorrent - A headless NAS-deployable torrent client with web UI
+//!
+//! Features:
+//! - Web UI on configurable port with TailwindCSS
+//! - Import torrents and configuration from qBittorrent
+//! - Configuration stored in redb embedded database
+//! - NAS connectivity (SMB/CIFS, NFS)
+//! - BitTorrent protocol with DHT, PeX, LPD support
+
+// Allow dead code for engine modules not yet fully wired up
+#![allow(dead_code)]
+
+mod torrent;
+mod qbittorrent;
+mod nas;
+mod scanner;
+mod download;
+mod config;
+mod db;
+mod web;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::{broadcast, Mutex, RwLock};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+use download::{DownloadManager, DownloadEvent, SeedingEngine, DownloadEngine};
+use rustorrent_mdns::{MdnsAnnouncer, MdnsListener, CompletionAnnouncement, DiscoveryEvent};
+
+/// Application name
+const APP_NAME: &str = "Rustorrent";
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // Initialize logging
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "rustorrent=info,tower_http=info".into()),
+        )
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+
+    tracing::info!("Starting {} v{}", APP_NAME, env!("CARGO_PKG_VERSION"));
+
+    // Open database
+    let db_path = config::db_path();
+    tracing::info!("Database: {}", db_path.display());
+
+    let database = db::open_shared(&db_path)?;
+
+    // Load or create configuration
+    let mut app_config = database.load_config()?;
+
+    // Allow port override via environment variable
+    if let Ok(port_str) = std::env::var("RUSTORRENT_PORT") {
+        if let Ok(port) = port_str.parse::<u16>() {
+            app_config.web_port = port;
+        }
+    }
+
+    // Allow incomplete path override via environment variable
+    if let Ok(inc) = std::env::var("RUSTORRENT_INCOMPLETE_DIR") {
+        app_config.incomplete_path = Some(PathBuf::from(inc));
+    }
+
+    // Admin password (optional — when unset, no authentication required)
+    let admin_password = std::env::var("RUSTORRENT_ADMIN_PASSWORD").ok().filter(|s| !s.is_empty());
+    let jwt_secret_path = config::data_dir().join("jwt_secret.key");
+    let auth_state = web::AuthState::new(admin_password.clone(), jwt_secret_path);
+    if admin_password.is_some() {
+        tracing::info!("Admin authentication is ENABLED (RUSTORRENT_ADMIN_PASSWORD is set)");
+    } else {
+        tracing::info!("Admin authentication is DISABLED (set RUSTORRENT_ADMIN_PASSWORD to enable)");
+    }
+
+    tracing::info!("Web UI will be available at http://{}", app_config.socket_addr());
+
+    // Initialize download manager
+    let download_manager = Arc::new(DownloadManager::new(app_config.download.clone()));
+
+    // Set incomplete download path if configured
+    if let Some(ref inc) = app_config.incomplete_path {
+        tracing::info!("Incomplete downloads will go to: {}", inc.display());
+        download_manager.set_incomplete_path(Some(inc.clone())).await;
+    }
+
+    // Restore persisted torrent states into the download manager
+    let torrent_states = database.load_torrent_states()?;
+    if !torrent_states.is_empty() {
+        tracing::info!("Restoring {} torrent(s) from database", torrent_states.len());
+        let mut restored = 0usize;
+        let mut hashes_fixed = 0usize;
+        for state in &torrent_states {
+            // Detect double-hex-encoded hashes that need fixing
+            let needs_fix = state.info_hash.len() == 80;
+            match download_manager.restore_torrent(state).await {
+                Ok(()) => {
+                    restored += 1;
+                    if needs_fix {
+                        hashes_fixed += 1;
+                    }
+                    tracing::debug!("  {} ({})", state.name, state.info_hash);
+                }
+                Err(e) => {
+                    tracing::warn!("  Failed to restore {}: {}", state.info_hash, e);
+                }
+            }
+        }
+        tracing::info!("Restored {}/{} torrent(s) into download manager", restored, torrent_states.len());
+
+        // Re-persist corrected hashes if any were fixed
+        if hashes_fixed > 0 {
+            tracing::info!("Fixing {} double-hex-encoded info hash(es) in database", hashes_fixed);
+            let corrected = download_manager.get_torrents().await;
+            // Remove old entries with bad hashes and insert corrected ones
+            for old_state in &torrent_states {
+                if old_state.info_hash.len() == 80 {
+                    let _ = database.remove_torrent_state(&old_state.info_hash);
+                }
+            }
+            for torrent in &corrected {
+                let save_path = download_manager
+                    .get_final_save_path(&torrent.info_hash).await
+                    .unwrap_or_else(|| torrent.save_path.clone());
+                let ts = config::TorrentState {
+                    info_hash: torrent.info_hash.clone(),
+                    name: torrent.name.clone(),
+                    save_path,
+                    torrent_file: torrent.torrent_file.clone(),
+                    added_at: torrent.added_at.timestamp(),
+                    completed: torrent.progress >= 1.0,
+                    downloaded: torrent.downloaded,
+                    uploaded: torrent.uploaded,
+                    category: torrent.category.clone(),
+                    tags: torrent.tags.clone(),
+                    metadata: Some(torrent.metadata.clone()),
+                    trackers: torrent.trackers.clone(),
+                    status: Some(torrent.status.to_string()),
+                    progress: Some(torrent.progress),
+                };
+                let _ = database.save_torrent_state(&ts);
+            }
+            tracing::info!("Database migration complete — {} hash(es) corrected", hashes_fixed);
+        }
+    }
+
+    // ── Enrich metadata from qBittorrent BT_backup ──────────────
+    // Torrents imported from qBittorrent may lack piece info
+    // (num_pieces, piece_length, piece_hashes). If a BT_backup
+    // directory is available, re-parse the .torrent files to fill
+    // in the missing metadata so the seeding engine can serve data.
+    if let Ok(bt_backup) = std::env::var("RUSTORRENT_BT_BACKUP") {
+        tracing::info!("BT_backup path configured: {}", bt_backup);
+        let bt_path = std::path::Path::new(&bt_backup);
+        if bt_path.is_dir() {
+            use crate::torrent::TorrentParser;
+            let torrents = download_manager.get_torrents().await;
+            let needs_enrich = torrents.iter().filter(|t| t.metadata.num_pieces == 0).count();
+            tracing::info!(
+                "BT_backup: {} torrents total, {} need metadata enrichment",
+                torrents.len(), needs_enrich,
+            );
+            let mut enriched = 0usize;
+            let mut missing = 0usize;
+            for t in &torrents {
+                if t.metadata.num_pieces > 0 {
+                    continue; // already has piece info
+                }
+                let torrent_path = bt_path.join(format!("{}.torrent", t.info_hash));
+                if torrent_path.exists() {
+                    match TorrentParser::parse_file(&torrent_path) {
+                        Ok(tf) => {
+                            if download_manager.enrich_metadata(&t.info_hash, &tf.metadata).await {
+                                enriched += 1;
+                                // Re-persist with full metadata
+                                let save_path = download_manager
+                                    .get_final_save_path(&t.info_hash).await
+                                    .unwrap_or_else(|| t.save_path.clone());
+                                let ts = config::TorrentState {
+                                    info_hash: t.info_hash.clone(),
+                                    name: t.name.clone(),
+                                    save_path,
+                                    torrent_file: t.torrent_file.clone(),
+                                    added_at: t.added_at.timestamp(),
+                                    completed: t.progress >= 1.0,
+                                    downloaded: t.downloaded,
+                                    uploaded: t.uploaded,
+                                    category: t.category.clone(),
+                                    tags: t.tags.clone(),
+                                    metadata: Some(tf.metadata),
+                                    trackers: t.trackers.clone(),
+                                    status: Some(t.status.to_string()),
+                                    progress: Some(t.progress),
+                                };
+                                let _ = database.save_torrent_state(&ts);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "Could not parse {}: {:#}",
+                                torrent_path.display(), e
+                            );
+                        }
+                    }
+                } else {
+                    missing += 1;
+                }
+            }
+            if enriched > 0 || missing > 0 {
+                tracing::info!(
+                    "Metadata enrichment from BT_backup: {} enriched, {} without .torrent file",
+                    enriched, missing,
+                );
+            }
+        }
+    }
+
+    // ── Seeding engine ────────────────────────────────────────────
+    // Spin up background tasks that announce to trackers and serve
+    // piece data to peers for all torrents in Seeding state.
+    let mut seeding_engine = SeedingEngine::new(
+        download_manager.peer_id(),
+        download_manager.config_arc(),
+        download_manager.event_sender(),
+    );
+    match seeding_engine.start().await {
+        Ok(()) => {
+            let entries = download_manager.seeding_entries().await;
+            let n = entries.len();
+            for entry in entries {
+                seeding_engine.add(entry).await;
+            }
+            tracing::info!(
+                "Seeding engine started — {} torrent(s) registered, port {}",
+                n,
+                seeding_engine.port().await,
+            );
+        }
+        Err(e) => {
+            tracing::error!("Failed to start seeding engine: {:#}", e);
+        }
+    }
+    let seeding_engine = Arc::new(seeding_engine);
+
+    // ── Download engine ───────────────────────────────────────────
+    // Spin up background tasks that actively download torrents in
+    // Downloading state: tracker announces, peer connections, piece
+    // requests, verification, and disk writes.
+    let download_engine = Arc::new(DownloadEngine::new(
+        download_manager.clone(),
+        seeding_engine.clone(),
+        download_manager.peer_id(),
+        download_manager.config_arc(),
+        download_manager.event_sender(),
+    ));
+    let _download_handle = download_engine.clone().start();
+    tracing::info!("Download engine started");
+
+    // Event channel for WebSocket broadcast
+    let (event_tx, _) = broadcast::channel::<DownloadEvent>(1000);
+
+    // Forward download manager events to the broadcast channel
+    let mut event_rx = download_manager.subscribe();
+    let event_tx_clone = event_tx.clone();
+    tokio::spawn(async move {
+        loop {
+            match event_rx.recv().await {
+                Ok(event) => {
+                    let _ = event_tx_clone.send(event);
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!("Event forwarder lagged by {} events", n);
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    // ── mDNS completion announcer ──────────────────────────────────
+    let instance_id = hostname::get()
+        .map(|h| h.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "rustorrent".to_string());
+
+    let mdns_announcer = match MdnsAnnouncer::new(&instance_id, app_config.web_port) {
+        Ok(a) => {
+            tracing::info!("mDNS announcer started (instance: {})", instance_id);
+            Some(Arc::new(Mutex::new(a)))
+        }
+        Err(e) => {
+            tracing::warn!("mDNS announcer unavailable: {}", e);
+            None
+        }
+    };
+
+    // Forward DownloadCompleted events to the mDNS announcer
+    if let Some(announcer) = mdns_announcer.clone() {
+        let mut completion_rx = event_tx.subscribe();
+        let dm = download_manager.clone();
+        tokio::spawn(async move {
+            loop {
+                match completion_rx.recv().await {
+                    Ok(DownloadEvent::DownloadCompleted(info_hash)) => {
+                        if let Some(torrent) = dm.get_torrent(&info_hash).await {
+                            let ann = CompletionAnnouncement {
+                                info_hash: torrent.info_hash.clone(),
+                                name: torrent.name.clone(),
+                                total_size: torrent.total_size(),
+                                timestamp: chrono::Utc::now().timestamp(),
+                                instance_id: instance_id.clone(),
+                            };
+                            let mut guard = announcer.lock().await;
+                            if let Err(e) = guard.announce_completion(&ann) {
+                                tracing::warn!("mDNS announce failed: {}", e);
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::debug!("mDNS forwarder lagged by {} events", n);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    // ── mDNS completion listener ───────────────────────────────────
+    match MdnsListener::new(256) {
+        Ok(mut listener) => {
+            tracing::info!("mDNS listener started, discovering peers on LAN");
+            tokio::spawn(async move {
+                while let Some(event) = listener.recv().await {
+                    match event {
+                        DiscoveryEvent::CompletionDiscovered { announcement, host, port, addresses } => {
+                            tracing::info!(
+                                peer = %host,
+                                port = port,
+                                addrs = ?addresses,
+                                info_hash = %announcement.info_hash,
+                                name = %announcement.name,
+                                size = announcement.total_size,
+                                "Peer completed torrent"
+                            );
+                        }
+                        DiscoveryEvent::CompletionRemoved { info_hash_prefix, .. } => {
+                            tracing::debug!(
+                                prefix = %info_hash_prefix,
+                                "Peer revoked completion announcement"
+                            );
+                        }
+                    }
+                }
+            });
+        }
+        Err(e) => {
+            tracing::warn!("mDNS listener unavailable: {}", e);
+        }
+    }
+
+    // ── Periodic seed ratio enforcement ──────────────────────────────
+    let dm_ratio = download_manager.clone();
+    let db_ratio = database.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            let stopped = dm_ratio.enforce_seed_ratio().await;
+            // Persist stopped torrents so they stay Completed on restart
+            for hash in &stopped {
+                if let Some(torrent) = dm_ratio.get_torrent(hash).await {
+                    let save_path = dm_ratio.get_final_save_path(hash).await
+                        .unwrap_or_else(|| torrent.save_path.clone());
+                    let ts = crate::config::TorrentState {
+                        info_hash: torrent.info_hash.clone(),
+                        name: torrent.name.clone(),
+                        save_path,
+                        torrent_file: torrent.torrent_file.clone(),
+                        added_at: torrent.added_at.timestamp(),
+                        completed: true,
+                        downloaded: torrent.downloaded,
+                        uploaded: torrent.uploaded,
+                        category: torrent.category.clone(),
+                        tags: torrent.tags.clone(),
+                        metadata: Some(torrent.metadata.clone()),
+                        trackers: torrent.trackers.clone(),
+                        status: Some(torrent.status.to_string()),
+                        progress: Some(torrent.progress),
+                    };
+                    let _ = db_ratio.save_torrent_state(&ts);
+                }
+            }
+        }
+    });
+
+    // Build application state
+    let state = web::AppState {
+        db: database.clone(),
+        download_manager: download_manager.clone(),
+        config: Arc::new(RwLock::new(app_config)),
+        event_tx,
+        seeding_engine: seeding_engine.clone(),
+        auth: auth_state,
+    };
+
+    // Start web server
+    tracing::info!("{} is ready", APP_NAME);
+    web::start_server(state).await?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_app_name() {
+        assert_eq!(super::APP_NAME, "Rustorrent");
+    }
+}

@@ -1,0 +1,39 @@
+[package]
+name = "rustorrent-mdns"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "mDNS service discovery for Rustorrent torrent completion announcements"
+authors = ["Joseph R. Quinn <quinn.josephr@protonmail.com>"]
+license = "MIT"
+
+[[bin]]
+name = "rustorrent-mdns"
+path = "src/bin/rustorrent-mdns.rs"
+
+[dependencies]
+# mDNS service discovery (no async runtime dependency)
+mdns-sd = "0.17"
+
+# Async runtime
+tokio = { version = "1.42", features = ["sync", "time", "macros", "rt-multi-thread", "signal"] }
+
+# Serialization for announcement payloads
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Error handling
+thiserror = "2.0"
+
+# Hostname resolution
+hostname = "0.4"
+
+# Time formatting for the CLI
+chrono = "0.4"
+
+[dev-dependencies]
+tokio = { version = "1.42", features = ["full"] }

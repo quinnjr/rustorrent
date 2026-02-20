@@ -1,0 +1,30 @@
+[Unit]
+Description=Rustorrent - Headless torrent client with web UI
+Documentation=https://github.com/jquinn-rs/rustorrent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rustorrent
+Group=rustorrent
+ExecStart=/usr/bin/rustorrent
+Restart=on-failure
+RestartSec=5
+
+# Data directory
+Environment=RUSTORRENT_DATA=/var/lib/rustorrent
+WorkingDirectory=/var/lib/rustorrent
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/rustorrent
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target

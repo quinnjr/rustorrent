@@ -1,0 +1,1100 @@
+//! REST API route handlers
+
+use axum::{
+    Json,
+    extract::{Path, State, Multipart},
+    http::{StatusCode, header},
+    response::{Html, IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+
+use super::AppState;
+use super::auth::SESSION_COOKIE;
+use crate::config::{AppConfig, CategoryConfig, TorrentState};
+use crate::torrent::{ManagedTorrent, TorrentParser, TorrentStatus};
+use crate::qbittorrent::QBittorrentDatabase;
+use crate::download::{DownloadStats, SeedEntry, info_hash_to_bytes};
+
+// ── Web UI ────────────────────────────────────────────────────────
+
+const INDEX_HTML: &str = include_str!("../../assets/index.html");
+const LOGIN_HTML: &str = include_str!("../../assets/login.html");
+
+/// Serve the main web UI
+pub async fn index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+// ── Authentication ────────────────────────────────────────────────
+
+/// Returns whether authentication is enabled.
+///
+/// This is a protected route — if it responds 200 the caller is
+/// authenticated (or auth is disabled).  The frontend uses this to
+/// decide whether to show the logout button, since the JWT cookie
+/// is HttpOnly and invisible to JavaScript.
+pub async fn auth_status(
+    State(state): State<AppState>,
+) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "auth_enabled": state.auth.is_enabled()
+    }))
+}
+
+/// Serve the login page.
+pub async fn login_page(State(state): State<AppState>) -> Response {
+    if !state.auth.is_enabled() {
+        // No password configured — redirect straight to the main UI.
+        return Response::builder()
+            .status(StatusCode::SEE_OTHER)
+            .header(header::LOCATION, "/")
+            .body(axum::body::Body::empty())
+            .unwrap()
+            .into_response();
+    }
+    Html(LOGIN_HTML).into_response()
+}
+
+/// Request body for the login endpoint.
+#[derive(Deserialize)]
+pub struct LoginRequest {
+    pub password: String,
+}
+
+/// Handle a login attempt.
+pub async fn login_submit(
+    State(state): State<AppState>,
+    Json(req): Json<LoginRequest>,
+) -> Response {
+    match state.auth.login(&req.password) {
+        Some(token) => {
+            let cookie = format!(
+                "{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
+                SESSION_COOKIE,
+                token,
+                60 * 60 * 24 * 30, // 30 days
+            );
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::SET_COOKIE, cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(r#"{"ok":true}"#))
+                .unwrap()
+                .into_response()
+        }
+        None => {
+            (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error":"Invalid password"}))).into_response()
+        }
+    }
+}
+
+/// Log out (clear JWT cookie).
+pub async fn logout() -> Response {
+    // Clear both the new JWT cookie and the legacy session cookie
+    let clear_jwt = format!(
+        "{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0",
+        SESSION_COOKIE,
+    );
+    let clear_legacy = "rustorrent_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0";
+    Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(header::SET_COOKIE, clear_jwt)
+        .header(header::SET_COOKIE, clear_legacy)
+        .header(header::LOCATION, "/login")
+        .body(axum::body::Body::empty())
+        .unwrap()
+        .into_response()
+}
+
+// ── Torrent API ───────────────────────────────────────────────────
+
+/// Serializable torrent info for the API
+#[derive(Serialize)]
+pub struct TorrentInfo {
+    pub info_hash: String,
+    pub name: String,
+    pub status: String,
+    pub progress: f64,
+    pub total_size: u64,
+    pub downloaded: u64,
+    pub uploaded: u64,
+    pub download_speed: u64,
+    pub upload_speed: u64,
+    pub peers: usize,
+    pub seeds: usize,
+    pub save_path: String,
+    pub added_at: String,
+    pub eta: Option<u64>,
+    pub category: Option<String>,
+    pub tags: Vec<String>,
+    pub source: String,
+    /// Share ratio (uploaded / downloaded)
+    pub ratio: f64,
+}
+
+impl From<&ManagedTorrent> for TorrentInfo {
+    fn from(t: &ManagedTorrent) -> Self {
+        Self {
+            info_hash: t.info_hash.clone(),
+            name: t.name.clone(),
+            status: t.status.to_string(),
+            progress: t.progress,
+            total_size: t.total_size(),
+            downloaded: t.downloaded,
+            uploaded: t.uploaded,
+            download_speed: t.download_speed,
+            upload_speed: t.upload_speed,
+            peers: t.peers,
+            seeds: t.seeds,
+            save_path: t.save_path.display().to_string(),
+            added_at: t.added_at.to_rfc3339(),
+            eta: t.eta().map(|d| d.as_secs()),
+            category: t.category.clone(),
+            tags: t.tags.clone(),
+            source: t.source.clone(),
+            ratio: t.ratio(),
+        }
+    }
+}
+
+/// List all torrents
+pub async fn list_torrents(
+    State(state): State<AppState>,
+) -> Json<Vec<TorrentInfo>> {
+    let torrents = state.download_manager.get_torrents().await;
+    let info: Vec<TorrentInfo> = torrents.iter().map(TorrentInfo::from).collect();
+    Json(info)
+}
+
+/// Get a specific torrent
+pub async fn get_torrent(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<Json<TorrentInfo>, StatusCode> {
+    match state.download_manager.get_torrent(&hash).await {
+        Some(torrent) => Ok(Json(TorrentInfo::from(&torrent))),
+        None => Err(StatusCode::NOT_FOUND),
+    }
+}
+
+/// Request body for adding a torrent via magnet link
+#[derive(Deserialize)]
+pub struct AddTorrentRequest {
+    pub magnet: Option<String>,
+    pub save_path: Option<String>,
+    pub category: Option<String>,
+}
+
+/// Add a torrent (multipart upload or magnet link).
+///
+/// When a `category` field is provided, the torrent is saved under
+/// `<download_dir>/<category>/` automatically.
+pub async fn add_torrent(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut magnet: Option<String> = None;
+    let mut torrent_data: Option<Vec<u8>> = None;
+    let mut save_path_override: Option<String> = None;
+    let mut category: Option<String> = None;
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or("").to_string();
+        match name.as_str() {
+            "torrent" => {
+                torrent_data = field.bytes().await.ok().map(|b| b.to_vec());
+            }
+            "magnet" => {
+                magnet = field.text().await.ok();
+            }
+            "save_path" => {
+                save_path_override = field.text().await.ok();
+            }
+            "category" => {
+                category = field.text().await.ok().filter(|s| !s.is_empty());
+            }
+            _ => {}
+        }
+    }
+
+    // Resolve save path: explicit override > category subpath > default
+    let save_path = {
+        let config = state.config.read().await;
+        if let Some(ref explicit) = save_path_override {
+            PathBuf::from(explicit)
+        } else {
+            config.effective_torrent_save_path(category.as_deref())
+        }
+    };
+
+    // If a previously-unknown category was given, auto-register it
+    if let Some(ref cat) = category {
+        let mut config = state.config.write().await;
+        if config.get_category(cat).is_none() {
+            config.add_category(CategoryConfig::new(cat.clone()));
+            let _ = state.db.save_config(&config);
+            tracing::info!("Auto-created category \"{}\"", cat);
+        }
+    }
+
+    // Parse torrent file or magnet link
+    let metadata = if let Some(data) = torrent_data {
+        TorrentParser::parse_bytes(&data)
+            .map(|f| f.metadata)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid torrent file: {}", e)))?
+    } else if let Some(magnet_uri) = magnet {
+        TorrentParser::parse_magnet(&magnet_uri)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid magnet link: {}", e)))?
+    } else {
+        return Err((StatusCode::BAD_REQUEST, "No torrent file or magnet link provided".to_string()));
+    };
+
+    match state.download_manager
+        .add_torrent(metadata, save_path, "Web UI".to_string(), category.clone())
+        .await
+    {
+        Ok(hash) => {
+            // Persist torrent state to db (with full metadata for verify/restore)
+            persist_torrent_state(&state, &hash).await;
+            // If already-complete, register with seeding engine
+            maybe_register_seeding(&state, &hash).await;
+
+            // Auto-start if configured
+            let auto_start = state.config.read().await.auto_start;
+            if auto_start {
+                let _ = state.download_manager.start(&hash).await;
+            }
+
+            Ok(Json(serde_json::json!({
+                "info_hash": hash,
+                "message": "Torrent added successfully"
+            })))
+        }
+        Err(e) => Err((StatusCode::CONFLICT, e.to_string())),
+    }
+}
+
+/// Request body for removing a torrent
+#[derive(Deserialize)]
+pub struct RemoveRequest {
+    pub delete_files: Option<bool>,
+}
+
+/// Remove a torrent
+pub async fn remove_torrent(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    // Remove from download manager (don't delete files by default via API)
+    state.download_manager.remove(&hash, false).await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+
+    // Remove from database
+    let _ = state.db.remove_torrent_state(&hash);
+
+    Ok(Json(serde_json::json!({
+        "message": "Torrent removed"
+    })))
+}
+
+/// Start a torrent
+pub async fn start_torrent(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.download_manager.start(&hash).await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(Json(serde_json::json!({"message": "Torrent started"})))
+}
+
+/// Pause a torrent
+pub async fn pause_torrent(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.download_manager.pause(&hash).await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(Json(serde_json::json!({"message": "Torrent paused"})))
+}
+
+/// Quick recheck torrent files (size-based only)
+pub async fn recheck_torrent(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state.download_manager.recheck(&hash).await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+
+    // Persist state after recheck
+    persist_torrent_state(&state, &hash).await;
+    // Register with seeding engine if now seeding
+    maybe_register_seeding(&state, &hash).await;
+
+    Ok(Json(serde_json::json!({"message": "Recheck completed"})))
+}
+
+/// Full SHA1 hash verification of all pieces.
+///
+/// Reads every piece from disk and checks its SHA1 hash against the
+/// torrent metadata. If all pieces are valid the torrent transitions
+/// to Seeding status.
+pub async fn verify_torrent(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let result = state.download_manager.verify(&hash).await
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
+
+    // Persist state after verification
+    persist_torrent_state(&state, &hash).await;
+    // Register with seeding engine if now seeding
+    maybe_register_seeding(&state, &hash).await;
+
+    Ok(Json(serde_json::json!({
+        "message": if result.all_valid { "Torrent verified – seeding" } else { "Torrent incomplete" },
+        "valid_pieces": result.valid_pieces,
+        "total_pieces": result.total_pieces,
+        "all_valid": result.all_valid,
+        "progress": result.progress,
+        "verified_bytes": result.verified_bytes,
+        "total_bytes": result.total_bytes,
+    })))
+}
+
+/// Helper: persist a torrent's current state into the database.
+///
+/// We always persist the **final** save path (not the intermediate
+/// incomplete directory) so that restoring from DB works correctly.
+async fn persist_torrent_state(state: &AppState, info_hash: &str) {
+    if let Some(torrent) = state.download_manager.get_torrent(info_hash).await {
+        // Prefer the final save path over the current (possibly incomplete) path
+        let save_path = state.download_manager
+            .get_final_save_path(info_hash).await
+            .unwrap_or_else(|| torrent.save_path.clone());
+
+        let torrent_state = TorrentState {
+            info_hash: torrent.info_hash.clone(),
+            name: torrent.name.clone(),
+            save_path,
+            torrent_file: torrent.torrent_file.clone(),
+            added_at: torrent.added_at.timestamp(),
+            completed: torrent.progress >= 1.0,
+            downloaded: torrent.downloaded,
+            uploaded: torrent.uploaded,
+            category: torrent.category.clone(),
+            tags: torrent.tags.clone(),
+            metadata: Some(torrent.metadata.clone()),
+            trackers: torrent.trackers.clone(),
+            status: Some(torrent.status.to_string()),
+            progress: Some(torrent.progress),
+        };
+        if let Err(e) = state.db.save_torrent_state(&torrent_state) {
+            tracing::warn!("Failed to persist torrent state for {}: {}", info_hash, e);
+        }
+    }
+}
+
+/// Register a torrent with the seeding engine if it is in Seeding state.
+async fn maybe_register_seeding(state: &AppState, info_hash: &str) {
+    if let Some(torrent) = state.download_manager.get_torrent(info_hash).await {
+        if torrent.status == TorrentStatus::Seeding {
+            let bytes: [u8; 20] = match info_hash_to_bytes(&torrent.metadata.info_hash) {
+                Some(b) => b,
+                None => return,
+            };
+            let entry = SeedEntry {
+                info_hash: torrent.metadata.info_hash.clone(),
+                info_hash_bytes: bytes,
+                metadata: torrent.metadata.clone(),
+                save_path: torrent.save_path.clone(),
+                trackers: torrent.trackers.clone(),
+                total_size: torrent.metadata.total_size,
+                uploaded: Arc::new(RwLock::new(torrent.uploaded)),
+                peer_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            };
+            state.seeding_engine.add(entry).await;
+        }
+    }
+}
+
+// ── Statistics ────────────────────────────────────────────────────
+
+/// Get global download statistics
+pub async fn get_stats(
+    State(state): State<AppState>,
+) -> Json<DownloadStats> {
+    let stats = state.download_manager.get_stats().await;
+    Json(stats)
+}
+
+// ── Configuration ─────────────────────────────────────────────────
+
+/// Get current configuration
+pub async fn get_config(
+    State(state): State<AppState>,
+) -> Json<AppConfig> {
+    let config = state.config.read().await;
+    Json(config.clone())
+}
+
+/// Update configuration
+pub async fn update_config(
+    State(state): State<AppState>,
+    Json(new_config): Json<AppConfig>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Save to database
+    state.db.save_config(&new_config)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to save config: {}", e)))?;
+
+    // Update in-memory config
+    {
+        let mut config = state.config.write().await;
+        *config = new_config;
+    }
+
+    // Update download manager config
+    let config = state.config.read().await;
+    state.download_manager.set_config(config.download.clone()).await;
+    state.download_manager.set_incomplete_path(config.incomplete_path.clone()).await;
+
+    Ok(Json(serde_json::json!({"message": "Configuration updated"})))
+}
+
+// ── qBittorrent Import ────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct ImportRequest {
+    pub path: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ImportResponse {
+    pub imported: usize,
+    pub errors: Vec<String>,
+}
+
+/// Import torrents from qBittorrent.
+///
+/// Categories from qBittorrent are preserved and used to place imported
+/// torrents into the correct category subdirectories.
+pub async fn import_qbittorrent(
+    State(state): State<AppState>,
+    Json(req): Json<ImportRequest>,
+) -> Result<Json<ImportResponse>, (StatusCode, String)> {
+    // Find qBittorrent config path
+    let config_path = if let Some(path) = req.path {
+        PathBuf::from(path)
+    } else {
+        QBittorrentDatabase::default_config_path()
+            .ok_or((StatusCode::NOT_FOUND, "qBittorrent config not found. Provide a path.".to_string()))?
+    };
+
+    let qbt_db = QBittorrentDatabase::new(&config_path);
+
+    let result = qbt_db.import_all()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Import failed: {}", e)))?;
+
+    let mut imported = 0;
+    let mut errors = result.errors;
+
+    for qbt in &result.torrents {
+        // Try to find and parse the .torrent file
+        let torrent_file = qbt_db.find_torrent_file(&qbt.info_hash);
+        let metadata = if let Some(ref tf_path) = torrent_file {
+            match TorrentParser::parse_file(tf_path) {
+                Ok(f) => Some(f.metadata),
+                Err(e) => {
+                    errors.push(format!("Failed to parse {}: {}", qbt.name, e));
+                    continue;
+                }
+            }
+        } else {
+            errors.push(format!("No .torrent file found for {}", qbt.name));
+            continue;
+        };
+
+        if let Some(metadata) = metadata {
+            let category = qbt.category.clone().filter(|c| !c.is_empty());
+
+            // Auto-register any qBittorrent categories we haven't seen yet
+            if let Some(ref cat) = category {
+                let mut config = state.config.write().await;
+                if config.get_category(cat).is_none() {
+                    config.add_category(CategoryConfig::new(cat.clone()));
+                    let _ = state.db.save_config(&config);
+                    tracing::info!("Auto-created category \"{}\" from qBittorrent import", cat);
+                }
+            }
+
+            // Use the original qBittorrent save path if it exists,
+            // otherwise compute a category-aware path from our config
+            let torrent_save_path = if qbt.save_path.exists() {
+                qbt.save_path.clone()
+            } else {
+                let config = state.config.read().await;
+                config.effective_torrent_save_path(category.as_deref())
+            };
+
+            match state.download_manager.add_torrent(
+                metadata,
+                torrent_save_path.clone(),
+                "qBittorrent Import".to_string(),
+                category.clone(),
+            ).await {
+                Ok(hash) => {
+                    // Persist with full metadata for verify/restore
+                    persist_torrent_state(&state, &hash).await;
+                    imported += 1;
+                }
+                Err(e) => {
+                    errors.push(format!("{}: {}", qbt.name, e));
+                }
+            }
+        }
+    }
+
+    Ok(Json(ImportResponse { imported, errors }))
+}
+
+// ── NAS Management ────────────────────────────────────────────────
+
+/// Serializable NAS info
+#[derive(Serialize)]
+pub struct NasInfo {
+    pub index: usize,
+    pub name: String,
+    pub storage_type: String,
+    pub host: String,
+    pub share: String,
+    pub mount_point: String,
+    pub save_path: String,
+    pub is_active: bool,
+}
+
+/// List NAS configurations
+pub async fn list_nas(
+    State(state): State<AppState>,
+) -> Json<Vec<NasInfo>> {
+    let config = state.config.read().await;
+    let nas_list: Vec<NasInfo> = config.nas_configs.iter().enumerate().map(|(i, nas)| {
+        NasInfo {
+            index: i,
+            name: nas.name.clone(),
+            storage_type: nas.storage_type.to_string(),
+            host: nas.host.clone(),
+            share: nas.share.clone(),
+            mount_point: nas.mount_point.display().to_string(),
+            save_path: nas.full_save_path().display().to_string(),
+            is_active: config.active_nas == Some(i),
+        }
+    }).collect();
+    Json(nas_list)
+}
+
+/// Add a NAS configuration
+pub async fn add_nas(
+    State(state): State<AppState>,
+    Json(nas): Json<crate::nas::NasConfig>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if let Err(e) = nas.validate() {
+        return Err((StatusCode::BAD_REQUEST, e));
+    }
+
+    let mut config = state.config.write().await;
+    config.add_nas(nas);
+
+    state.db.save_config(&config)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(serde_json::json!({"message": "NAS added"})))
+}
+
+/// Remove a NAS configuration
+pub async fn remove_nas(
+    State(state): State<AppState>,
+    Path(index): Path<usize>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut config = state.config.write().await;
+
+    if index >= config.nas_configs.len() {
+        return Err((StatusCode::NOT_FOUND, "NAS index out of range".to_string()));
+    }
+
+    config.remove_nas(index);
+
+    state.db.save_config(&config)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(serde_json::json!({"message": "NAS removed"})))
+}
+
+// ── Category Management ───────────────────────────────────────────
+
+/// Category info returned by the API, including torrent counts
+#[derive(Serialize)]
+pub struct CategoryInfo {
+    pub name: String,
+    pub save_subpath: Option<String>,
+    pub save_path: String,
+    pub torrent_count: usize,
+}
+
+/// List all configured categories with torrent counts
+pub async fn list_categories(
+    State(state): State<AppState>,
+) -> Json<Vec<CategoryInfo>> {
+    let config = state.config.read().await;
+    let torrents = state.download_manager.get_torrents().await;
+
+    let mut infos: Vec<CategoryInfo> = config.categories.iter().map(|cat| {
+        let count = torrents.iter()
+            .filter(|t| t.category.as_deref() == Some(&cat.name))
+            .count();
+        CategoryInfo {
+            name: cat.name.clone(),
+            save_subpath: cat.save_subpath.clone(),
+            save_path: config.category_save_path(&cat.name).display().to_string(),
+            torrent_count: count,
+        }
+    }).collect();
+
+    // Also report any ad-hoc categories that exist on torrents but aren't
+    // in the configured list (e.g. from older imports)
+    for t in &torrents {
+        if let Some(ref cat) = t.category {
+            if !cat.is_empty() && !infos.iter().any(|i| i.name == *cat) {
+                let count = torrents.iter()
+                    .filter(|t2| t2.category.as_deref() == Some(cat.as_str()))
+                    .count();
+                infos.push(CategoryInfo {
+                    name: cat.clone(),
+                    save_subpath: None,
+                    save_path: config.category_save_path(cat).display().to_string(),
+                    torrent_count: count,
+                });
+            }
+        }
+    }
+
+    Json(infos)
+}
+
+/// Request body for creating a category
+#[derive(Deserialize)]
+pub struct CreateCategoryRequest {
+    pub name: String,
+    pub save_subpath: Option<String>,
+}
+
+/// Add a new category definition
+pub async fn add_category(
+    State(state): State<AppState>,
+    Json(req): Json<CreateCategoryRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if req.name.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Category name cannot be empty".to_string()));
+    }
+
+    // Reject backslash and directory traversal; allow forward slash for subcategories
+    if req.name.contains('\\') || req.name.contains("..") {
+        return Err((StatusCode::BAD_REQUEST, "Category name contains invalid characters".to_string()));
+    }
+
+    let cat = match req.save_subpath {
+        Some(ref sub) if !sub.is_empty() => CategoryConfig::with_subpath(&req.name, sub),
+        _ => CategoryConfig::new(&req.name),
+    };
+
+    let mut config = state.config.write().await;
+    if !config.add_category(cat) {
+        return Err((StatusCode::CONFLICT, format!("Category \"{}\" already exists", req.name)));
+    }
+
+    // Pre-create the directory so the user can see it immediately
+    let dir = config.category_save_path(&req.name);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        tracing::warn!("Failed to create category directory {}: {}", dir.display(), e);
+    }
+
+    state.db.save_config(&config)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(serde_json::json!({
+        "message": format!("Category \"{}\" created", req.name),
+        "save_path": dir.display().to_string()
+    })))
+}
+
+/// Remove a category definition.
+///
+/// Existing torrents that use this category keep their current save path
+/// but have their category field cleared.
+pub async fn remove_category(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut config = state.config.write().await;
+
+    if !config.remove_category(&name) {
+        return Err((StatusCode::NOT_FOUND, format!("Category \"{}\" not found", name)));
+    }
+
+    state.db.save_config(&config)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Clear category on torrents that were using it (but keep their save path)
+    let base_path = config.effective_save_path();
+    drop(config);
+
+    let torrents = state.download_manager.get_torrents().await;
+    for t in &torrents {
+        if t.category.as_deref() == Some(name.as_str()) {
+            let _ = state.download_manager
+                .set_category(&t.info_hash, None, t.save_path.clone())
+                .await;
+
+            // Update persisted state
+            if let Ok(Some(mut ts)) = state.db.get_torrent_state(&t.info_hash) {
+                ts.category = None;
+                let _ = state.db.save_torrent_state(&ts);
+            }
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "message": format!("Category \"{}\" removed", name),
+        "default_save_path": base_path.display().to_string()
+    })))
+}
+
+/// Request body for changing a torrent's category
+#[derive(Deserialize)]
+pub struct SetCategoryRequest {
+    /// New category name, or null/empty to remove the category
+    pub category: Option<String>,
+}
+
+/// Change a torrent's category.
+///
+/// This updates both the torrent's category label and its save path
+/// to the appropriate category subdirectory.
+pub async fn set_torrent_category(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+    Json(req): Json<SetCategoryRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Verify the torrent exists
+    let torrent = state.download_manager.get_torrent(&hash).await
+        .ok_or((StatusCode::NOT_FOUND, "Torrent not found".to_string()))?;
+
+    let category = req.category.filter(|c| !c.is_empty());
+
+    // Validate & auto-register category
+    if let Some(ref cat) = category {
+        // Reject backslash and directory traversal; allow forward slash for subcategories
+        if cat.contains('\\') || cat.contains("..") {
+            return Err((StatusCode::BAD_REQUEST, "Category name contains invalid characters".to_string()));
+        }
+
+        let mut config = state.config.write().await;
+        if config.get_category(cat).is_none() {
+            config.add_category(CategoryConfig::new(cat.clone()));
+            let _ = state.db.save_config(&config);
+            tracing::info!("Auto-created category \"{}\"", cat);
+        }
+    }
+
+    // Compute the new save path
+    let new_save_path = {
+        let config = state.config.read().await;
+        config.effective_torrent_save_path(category.as_deref())
+    };
+
+    // Update in the download manager
+    state.download_manager
+        .set_category(&hash, category.clone(), new_save_path.clone())
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Persist the change
+    if let Ok(Some(mut ts)) = state.db.get_torrent_state(&hash) {
+        ts.category = category.clone();
+        ts.save_path = new_save_path.clone();
+        let _ = state.db.save_torrent_state(&ts);
+    }
+
+    Ok(Json(serde_json::json!({
+        "message": format!("Category updated for {}", torrent.name),
+        "category": category,
+        "save_path": new_save_path.display().to_string()
+    })))
+}
+
+// ── Edit Torrent Properties ──────────────────────────────────────
+
+/// Request body for editing a torrent's properties.
+#[derive(Deserialize)]
+pub struct EditTorrentRequest {
+    /// New category (null or empty to clear).
+    pub category: Option<String>,
+    /// Explicit save path override.  When omitted the path is computed
+    /// from the category (or falls back to the global default).
+    pub save_path: Option<String>,
+}
+
+/// Edit a torrent's category and/or save location.
+pub async fn edit_torrent(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+    Json(req): Json<EditTorrentRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let torrent = state.download_manager.get_torrent(&hash).await
+        .ok_or((StatusCode::NOT_FOUND, "Torrent not found".to_string()))?;
+
+    let category = req.category.filter(|c| !c.is_empty());
+
+    // Validate & auto-register category
+    if let Some(ref cat) = category {
+        if cat.contains('\\') || cat.contains("..") {
+            return Err((StatusCode::BAD_REQUEST, "Category name contains invalid characters".to_string()));
+        }
+        let mut config = state.config.write().await;
+        if config.get_category(cat).is_none() {
+            config.add_category(CategoryConfig::new(cat.clone()));
+            let _ = state.db.save_config(&config);
+            tracing::info!("Auto-created category \"{}\"", cat);
+        }
+    }
+
+    // Determine the effective save path
+    let save_path: PathBuf = if let Some(ref explicit) = req.save_path {
+        let p = explicit.trim();
+        if p.is_empty() {
+            let config = state.config.read().await;
+            config.effective_torrent_save_path(category.as_deref())
+        } else {
+            PathBuf::from(p)
+        }
+    } else {
+        let config = state.config.read().await;
+        config.effective_torrent_save_path(category.as_deref())
+    };
+
+    // Apply changes
+    state.download_manager
+        .update_properties(&hash, Some(category.clone()), Some(save_path.clone()))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Persist
+    if let Ok(Some(mut ts)) = state.db.get_torrent_state(&hash) {
+        ts.category = category.clone();
+        ts.save_path = save_path.clone();
+        let _ = state.db.save_torrent_state(&ts);
+    }
+
+    Ok(Json(serde_json::json!({
+        "message": format!("Updated {}", torrent.name),
+        "category": category,
+        "save_path": save_path.display().to_string()
+    })))
+}
+
+// ── RSS Feed Management ───────────────────────────────────────────
+
+use crate::config::RssFeedConfig;
+
+/// Full RSS configuration returned by the API
+#[derive(Serialize)]
+pub struct RssConfigResponse {
+    pub poll_interval: u64,
+    pub feeds: Vec<RssFeedConfig>,
+    pub config_path: String,
+}
+
+/// Get the RSS feed configuration
+pub async fn get_rss_config(
+    State(state): State<AppState>,
+) -> Json<RssConfigResponse> {
+    let config = state.config.read().await;
+    Json(RssConfigResponse {
+        poll_interval: config.rss.poll_interval,
+        feeds: config.rss.feeds.clone(),
+        config_path: crate::config::rss_config_path().display().to_string(),
+    })
+}
+
+/// Request body for updating global RSS settings
+#[derive(Deserialize)]
+pub struct UpdateRssSettingsRequest {
+    pub poll_interval: Option<u64>,
+}
+
+/// Update global RSS settings (poll interval, etc.)
+pub async fn update_rss_config(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateRssSettingsRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut config = state.config.write().await;
+
+    if let Some(interval) = req.poll_interval {
+        if interval == 0 {
+            return Err((StatusCode::BAD_REQUEST, "poll_interval must be > 0".to_string()));
+        }
+        config.rss.poll_interval = interval;
+    }
+
+    state.db.save_config(&config)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Write the TOML config for the RSS service
+    let api_url = format!("http://localhost:{}", config.web_port);
+    if let Err(e) = config.rss.write_toml(&api_url) {
+        tracing::warn!("Failed to write RSS config TOML: {:#}", e);
+    }
+
+    Ok(Json(serde_json::json!({"message": "RSS settings updated"})))
+}
+
+/// List all RSS feeds
+pub async fn list_rss_feeds(
+    State(state): State<AppState>,
+) -> Json<Vec<RssFeedConfig>> {
+    let config = state.config.read().await;
+    Json(config.rss.feeds.clone())
+}
+
+/// Add a new RSS feed
+pub async fn add_rss_feed(
+    State(state): State<AppState>,
+    Json(feed): Json<RssFeedConfig>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Validate
+    if feed.label.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Feed label cannot be empty".to_string()));
+    }
+    if feed.url.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Feed URL cannot be empty".to_string()));
+    }
+    if feed.search.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Search pattern cannot be empty".to_string()));
+    }
+    if feed.category.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Category cannot be empty".to_string()));
+    }
+
+    // Validate regex
+    regex::Regex::new(&feed.search)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid regex: {}", e)))?;
+
+    let mut config = state.config.write().await;
+    if !config.rss.add_feed(feed.clone()) {
+        return Err((StatusCode::CONFLICT, format!("Feed \"{}\" already exists", feed.label)));
+    }
+
+    state.db.save_config(&config)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Write the TOML config for the RSS service
+    let api_url = format!("http://localhost:{}", config.web_port);
+    if let Err(e) = config.rss.write_toml(&api_url) {
+        tracing::warn!("Failed to write RSS config TOML: {:#}", e);
+    }
+
+    Ok(Json(serde_json::json!({
+        "message": format!("Feed \"{}\" added", feed.label)
+    })))
+}
+
+/// Update an existing RSS feed
+pub async fn update_rss_feed(
+    State(state): State<AppState>,
+    Path(label): Path<String>,
+    Json(feed): Json<RssFeedConfig>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Validate
+    if feed.url.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Feed URL cannot be empty".to_string()));
+    }
+    if feed.search.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Search pattern cannot be empty".to_string()));
+    }
+    if feed.category.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Category cannot be empty".to_string()));
+    }
+
+    // Validate regex
+    regex::Regex::new(&feed.search)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Invalid regex: {}", e)))?;
+
+    let mut config = state.config.write().await;
+    if !config.rss.update_feed(&label, feed) {
+        return Err((StatusCode::NOT_FOUND, format!("Feed \"{}\" not found", label)));
+    }
+
+    state.db.save_config(&config)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Write the TOML config for the RSS service
+    let api_url = format!("http://localhost:{}", config.web_port);
+    if let Err(e) = config.rss.write_toml(&api_url) {
+        tracing::warn!("Failed to write RSS config TOML: {:#}", e);
+    }
+
+    Ok(Json(serde_json::json!({"message": format!("Feed \"{}\" updated", label)})))
+}
+
+/// Delete an RSS feed
+pub async fn remove_rss_feed(
+    State(state): State<AppState>,
+    Path(label): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut config = state.config.write().await;
+
+    if !config.rss.remove_feed(&label) {
+        return Err((StatusCode::NOT_FOUND, format!("Feed \"{}\" not found", label)));
+    }
+
+    state.db.save_config(&config)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Write the TOML config for the RSS service
+    let api_url = format!("http://localhost:{}", config.web_port);
+    if let Err(e) = config.rss.write_toml(&api_url) {
+        tracing::warn!("Failed to write RSS config TOML: {:#}", e);
+    }
+
+    Ok(Json(serde_json::json!({"message": format!("Feed \"{}\" removed", label)})))
+}
+
+/// Toggle an RSS feed's enabled state
+pub async fn toggle_rss_feed(
+    State(state): State<AppState>,
+    Path(label): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut config = state.config.write().await;
+
+    let feed = config.rss.feeds.iter_mut()
+        .find(|f| f.label == label)
+        .ok_or((StatusCode::NOT_FOUND, format!("Feed \"{}\" not found", label)))?;
+
+    feed.enabled = !feed.enabled;
+    let now_enabled = feed.enabled;
+
+    state.db.save_config(&config)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Write the TOML config for the RSS service
+    let api_url = format!("http://localhost:{}", config.web_port);
+    if let Err(e) = config.rss.write_toml(&api_url) {
+        tracing::warn!("Failed to write RSS config TOML: {:#}", e);
+    }
+
+    Ok(Json(serde_json::json!({
+        "message": format!("Feed \"{}\" {}", label, if now_enabled { "enabled" } else { "disabled" }),
+        "enabled": now_enabled
+    })))
+}
