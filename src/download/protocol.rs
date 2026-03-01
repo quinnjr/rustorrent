@@ -1,6 +1,10 @@
 //! BitTorrent peer wire protocol
 
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+
 use anyhow::{Result, bail};
+use bendy::decoding::{Decoder, Object};
 
 /// BitTorrent protocol identifier
 pub const PROTOCOL_ID: &[u8] = b"BitTorrent protocol";
@@ -14,12 +18,12 @@ pub struct Handshake {
 }
 
 impl Handshake {
-    /// Create a new handshake
+    /// Create a new handshake with DHT + BEP 10 extension bits set.
     pub fn new(info_hash: [u8; 20], peer_id: [u8; 20]) -> Self {
         let mut reserved = [0u8; 8];
-        // Enable extension protocol (BEP 10)
-        reserved[5] = 0x10;
-        
+        reserved[5] |= 0x10; // BEP 10: Extension Protocol
+        reserved[7] |= 0x01; // BEP 5: DHT
+
         Self {
             info_hash,
             peer_id,
@@ -65,9 +69,14 @@ impl Handshake {
         })
     }
     
-    /// Check if extension protocol is supported
+    /// Check if extension protocol is supported (BEP 10)
     pub fn supports_extensions(&self) -> bool {
         self.reserved[5] & 0x10 != 0
+    }
+
+    /// Check if DHT is supported (BEP 5)
+    pub fn supports_dht(&self) -> bool {
+        self.reserved[7] & 0x01 != 0
     }
 }
 
@@ -326,6 +335,211 @@ impl Message {
     }
 }
 
+// ═══════════════════════════════════════════════════════════════════
+//  BEP 10 — Extension Handshake & PeX helpers
+// ═══════════════════════════════════════════════════════════════════
+
+pub const UT_PEX_ID: u8 = 1;
+
+/// Parsed extension handshake from a peer.
+#[derive(Debug, Clone)]
+pub struct ExtensionHandshake {
+    /// Extension name → local message ID (the peer's mapping).
+    pub m: HashMap<String, u8>,
+    /// Client name/version.
+    pub v: Option<String>,
+    /// DHT port the peer is listening on.
+    pub p: Option<u16>,
+}
+
+/// Build our extension handshake payload (bencoded dict sent with
+/// `Extended { id: 0, data }`).
+///
+/// Advertises `ut_pex` with ID 1 and optionally includes the DHT
+/// listen port.
+pub fn build_extension_handshake(
+    dht_port: Option<u16>,
+    enable_pex: bool,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(128);
+    buf.push(b'd');
+
+    // m dict
+    buf.extend_from_slice(b"1:md");
+    if enable_pex {
+        buf.extend_from_slice(b"6:ut_pexi1e");
+    }
+    buf.push(b'e');
+
+    // p — DHT port
+    if let Some(port) = dht_port {
+        buf.extend_from_slice(b"1:pi");
+        buf.extend_from_slice(port.to_string().as_bytes());
+        buf.push(b'e');
+    }
+
+    // v — client id
+    let v = "Rustorrent/0.1";
+    buf.extend_from_slice(b"1:v");
+    buf.extend_from_slice(v.len().to_string().as_bytes());
+    buf.push(b':');
+    buf.extend_from_slice(v.as_bytes());
+
+    buf.push(b'e');
+    buf
+}
+
+/// Parse a peer's extension handshake payload.
+pub fn parse_extension_handshake(data: &[u8]) -> Result<ExtensionHandshake> {
+    let mut m = HashMap::new();
+    let mut v = None;
+    let mut p = None;
+
+    let mut decoder = Decoder::new(data);
+    let dict = match decoder.next_object().map_err(|e| anyhow::anyhow!("{:?}", e))? {
+        Some(Object::Dict(d)) => d,
+        _ => bail!("Extension handshake is not a dict"),
+    };
+
+    let mut dict = dict;
+    while let Some(pair) = dict.next_pair().map_err(|e| anyhow::anyhow!("{:?}", e))? {
+        let (key, value) = pair;
+        match key {
+            b"m" => {
+                if let Object::Dict(mut mdict) = value {
+                    while let Some(mpair) = mdict.next_pair().map_err(|e| anyhow::anyhow!("{:?}", e))? {
+                        let (mkey, mval) = mpair;
+                        if let Object::Integer(id_str) = mval {
+                            let name = String::from_utf8_lossy(mkey).into_owned();
+                            if let Ok(id) = u8::try_from(id_str.parse::<i64>().unwrap_or(-1)) {
+                                m.insert(name, id);
+                            }
+                        }
+                    }
+                }
+            }
+            b"v" => {
+                if let Object::Bytes(bytes) = value {
+                    v = Some(String::from_utf8_lossy(bytes).into_owned());
+                }
+            }
+            b"p" => {
+                if let Object::Integer(s) = value {
+                    if let Ok(port) = s.parse::<u16>() {
+                        p = Some(port);
+                    }
+                }
+            }
+            _ => {
+                // skip unknown keys
+            }
+        }
+    }
+
+    Ok(ExtensionHandshake { m, v, p })
+}
+
+// ── PeX (BEP 11) compact peer encoding ─────────────────────────
+
+/// Encode a set of IPv4 socket addresses into the compact 6-byte format.
+pub fn encode_compact_peers(addrs: &[SocketAddr]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(addrs.len() * 6);
+    for addr in addrs {
+        if let SocketAddr::V4(v4) = addr {
+            buf.extend_from_slice(&v4.ip().octets());
+            buf.extend_from_slice(&v4.port().to_be_bytes());
+        }
+    }
+    buf
+}
+
+/// Decode compact 6-byte peer list into socket addresses.
+pub fn decode_compact_peers(data: &[u8]) -> Vec<SocketAddr> {
+    let mut peers = Vec::with_capacity(data.len() / 6);
+    for chunk in data.chunks_exact(6) {
+        let ip = Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+        let port = u16::from_be_bytes([chunk[4], chunk[5]]);
+        if port > 0 {
+            peers.push(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+        }
+    }
+    peers
+}
+
+/// Build a ut_pex message payload (bencoded dict with `added`,
+/// `added.f`, and `dropped` keys).
+pub fn build_pex_message(
+    added: &[SocketAddr],
+    dropped: &[SocketAddr],
+) -> Vec<u8> {
+    let added_compact = encode_compact_peers(added);
+    let added_flags = vec![0u8; added.len()]; // 0x00 = no special flags
+    let dropped_compact = encode_compact_peers(dropped);
+
+    let mut buf = Vec::with_capacity(64 + added_compact.len() + dropped_compact.len());
+    buf.push(b'd');
+
+    // "added" key
+    buf.extend_from_slice(b"5:added");
+    buf.extend_from_slice(added_compact.len().to_string().as_bytes());
+    buf.push(b':');
+    buf.extend_from_slice(&added_compact);
+
+    // "added.f" key
+    buf.extend_from_slice(b"7:added.f");
+    buf.extend_from_slice(added_flags.len().to_string().as_bytes());
+    buf.push(b':');
+    buf.extend_from_slice(&added_flags);
+
+    // "dropped" key
+    buf.extend_from_slice(b"7:dropped");
+    buf.extend_from_slice(dropped_compact.len().to_string().as_bytes());
+    buf.push(b':');
+    buf.extend_from_slice(&dropped_compact);
+
+    buf.push(b'e');
+    buf
+}
+
+/// Parse a ut_pex message payload, returning (added, dropped) peer lists.
+pub fn parse_pex_message(data: &[u8]) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>)> {
+    let mut added_raw: Option<Vec<u8>> = None;
+    let mut dropped_raw: Option<Vec<u8>> = None;
+
+    let mut decoder = Decoder::new(data);
+    let dict = match decoder.next_object().map_err(|e| anyhow::anyhow!("{:?}", e))? {
+        Some(Object::Dict(d)) => d,
+        _ => bail!("PeX message is not a dict"),
+    };
+
+    let mut dict = dict;
+    while let Some(pair) = dict.next_pair().map_err(|e| anyhow::anyhow!("{:?}", e))? {
+        let (key, value) = pair;
+        match key {
+            b"added" => {
+                if let Object::Bytes(bytes) = value {
+                    added_raw = Some(bytes.to_vec());
+                }
+            }
+            b"dropped" => {
+                if let Object::Bytes(bytes) = value {
+                    dropped_raw = Some(bytes.to_vec());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let added = added_raw
+        .map(|r| decode_compact_peers(&r))
+        .unwrap_or_default();
+    let dropped = dropped_raw
+        .map(|r| decode_compact_peers(&r))
+        .unwrap_or_default();
+
+    Ok((added, dropped))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,9 +566,15 @@ mod tests {
         #[test]
         fn test_handshake_extension_protocol_enabled() {
             let handshake = create_test_handshake();
-            // Reserved byte 5, bit 4 should be set for extension protocol
             assert!(handshake.supports_extensions());
             assert_eq!(handshake.reserved[5] & 0x10, 0x10);
+        }
+
+        #[test]
+        fn test_handshake_dht_enabled() {
+            let handshake = create_test_handshake();
+            assert!(handshake.supports_dht());
+            assert_eq!(handshake.reserved[7] & 0x01, 0x01);
         }
         
         #[test]
@@ -610,9 +830,9 @@ mod tests {
         
         #[test]
         fn test_unknown_message_type() {
-            let data = [99]; // Unknown type
-            let result = Message::deserialize(&data);
-            assert!(result.is_err());
+            let data = [99]; // Unknown type — treated as no-op (KeepAlive)
+            let result = Message::deserialize(&data).unwrap();
+            assert!(matches!(result, Message::KeepAlive));
         }
         
         #[test]
@@ -691,6 +911,79 @@ mod tests {
         fn test_extended_roundtrip() {
             test_message_roundtrip(Message::Extended { id: 0, data: vec![] });
             test_message_roundtrip(Message::Extended { id: 1, data: b"test data".to_vec() });
+        }
+    }
+
+    mod extension_handshake {
+        use super::*;
+
+        #[test]
+        fn test_build_and_parse_extension_handshake_with_pex_and_dht() {
+            let payload = build_extension_handshake(Some(6881), true);
+            let hs = parse_extension_handshake(&payload).unwrap();
+
+            assert_eq!(hs.m.get("ut_pex"), Some(&1u8));
+            assert_eq!(hs.p, Some(6881));
+            assert_eq!(hs.v.as_deref(), Some("Rustorrent/0.1"));
+        }
+
+        #[test]
+        fn test_build_extension_handshake_no_dht() {
+            let payload = build_extension_handshake(None, true);
+            let hs = parse_extension_handshake(&payload).unwrap();
+
+            assert_eq!(hs.m.get("ut_pex"), Some(&1u8));
+            assert_eq!(hs.p, None);
+        }
+
+        #[test]
+        fn test_build_extension_handshake_no_pex() {
+            let payload = build_extension_handshake(Some(6881), false);
+            let hs = parse_extension_handshake(&payload).unwrap();
+
+            assert!(hs.m.get("ut_pex").is_none());
+            assert_eq!(hs.p, Some(6881));
+        }
+    }
+
+    mod pex {
+        use super::*;
+
+        #[test]
+        fn test_compact_peers_roundtrip() {
+            let addrs = vec![
+                "192.168.1.1:6881".parse().unwrap(),
+                "10.0.0.1:51413".parse().unwrap(),
+            ];
+            let encoded = encode_compact_peers(&addrs);
+            assert_eq!(encoded.len(), 12);
+
+            let decoded = decode_compact_peers(&encoded);
+            assert_eq!(decoded, addrs);
+        }
+
+        #[test]
+        fn test_pex_message_roundtrip() {
+            let added: Vec<SocketAddr> = vec![
+                "192.168.1.1:6881".parse().unwrap(),
+            ];
+            let dropped: Vec<SocketAddr> = vec![
+                "10.0.0.1:51413".parse().unwrap(),
+            ];
+
+            let payload = build_pex_message(&added, &dropped);
+            let (parsed_added, parsed_dropped) = parse_pex_message(&payload).unwrap();
+
+            assert_eq!(parsed_added, added);
+            assert_eq!(parsed_dropped, dropped);
+        }
+
+        #[test]
+        fn test_pex_empty_lists() {
+            let payload = build_pex_message(&[], &[]);
+            let (added, dropped) = parse_pex_message(&payload).unwrap();
+            assert!(added.is_empty());
+            assert!(dropped.is_empty());
         }
     }
 }

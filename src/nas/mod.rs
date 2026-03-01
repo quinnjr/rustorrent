@@ -4,8 +4,7 @@
 mod storage;
 mod connection;
 
-pub use storage::{StorageLocation, StorageType};
-pub use connection::{NasConnection, NasStatus, ConnectionConfig};
+pub use storage::StorageType;
 
 use std::path::PathBuf;
 use serde::{Deserialize, Serialize};

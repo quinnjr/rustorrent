@@ -18,7 +18,12 @@ use tokio::sync::{broadcast, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::torrent::TorrentMetadata;
-use super::protocol::{Handshake, Message};
+use super::protocol::{
+    Handshake, Message,
+    build_extension_handshake, parse_extension_handshake, parse_pex_message,
+    UT_PEX_ID,
+};
+use super::dht::DhtNode;
 use super::tracker::{AnnounceEvent, TrackerClient};
 use super::{DownloadConfig, DownloadEvent};
 
@@ -79,6 +84,8 @@ pub struct SeedingEngine {
     connected_addrs: Arc<RwLock<HashSet<(String, SocketAddr)>>>,
     /// Background handles.
     _handles: Vec<JoinHandle<()>>,
+    /// DHT node (None if disabled).
+    dht: Option<Arc<DhtNode>>,
 }
 
 impl SeedingEngine {
@@ -87,6 +94,7 @@ impl SeedingEngine {
         peer_id: [u8; 20],
         config: Arc<RwLock<DownloadConfig>>,
         event_tx: broadcast::Sender<DownloadEvent>,
+        dht: Option<Arc<DhtNode>>,
     ) -> Self {
         Self {
             entries: Arc::new(RwLock::new(HashMap::new())),
@@ -96,6 +104,7 @@ impl SeedingEngine {
             event_tx,
             connected_addrs: Arc::new(RwLock::new(HashSet::new())),
             _handles: Vec::new(),
+            dht,
         }
     }
 
@@ -112,12 +121,18 @@ impl SeedingEngine {
         *self.listen_port.write().await = bound_port;
         tracing::info!("Seeding engine listening on port {}", bound_port);
 
+        let dht_port = self.dht.as_ref().map(|d| d.port());
+        let enable_pex = {
+            let cfg = self.config.read().await;
+            cfg.enable_pex
+        };
+
         // Spawn TCP accept loop.
         let entries = self.entries.clone();
         let peer_id = self.peer_id;
         let event_tx = self.event_tx.clone();
         let h1 = tokio::spawn(async move {
-            Self::accept_loop(listener, entries, peer_id, event_tx).await;
+            Self::accept_loop(listener, entries, peer_id, event_tx, dht_port, enable_pex).await;
         });
 
         // Spawn tracker announce loop (also connects out to peers).
@@ -127,7 +142,7 @@ impl SeedingEngine {
         let event_tx2 = self.event_tx.clone();
         let connected2 = self.connected_addrs.clone();
         let h2 = tokio::spawn(async move {
-            Self::announce_loop(entries2, peer_id2, listen_port, event_tx2, connected2).await;
+            Self::announce_loop(entries2, peer_id2, listen_port, event_tx2, connected2, dht_port, enable_pex).await;
         });
 
         self._handles.push(h1);
@@ -192,6 +207,8 @@ impl SeedingEngine {
         entries: Arc<RwLock<HashMap<String, SeedEntry>>>,
         our_peer_id: [u8; 20],
         event_tx: broadcast::Sender<DownloadEvent>,
+        dht_port: Option<u16>,
+        enable_pex: bool,
     ) {
         loop {
             match listener.accept().await {
@@ -201,7 +218,7 @@ impl SeedingEngine {
                     let event_tx = event_tx.clone();
                     tokio::spawn(async move {
                         if let Err(e) =
-                            Self::handle_peer(stream, addr, entries, our_peer_id, event_tx).await
+                            Self::handle_peer(stream, addr, entries, our_peer_id, event_tx, dht_port, enable_pex).await
                         {
                             tracing::debug!("Peer {} disconnected: {:#}", addr, e);
                         }
@@ -216,12 +233,15 @@ impl SeedingEngine {
     }
 
     /// Handle a single peer connection (handshake → message loop).
+    #[allow(clippy::too_many_arguments)]
     async fn handle_peer(
         mut stream: TcpStream,
         addr: SocketAddr,
         entries: Arc<RwLock<HashMap<String, SeedEntry>>>,
         our_peer_id: [u8; 20],
         event_tx: broadcast::Sender<DownloadEvent>,
+        dht_port: Option<u16>,
+        enable_pex: bool,
     ) -> Result<()> {
         // Set TCP keepalive / timeouts.
         stream.set_nodelay(true)?;
@@ -338,10 +358,30 @@ impl SeedingEngine {
                 Ok(Message::RejectRequest { .. }) => {}
                 Ok(Message::KeepAlive) => {}
                 Ok(Message::Cancel { .. }) => {}
-                Ok(Message::Port(_)) => {}
-                Ok(Message::Extended { id: 0, .. }) => {
-                    // Extension handshake (BEP 10) — respond with our own
-                    Self::send_extension_handshake(&mut stream).await?;
+                Ok(Message::Port(_port)) => {
+                    tracing::debug!("Peer {} advertises DHT port {}", addr, _port);
+                }
+                Ok(Message::Extended { id: 0, data }) => {
+                    // BEP 10: Extension handshake — respond with ours.
+                    Self::send_ext_handshake(&mut stream, dht_port, enable_pex).await?;
+                    if let Ok(hs) = parse_extension_handshake(&data) {
+                        tracing::debug!(
+                            "Peer {} extension handshake: client={:?}, m={:?}",
+                            addr, hs.v, hs.m,
+                        );
+                    }
+                }
+                Ok(Message::Extended { id, data }) if id == UT_PEX_ID => {
+                    if enable_pex {
+                        if let Ok((added, _dropped)) = parse_pex_message(&data) {
+                            if !added.is_empty() {
+                                tracing::debug!(
+                                    "PeX from seeding peer {}: {} added peers",
+                                    addr, added.len(),
+                                );
+                            }
+                        }
+                    }
                 }
                 Ok(Message::Extended { .. }) => {}
                 Ok(_) => {}
@@ -372,7 +412,7 @@ impl SeedingEngine {
     ) -> Result<Vec<u8>> {
         let meta = &entry.metadata;
         let save_path = entry.save_path.clone();
-        let piece_length = meta.piece_length as u64;
+        let piece_length = meta.piece_length;
         let files = meta.files.clone();
         let name = meta.name.clone();
         let is_single = meta.is_single_file;
@@ -428,7 +468,7 @@ impl SeedingEngine {
         if num_pieces == 0 {
             return vec![];
         }
-        let bf_len = (num_pieces + 7) / 8;
+        let bf_len = num_pieces.div_ceil(8);
         let mut bitfield = vec![0xFFu8; bf_len];
         // Clear spare bits in the last byte
         let spare = bf_len * 8 - num_pieces;
@@ -447,13 +487,16 @@ impl SeedingEngine {
         Ok(())
     }
 
-    /// Send a minimal BEP 10 extension handshake.
-    async fn send_extension_handshake(stream: &mut BufReader<TcpStream>) -> Result<()> {
-        // Minimal bencoded dict: d1:v13:Rustorrent/1e
-        let payload = b"d1:v14:Rustorrent/0.1e";
+    /// Send a BEP 10 extension handshake with ut_pex and optional DHT port.
+    async fn send_ext_handshake(
+        stream: &mut BufReader<TcpStream>,
+        dht_port: Option<u16>,
+        enable_pex: bool,
+    ) -> Result<()> {
+        let payload = build_extension_handshake(dht_port, enable_pex);
         Self::send_msg(stream, &Message::Extended {
             id: 0,
-            data: payload.to_vec(),
+            data: payload,
         }).await
     }
 
@@ -526,6 +569,8 @@ impl SeedingEngine {
         listen_port: Arc<RwLock<u16>>,
         event_tx: broadcast::Sender<DownloadEvent>,
         connected_addrs: Arc<RwLock<HashSet<(String, SocketAddr)>>>,
+        dht_port: Option<u16>,
+        enable_pex: bool,
     ) {
         // Wait a moment for the listener to be ready.
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -631,7 +676,7 @@ impl SeedingEngine {
                                 tokio::spawn(async move {
                                     let _permit = osem_c.acquire().await;
                                     if let Err(e) = Self::connect_to_peer(
-                                        addr, &entry_c2, peer_id, etx,
+                                        addr, &entry_c2, peer_id, etx, dht_port, enable_pex,
                                     ).await {
                                         tracing::debug!(
                                             "Outbound peer {} for {} failed: {:#}",
@@ -670,11 +715,14 @@ impl SeedingEngine {
     }
 
     /// Connect outbound to a peer and serve pieces (seeder-initiated).
+    #[allow(clippy::too_many_arguments)]
     async fn connect_to_peer(
         addr: SocketAddr,
         entry: &SeedEntry,
         our_peer_id: [u8; 20],
         event_tx: broadcast::Sender<DownloadEvent>,
+        dht_port: Option<u16>,
+        enable_pex: bool,
     ) -> Result<()> {
         // Connect with timeout
         let mut stream = tokio::time::timeout(
@@ -732,7 +780,7 @@ impl SeedingEngine {
 
         // If both sides support BEP 10, send our extension handshake first
         if peer_ext {
-            Self::send_extension_handshake(&mut stream).await?;
+            Self::send_ext_handshake(&mut stream, dht_port, enable_pex).await?;
         }
 
         // Send bitfield (all pieces available)
@@ -797,9 +845,29 @@ impl SeedingEngine {
                 Ok(Message::RejectRequest { .. }) => {}
                 Ok(Message::KeepAlive) => {}
                 Ok(Message::Cancel { .. }) => {}
-                Ok(Message::Port(_)) => {}
-                Ok(Message::Extended { id: 0, .. }) => {
-                    // BEP 10 — we already sent ours proactively.
+                Ok(Message::Port(_port)) => {
+                    tracing::debug!("Peer {} advertises DHT port {}", addr, _port);
+                }
+                Ok(Message::Extended { id: 0, data }) => {
+                    // BEP 10 — we already sent ours proactively, just parse theirs.
+                    if let Ok(hs) = parse_extension_handshake(&data) {
+                        tracing::debug!(
+                            "Peer {} extension handshake: client={:?}, m={:?}",
+                            addr, hs.v, hs.m,
+                        );
+                    }
+                }
+                Ok(Message::Extended { id, data }) if id == UT_PEX_ID => {
+                    if enable_pex {
+                        if let Ok((added, _dropped)) = parse_pex_message(&data) {
+                            if !added.is_empty() {
+                                tracing::debug!(
+                                    "PeX from outbound seeding peer {}: {} added peers",
+                                    addr, added.len(),
+                                );
+                            }
+                        }
+                    }
                 }
                 Ok(Message::Extended { .. }) => {}
                 Ok(_) => {}

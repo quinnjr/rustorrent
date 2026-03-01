@@ -77,20 +77,28 @@ pub struct TrackerClient {
 impl TrackerClient {
     /// Create a new tracker client
     pub fn new(info_hash: String, trackers: Vec<String>) -> Self {
-        // Generate peer ID
+        Self::with_client(info_hash, trackers, None)
+    }
+
+    /// Create with a shared HTTP client to enable connection reuse.
+    pub fn with_client(info_hash: String, trackers: Vec<String>, client: Option<Client>) -> Self {
         let mut peer_id = [0u8; 20];
         peer_id[0..8].copy_from_slice(b"-RT0001-");
-        for i in 8..20 {
-            peer_id[i] = rand::random();
+        for byte in &mut peer_id[8..20] {
+            *byte = rand::random();
         }
-        
+
+        let http_client = client.unwrap_or_else(|| {
+            Client::builder()
+                .timeout(std::time::Duration::from_secs(30))
+                .build()
+                .unwrap_or_default()
+        });
+
         Self {
             info_hash,
             trackers,
-            http_client: Client::builder()
-                .timeout(std::time::Duration::from_secs(30))
-                .build()
-                .unwrap_or_default(),
+            http_client,
             peer_id,
             port: 6881,
             uploaded: 0,

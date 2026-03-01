@@ -7,20 +7,26 @@ Rustorrent is designed to run as a background service on a NAS or home server, e
 ## Features
 
 - **Headless operation** -- runs as a daemon with no desktop dependencies
-- **Web UI** -- TailwindCSS dark-theme SPA served on a configurable port, with live updates over WebSocket
+- **Web UI** -- Svelte 5 SPA with compiled TailwindCSS, dark theme, and live updates over Server-Sent Events
 - **qBittorrent import** -- import torrents, categories, and metadata from an existing qBittorrent installation (fastresume + SQLite)
 - **NAS storage** -- first-class support for SMB/CIFS, NFS, and WebDAV mount points
 - **mDNS completion announcements** -- broadcasts completed torrents to the LAN so other instances can discover them in real time
+- **RSS feed subscriptions** -- automatically download new torrents from RSS feeds with per-feed filtering
 - **Embedded database** -- all configuration and torrent state stored in redb (no external database required)
-- **BitTorrent protocol** -- DHT, PeX, LPD, tracker announces (HTTP/UDP), and the peer wire protocol
+- **BitTorrent protocol** -- tracker announces (HTTP), rarest-first piece selection, pipelined block requests, and the peer wire protocol
 - **File scanning** -- detects already-downloaded content and optionally verifies piece hashes
-- **Single binary** -- the web UI is embedded at compile time; deploy one file and go
+- **JWT authentication** -- cookie-based JWT auth with sliding-window refresh
+- **Bulk operations** -- add multiple torrents at once, assign categories in bulk
+- **Single binary** -- the web UI is compiled and embedded at build time via `rust-embed`; deploy one file and go
 
 ## Building
 
-Requires **Rust 1.85+** (edition 2024).
+Requires **Rust 1.85+** (edition 2024) and **pnpm** for the frontend.
 
 ```bash
+# Build the frontend first
+cd frontend && pnpm install && pnpm build && cd ..
+
 # Debug build
 cargo build --workspace
 
@@ -28,12 +34,13 @@ cargo build --workspace
 cargo build --workspace --release
 ```
 
-The workspace produces two binaries:
+The workspace contains three crates:
 
-| Binary | Crate | Description |
-|---|---|---|
-| `rustorrent` | root | The torrent client + web server |
-| `rustorrent-mdns` | `crates/rustorrent-mdns` | Standalone mDNS listener CLI |
+| Crate | Description |
+|---|---|
+| `rustorrent` (root) | The torrent client + web server |
+| `rustorrent-mdns` | mDNS-SD library + standalone listener CLI |
+| `rustorrent-rss` | RSS feed parsing and subscription management |
 
 ## Quick Start
 
@@ -62,8 +69,6 @@ Defaults on first run:
 | Web port | `8080` |
 | Max concurrent downloads | `5` |
 | Max peers per torrent | `50` |
-| DHT | enabled |
-| Peer Exchange | enabled |
 | Auto-start new downloads | yes |
 
 ### Environment Variables
@@ -77,23 +82,57 @@ Defaults on first run:
 
 All endpoints are under `/api`. The web UI consumes these same routes.
 
+### Torrents
+
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/torrents` | List all torrents |
 | `POST` | `/api/torrents` | Add torrent (multipart file or magnet) |
+| `POST` | `/api/torrents/bulk` | Bulk-add multiple torrents |
 | `GET` | `/api/torrents/:hash` | Get single torrent |
 | `DELETE` | `/api/torrents/:hash` | Remove torrent |
 | `POST` | `/api/torrents/:hash/start` | Start/resume download |
 | `POST` | `/api/torrents/:hash/pause` | Pause download |
 | `POST` | `/api/torrents/:hash/recheck` | Re-verify piece hashes |
+| `POST` | `/api/torrents/:hash/verify` | Verify torrent files |
+| `PUT` | `/api/torrents/:hash/category` | Set torrent category |
+| `PUT` | `/api/torrents/:hash/edit` | Edit torrent properties |
+
+### Categories
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/categories` | List categories |
+| `POST` | `/api/categories` | Create category |
+| `DELETE` | `/api/categories/:name` | Delete category |
+
+### RSS Feeds
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/rss` | Get RSS configuration |
+| `PUT` | `/api/rss` | Update RSS configuration |
+| `GET` | `/api/rss/feeds` | List RSS feeds |
+| `POST` | `/api/rss/feeds` | Add RSS feed |
+| `PUT` | `/api/rss/feeds/:label` | Update RSS feed |
+| `DELETE` | `/api/rss/feeds/:label` | Delete RSS feed |
+| `POST` | `/api/rss/feeds/:label/toggle` | Enable/disable RSS feed |
+
+### System
+
+| Method | Path | Description |
+|---|---|---|
 | `GET` | `/api/stats` | Global transfer statistics |
 | `GET` | `/api/config` | Read configuration |
 | `PUT` | `/api/config` | Update configuration |
+| `GET` | `/api/auth/status` | Check authentication status |
+| `POST` | `/api/login` | Log in (returns JWT cookie) |
+| `GET` | `/logout` | Log out (clears cookie) |
 | `POST` | `/api/import/qbittorrent` | Import from qBittorrent |
 | `GET` | `/api/nas` | List NAS mounts |
 | `POST` | `/api/nas` | Add NAS mount |
 | `DELETE` | `/api/nas/:index` | Remove NAS mount |
-| `GET` | `/ws` | WebSocket for live updates |
+| `GET` | `/events` | Server-Sent Events stream for live updates |
 
 ## mDNS Completion Announcements
 
@@ -136,6 +175,7 @@ The systemd unit runs as a dedicated `rustorrent` user with hardened sandboxing,
 FROM rust:1.85 AS build
 WORKDIR /src
 COPY . .
+RUN npm install -g pnpm && cd frontend && pnpm install && pnpm build && cd ..
 RUN cargo build --release --bin rustorrent
 
 FROM debian:bookworm-slim
@@ -147,6 +187,16 @@ VOLUME /data
 CMD ["rustorrent"]
 ```
 
+## Benchmarks
+
+Criterion benchmarks are available for critical paths:
+
+```bash
+cargo bench --bench piece_hashing
+```
+
+Covers SHA1 hashing throughput at various piece sizes, raw-bytes vs hex-string hash comparison, and piece selection algorithm performance.
+
 ## Project Layout
 
 ```
@@ -155,21 +205,28 @@ rustorrent/
 │   ├── main.rs            # Entry point, daemon startup
 │   ├── config/            # AppConfig, themes, paths
 │   ├── db/                # redb persistence layer
-│   ├── web/               # Axum router, REST handlers, WebSocket
+│   ├── web/               # Axum router, REST handlers, SSE
 │   ├── torrent/           # Metadata parsing, piece management
-│   ├── download/          # Download manager, peer wire protocol, trackers
+│   ├── download/          # Download engine, peer wire protocol, trackers
 │   ├── qbittorrent/       # qBittorrent fastresume + SQLite import
 │   ├── nas/               # SMB/NFS/WebDAV connection management
 │   └── scanner/           # File presence checking, hash verification
+├── frontend/              # Svelte 5 + Vite + TailwindCSS v4 SPA
+│   ├── src/
+│   │   ├── components/    # Svelte UI components
+│   │   └── lib/           # Stores, API client, SSE, utilities
+│   ├── index.html         # Main app entry
+│   └── login.html         # Login page entry
 ├── crates/
-│   └── rustorrent-mdns/   # mDNS-SD library + standalone listener CLI
-├── assets/
-│   └── index.html         # Web UI SPA (embedded into binary)
+│   ├── rustorrent-mdns/   # mDNS-SD library + standalone listener CLI
+│   └── rustorrent-rss/    # RSS feed parsing and subscriptions
+├── benches/               # Criterion benchmarks
 └── pkg/
-    ├── rustorrent-git/    # Arch PKGBUILD + systemd units
-    └── rustorrent-mdns-git/
+    ├── rustorrent-git/        # Arch PKGBUILD + systemd units
+    ├── rustorrent-mdns-git/
+    └── rustorrent-rss-git/
 ```
 
 ## License
 
-MIT -- Joseph R. Quinn &lt;quinn.josephr@protonmail.com&gt;
+MIT -- Joseph R. Quinn <quinn.josephr@protonmail.com>

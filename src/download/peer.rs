@@ -12,8 +12,10 @@ use super::protocol::{Message, Handshake};
 
 /// State of a peer connection
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub enum PeerState {
     /// Not connected
+    #[default]
     Disconnected,
     /// Connection in progress
     Connecting,
@@ -25,11 +27,6 @@ pub enum PeerState {
     Disconnecting,
 }
 
-impl Default for PeerState {
-    fn default() -> Self {
-        Self::Disconnected
-    }
-}
 
 /// A peer in the swarm
 #[derive(Debug)]

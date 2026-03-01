@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 use std::fs;
-use anyhow::{Result, Context};
 use walkdir::WalkDir;
 
 use crate::torrent::{TorrentMetadata, FileInfo};

@@ -3,14 +3,21 @@ FROM rust:1-bookworm AS builder
 
 WORKDIR /build
 
-# Install build dependencies (openssl headers for reqwest, node/pnpm for asset build)
+# Install build dependencies (openssl headers for reqwest, Node 20 for Vite/Svelte)
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         pkg-config \
         libssl-dev \
         curl \
-        nodejs \
-        npm \
+        ca-certificates \
+        gnupg \
+    && mkdir -p /etc/apt/keyrings \
+    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key \
+       | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_20.x nodistro main" \
+       > /etc/apt/sources.list.d/nodesource.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends nodejs \
     && npm install -g pnpm \
     && rm -rf /var/lib/apt/lists/*
 
@@ -30,10 +37,13 @@ RUN mkdir -p src \
     cargo build --release --workspace 2>/dev/null || true && \
     rm -rf src crates/rustorrent-mdns/src crates/rustorrent-rss/src
 
-# Copy actual source, assets, and build script
-COPY build.rs build.rs
+# Build frontend (Svelte + Vite + TailwindCSS)
+COPY frontend/ frontend/
+RUN cd frontend && pnpm install --frozen-lockfile && pnpm build
+
+# Copy actual source, benchmarks, and crates
 COPY src/ src/
-COPY assets/ assets/
+COPY benches/ benches/
 COPY crates/ crates/
 
 # Force cargo to see the new source files (timestamps from COPY may not

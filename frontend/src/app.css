@@ -1,0 +1,26 @@
+@import "tailwindcss";
+@import "@fortawesome/fontawesome-free/css/all.min.css";
+
+@theme {
+  --color-surface-900: #0f1117;
+  --color-surface-800: #181a24;
+  --color-surface-700: #232636;
+  --color-surface-600: #2e3247;
+}
+
+@keyframes pulse-slow {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .6; }
+}
+
+@utility animate-pulse-slow {
+  animation: pulse-slow 2s ease-in-out infinite;
+}
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #374151; border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: #4b5563; }
+
+.torrent-row:hover { background: rgba(59,130,246,0.06); }
+.torrent-row.selected { background: rgba(59,130,246,0.12); border-left: 3px solid #3b82f6; }

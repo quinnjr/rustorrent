@@ -9,8 +9,10 @@ use super::{NasConfig, StorageType};
 
 /// Connection status
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum NasStatus {
     /// Not connected
+    #[default]
     Disconnected,
     /// Attempting to connect
     Connecting,
@@ -22,11 +24,6 @@ pub enum NasStatus {
     Unknown,
 }
 
-impl Default for NasStatus {
-    fn default() -> Self {
-        Self::Disconnected
-    }
-}
 
 impl std::fmt::Display for NasStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

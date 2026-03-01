@@ -1,7 +1,7 @@
 //! Torrent metadata structures
 
-use std::path::PathBuf;
-use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Information about a single file in a torrent
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,8 +47,9 @@ pub struct TorrentMetadata {
     pub piece_length: u64,
     /// Number of pieces
     pub num_pieces: usize,
-    /// SHA1 hashes of each piece (hex strings)
-    pub piece_hashes: Vec<String>,
+    /// SHA1 hashes of each piece (raw 20-byte digests)
+    #[serde(deserialize_with = "deserialize_piece_hashes")]
+    pub piece_hashes: Vec<[u8; 20]>,
     /// List of files
     pub files: Vec<FileInfo>,
     /// Whether this is a single-file torrent
@@ -65,6 +66,34 @@ pub struct TorrentMetadata {
     pub creation_date: Option<i64>,
     /// Private torrent flag
     pub is_private: bool,
+}
+
+/// Deserialize piece hashes from either the new `[[u8; 20], ...]` format or
+/// the legacy `["hex_string", ...]` format stored in older databases.
+fn deserialize_piece_hashes<'de, D>(deserializer: D) -> Result<Vec<[u8; 20]>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum HashEntry {
+        Bytes([u8; 20]),
+        Hex(String),
+    }
+
+    let entries: Vec<HashEntry> = Vec::deserialize(deserializer)?;
+    entries
+        .into_iter()
+        .map(|e| match e {
+            HashEntry::Bytes(b) => Ok(b),
+            HashEntry::Hex(s) => {
+                let bytes = hex::decode(&s).map_err(serde::de::Error::custom)?;
+                bytes
+                    .try_into()
+                    .map_err(|_| serde::de::Error::custom("SHA1 hash must be 20 bytes"))
+            }
+        })
+        .collect()
 }
 
 impl TorrentMetadata {
@@ -88,7 +117,7 @@ impl TorrentMetadata {
     }
     
     /// Get the expected path for a file on disk
-    pub fn file_path(&self, file_index: usize, base_path: &PathBuf) -> Option<PathBuf> {
+    pub fn file_path(&self, file_index: usize, base_path: &Path) -> Option<PathBuf> {
         self.files.get(file_index).map(|f| {
             if self.is_single_file {
                 base_path.join(&f.path)
@@ -125,7 +154,7 @@ mod tests {
             total_size: 1024 * 1024, // 1 MB
             piece_length: 16384,
             num_pieces: 64,
-            piece_hashes: (0..64).map(|i| format!("hash_{}", i)).collect(),
+            piece_hashes: (0..64).map(|i| { let mut h = [0u8; 20]; h[0] = i as u8; h }).collect(),
             files: vec![
                 FileInfo {
                     path: PathBuf::from("file1.txt"),

@@ -25,7 +25,7 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex, RwLock};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use download::{DownloadManager, DownloadEvent, SeedingEngine, DownloadEngine};
+use download::{DownloadManager, DownloadEvent, SeedingEngine, DownloadEngine, DhtNode};
 use rustorrent_mdns::{MdnsAnnouncer, MdnsListener, CompletionAnnouncement, DiscoveryEvent};
 
 /// Application name
@@ -230,6 +230,31 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // ── DHT node ──────────────────────────────────────────────────
+    let dht_node = {
+        let config_arc = download_manager.config_arc();
+        let cfg = config_arc.read().await;
+        let enable_dht = cfg.enable_dht;
+        let dht_port = cfg.port_range.0;
+        drop(cfg);
+
+        if enable_dht {
+            match DhtNode::new(dht_port) {
+                Ok(node) => {
+                    tracing::info!("DHT node started on port {}", node.port());
+                    Some(Arc::new(node))
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to start DHT node: {:#}", e);
+                    None
+                }
+            }
+        } else {
+            tracing::info!("DHT disabled by configuration");
+            None
+        }
+    };
+
     // ── Seeding engine ────────────────────────────────────────────
     // Spin up background tasks that announce to trackers and serve
     // piece data to peers for all torrents in Seeding state.
@@ -237,6 +262,7 @@ async fn main() -> anyhow::Result<()> {
         download_manager.peer_id(),
         download_manager.config_arc(),
         download_manager.event_sender(),
+        dht_node.clone(),
     );
     match seeding_engine.start().await {
         Ok(()) => {
@@ -267,6 +293,7 @@ async fn main() -> anyhow::Result<()> {
         download_manager.peer_id(),
         download_manager.config_arc(),
         download_manager.event_sender(),
+        dht_node.clone(),
     ));
     let _download_handle = download_engine.clone().start();
     tracing::info!("Download engine started");
@@ -370,6 +397,55 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => {
             tracing::warn!("mDNS listener unavailable: {}", e);
         }
+    }
+
+    // ── Persist torrent state on download completion ───────────────────
+    // After maybe_move_completed runs, the save_path may have changed
+    // from the incomplete dir to the final category path.  Persist so
+    // the correct path survives a restart.
+    {
+        let mut completion_rx = event_tx.subscribe();
+        let dm = download_manager.clone();
+        let db = database.clone();
+        tokio::spawn(async move {
+            loop {
+                match completion_rx.recv().await {
+                    Ok(DownloadEvent::DownloadCompleted(info_hash)) => {
+                        if let Some(torrent) = dm.get_torrent(&info_hash).await {
+                            let save_path = dm.get_final_save_path(&info_hash).await
+                                .unwrap_or_else(|| torrent.save_path.clone());
+                            let ts = crate::config::TorrentState {
+                                info_hash: torrent.info_hash.clone(),
+                                name: torrent.name.clone(),
+                                save_path,
+                                torrent_file: torrent.torrent_file.clone(),
+                                added_at: torrent.added_at.timestamp(),
+                                completed: true,
+                                downloaded: torrent.downloaded,
+                                uploaded: torrent.uploaded,
+                                category: torrent.category.clone(),
+                                tags: torrent.tags.clone(),
+                                metadata: Some(torrent.metadata.clone()),
+                                trackers: torrent.trackers.clone(),
+                                status: Some(torrent.status.to_string()),
+                                progress: Some(torrent.progress),
+                            };
+                            if let Err(e) = db.save_torrent_state(&ts) {
+                                tracing::warn!(
+                                    "Failed to persist completed state for {}: {}",
+                                    info_hash, e
+                                );
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::debug!("Completion persister lagged by {} events", n);
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
     }
 
     // ── Periodic seed ratio enforcement ──────────────────────────────

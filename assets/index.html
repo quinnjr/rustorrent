@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="en" class="h-full">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Rustorrent</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" integrity="sha512-DTOQO9RWCH3ppGqcWaEA1BIZOC6xxalwEsw9c2QQeAIftl+Vegovlnee1c9QX4TctnWMn13TZye+giMm8e2LwA==" crossorigin="anonymous" referrerpolicy="no-referrer" />
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        surface: { 900: '#0f1117', 800: '#181a24', 700: '#232636', 600: '#2e3247' },
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        @keyframes pulse-slow { 0%, 100% { opacity: 1; } 50% { opacity: .6; } }
+        .animate-pulse-slow { animation: pulse-slow 2s ease-in-out infinite; }
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: transparent; }
+        ::-webkit-scrollbar-thumb { background: #374151; border-radius: 3px; }
+        ::-webkit-scrollbar-thumb:hover { background: #4b5563; }
+        .torrent-row:hover { background: rgba(59,130,246,0.06); }
+        .torrent-row.selected { background: rgba(59,130,246,0.12); border-left: 3px solid #3b82f6; }
+    </style>
+</head>
+<body class="h-full bg-surface-900 text-gray-100 dark overflow-hidden">
+    <div id="app" class="h-full flex flex-col">
+        <!-- Header -->
+        <header class="bg-surface-800 border-b border-gray-700/50 px-4 py-2.5 flex items-center gap-4 shrink-0">
+            <div class="flex items-center gap-2">
+                <div class="w-7 h-7 bg-blue-600 rounded-lg flex items-center justify-center text-sm"><i class="fa-solid fa-bolt"></i></div>
+                <h1 class="text-base font-semibold tracking-tight">Rustorrent</h1>
+            </div>
+            <!-- Toolbar -->
+            <div class="flex items-center gap-2 ml-4">
+                <button data-action="show-modal" data-modal="addModal" class="bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium px-3 py-1.5 rounded-md transition"><i class="fa-solid fa-plus mr-1.5"></i>Add Torrent</button>
+                <button data-action="show-modal" data-modal="importModal" class="bg-surface-600 hover:bg-surface-700 text-gray-200 text-xs font-medium px-3 py-1.5 rounded-md border border-gray-600/50 transition"><i class="fa-solid fa-file-import mr-1.5"></i>Import qBittorrent</button>
+            </div>
+            <div class="flex-1"></div>
+            <!-- Global Stats -->
+            <div class="flex items-center gap-4 text-xs">
+                <span class="flex items-center gap-1.5"><i class="fa-solid fa-arrow-down text-green-400 text-[10px]"></i><span id="globalDown" class="font-mono text-green-400">0 B/s</span></span>
+                <span class="flex items-center gap-1.5"><i class="fa-solid fa-arrow-up text-purple-400 text-[10px]"></i><span id="globalUp" class="font-mono text-purple-400">0 B/s</span></span>
+                <span class="text-gray-500">|</span>
+                <span class="text-gray-400"><i class="fa-solid fa-circle-play text-[10px] mr-1 opacity-60"></i><span id="activeTorrents">0</span> active</span>
+                <span class="text-gray-400"><i class="fa-solid fa-users text-[10px] mr-1 opacity-60"></i><span id="totalPeers">0</span> peers</span>
+            </div>
+            <!-- RSS & Settings & Auth -->
+            <button data-action="show-modal" data-modal="rssModal" class="text-gray-400 hover:text-gray-200 p-1.5 rounded transition" title="RSS Feeds">
+                <i class="fa-solid fa-rss"></i>
+            </button>
+            <button data-action="show-modal" data-modal="settingsModal" class="text-gray-400 hover:text-gray-200 p-1.5 rounded transition" title="Settings">
+                <i class="fa-solid fa-gear"></i>
+            </button>
+            <a href="/logout" class="text-gray-400 hover:text-gray-200 p-1.5 rounded transition" title="Sign Out" id="logoutBtn" style="display:none">
+                <i class="fa-solid fa-right-from-bracket"></i>
+            </a>
+        </header>
+
+        <!-- Main Content -->
+        <div class="flex flex-1 overflow-hidden">
+            <!-- Sidebar -->
+            <aside class="w-52 bg-surface-800 border-r border-gray-700/50 flex flex-col shrink-0 overflow-y-auto">
+                <!-- Status Filters -->
+                <div class="p-3">
+                    <h3 class="text-[10px] font-semibold uppercase tracking-wider text-gray-500 mb-2">Status</h3>
+                    <nav id="filterNav" class="space-y-0.5">
+                        <a href="#" data-filter="all" class="filter-item active flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md bg-blue-600/10 text-blue-400">
+                            <i class="fa-solid fa-list w-4 text-center text-[10px]"></i><span class="flex-1">All Torrents</span><span id="countAll" class="tabular-nums text-[10px] bg-surface-600 px-1.5 py-0.5 rounded-full">0</span>
+                        </a>
+                        <a href="#" data-filter="Downloading" class="filter-item flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md text-gray-400 hover:bg-surface-700 hover:text-gray-200 transition">
+                            <i class="fa-solid fa-arrow-down w-4 text-center text-[10px] text-blue-400"></i><span class="flex-1">Downloading</span><span id="countDownloading" class="tabular-nums text-[10px] text-gray-600">0</span>
+                        </a>
+                        <a href="#" data-filter="Seeding" class="filter-item flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md text-gray-400 hover:bg-surface-700 hover:text-gray-200 transition">
+                            <i class="fa-solid fa-arrow-up w-4 text-center text-[10px] text-green-400"></i><span class="flex-1">Seeding</span><span id="countSeeding" class="tabular-nums text-[10px] text-gray-600">0</span>
+                        </a>
+                        <a href="#" data-filter="Completed" class="filter-item flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md text-gray-400 hover:bg-surface-700 hover:text-gray-200 transition">
+                            <i class="fa-solid fa-circle-check w-4 text-center text-[10px] text-green-400"></i><span class="flex-1">Completed</span><span id="countCompleted" class="tabular-nums text-[10px] text-gray-600">0</span>
+                        </a>
+                        <a href="#" data-filter="Paused" class="filter-item flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md text-gray-400 hover:bg-surface-700 hover:text-gray-200 transition">
+                            <i class="fa-solid fa-pause w-4 text-center text-[10px] text-amber-400"></i><span class="flex-1">Paused</span><span id="countPaused" class="tabular-nums text-[10px] text-gray-600">0</span>
+                        </a>
+                        <a href="#" data-filter="Error" class="filter-item flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md text-gray-400 hover:bg-surface-700 hover:text-gray-200 transition">
+                            <i class="fa-solid fa-triangle-exclamation w-4 text-center text-[10px] text-red-400"></i><span class="flex-1">Error</span><span id="countError" class="tabular-nums text-[10px] text-gray-600">0</span>
+                        </a>
+                    </nav>
+                </div>
+                <hr class="border-gray-700/50 mx-3">
+                <!-- Categories -->
+                <div class="p-3 flex-1">
+                    <h3 class="text-[10px] font-semibold uppercase tracking-wider text-gray-500 mb-2"><i class="fa-solid fa-tags mr-1"></i>Categories</h3>
+                    <div id="categoryList" class="space-y-0.5">
+                        <p class="text-xs text-gray-600 px-2.5 py-1">No categories</p>
+                    </div>
+                </div>
+            </aside>
+
+            <!-- Main Panel -->
+            <main class="flex-1 flex flex-col overflow-hidden">
+                <!-- Search Bar -->
+                <div class="px-4 py-2 bg-surface-800/50 border-b border-gray-700/30 flex items-center gap-3 shrink-0">
+                    <div class="relative flex-1 max-w-md">
+                        <i class="fa-solid fa-magnifying-glass text-gray-500 absolute left-2.5 top-1/2 -translate-y-1/2 text-[10px]"></i>
+                        <input id="searchInput" type="text" placeholder="Search torrents..." class="w-full bg-surface-700 border border-gray-600/40 rounded-md pl-8 pr-3 py-1.5 text-xs text-gray-200 placeholder-gray-500 focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition">
+                    </div>
+                    <!-- Bulk actions -->
+                    <div class="flex items-center gap-1 ml-auto">
+                        <button data-action="bulk" data-bulk="start" title="Start All" class="p-1.5 text-gray-500 hover:text-green-400 rounded transition"><i class="fa-solid fa-play text-xs"></i></button>
+                        <button data-action="bulk" data-bulk="pause" title="Pause All" class="p-1.5 text-gray-500 hover:text-amber-400 rounded transition"><i class="fa-solid fa-pause text-xs"></i></button>
+                    </div>
+                </div>
+
+                <!-- Torrent Table -->
+                <div class="flex-1 overflow-y-auto">
+                    <table class="w-full text-xs">
+                        <thead class="sticky top-0 bg-surface-800 z-10">
+                            <tr class="border-b border-gray-700/50" id="sortHeader">
+                                <th data-sort="name" class="text-left px-4 py-2 font-medium text-gray-400 w-[40%] cursor-pointer select-none hover:text-gray-200 transition">Name <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="total_size" class="text-right px-3 py-2 font-medium text-gray-400 w-20 cursor-pointer select-none hover:text-gray-200 transition">Size <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="progress" class="text-left px-3 py-2 font-medium text-gray-400 w-36 cursor-pointer select-none hover:text-gray-200 transition">Progress <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="status" class="text-center px-3 py-2 font-medium text-gray-400 w-24 cursor-pointer select-none hover:text-gray-200 transition">Status <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="seeds" class="text-center px-3 py-2 font-medium text-gray-400 w-14 cursor-pointer select-none hover:text-gray-200 transition">Seeds <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="peers" class="text-center px-3 py-2 font-medium text-gray-400 w-14 cursor-pointer select-none hover:text-gray-200 transition">Peers <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="download_speed" class="text-right px-3 py-2 font-medium text-gray-400 w-20 cursor-pointer select-none hover:text-gray-200 transition">Down <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="upload_speed" class="text-right px-3 py-2 font-medium text-gray-400 w-20 cursor-pointer select-none hover:text-gray-200 transition">Up <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="ratio" class="text-right px-3 py-2 font-medium text-gray-400 w-14 cursor-pointer select-none hover:text-gray-200 transition">Ratio <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th data-sort="eta" class="text-right px-3 py-2 font-medium text-gray-400 w-16 cursor-pointer select-none hover:text-gray-200 transition">ETA <span class="sort-icon text-[9px] ml-0.5 opacity-0"></span></th>
+                                <th class="px-3 py-2 w-16"></th>
+                            </tr>
+                        </thead>
+                        <tbody id="torrentList" class="divide-y divide-gray-700/30">
+                            <tr><td colspan="11" class="text-center py-16 text-gray-600">
+                                <div class="flex flex-col items-center gap-3">
+                                    <i class="fa-solid fa-cloud-arrow-up text-4xl text-gray-700"></i>
+                                    <p>No torrents yet</p>
+                                    <p class="text-gray-700 text-[10px]">Add a torrent or import from qBittorrent to get started</p>
+                                </div>
+                            </td></tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <!-- Detail Panel -->
+                <div id="detailPanel" class="hidden border-t border-gray-700/50 bg-surface-800 shrink-0" style="height:220px">
+                    <div class="flex items-center border-b border-gray-700/30 px-4">
+                        <div id="detailTabs" class="flex gap-0 text-xs">
+                            <button data-tab="general" class="detail-tab px-3 py-2 text-blue-400 border-b-2 border-blue-400 font-medium"><i class="fa-solid fa-circle-info mr-1.5"></i>General</button>
+                            <button data-tab="files" class="detail-tab px-3 py-2 text-gray-500 hover:text-gray-300 border-b-2 border-transparent transition"><i class="fa-regular fa-file mr-1.5"></i>Files</button>
+                            <button data-tab="trackers" class="detail-tab px-3 py-2 text-gray-500 hover:text-gray-300 border-b-2 border-transparent transition"><i class="fa-solid fa-server mr-1.5"></i>Trackers</button>
+                        </div>
+                        <div class="flex-1"></div>
+                        <button data-action="close-detail" class="text-gray-500 hover:text-gray-300 p-1 rounded transition"><i class="fa-solid fa-xmark"></i></button>
+                    </div>
+                    <div id="detailContent" class="p-4 overflow-y-auto" style="height:calc(100% - 36px)">
+                        <div id="tabGeneral" class="grid grid-cols-3 gap-x-8 gap-y-2 text-xs">
+                            <div><span class="text-gray-500">Name:</span> <span id="detName" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Info Hash:</span> <span id="detHash" class="text-gray-200 ml-1 font-mono text-[10px]">—</span></div>
+                            <div><span class="text-gray-500">Source:</span> <span id="detSource" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Save Path:</span> <span id="detPath" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Total Size:</span> <span id="detSize" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Added:</span> <span id="detAdded" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Downloaded:</span> <span id="detDownloaded" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Uploaded:</span> <span id="detUploaded" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Ratio:</span> <span id="detRatio" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Category:</span> <span id="detCategory" class="text-gray-200 ml-1">—</span></div>
+                            <div><span class="text-gray-500">Tags:</span> <span id="detTags" class="text-gray-200 ml-1">—</span></div>
+                            <div class="col-span-3 mt-2 flex gap-2">
+                                <button data-action="edit-selected" class="px-3 py-1 text-[11px] font-medium bg-amber-600/20 text-amber-400 hover:bg-amber-600/40 rounded transition"><i class="fa-solid fa-pen-to-square mr-1"></i>Edit</button>
+                                <button data-action="verify-selected" class="px-3 py-1 text-[11px] font-medium bg-blue-600/20 text-blue-400 hover:bg-blue-600/40 rounded transition"><i class="fa-solid fa-magnifying-glass-chart mr-1"></i>Verify &amp; Seed</button>
+                                <button data-action="recheck-selected" class="px-3 py-1 text-[11px] font-medium bg-gray-600/20 text-gray-400 hover:bg-gray-600/40 rounded transition"><i class="fa-solid fa-rotate mr-1"></i>Quick Recheck</button>
+                            </div>
+                        </div>
+                        <div id="tabFiles" class="hidden text-xs text-gray-400">File information not available for this torrent.</div>
+                        <div id="tabTrackers" class="hidden text-xs text-gray-400">Tracker information not available for this torrent.</div>
+                    </div>
+                </div>
+            </main>
+        </div>
+    </div>
+
+    <!-- Add Torrent Modal -->
+    <div id="addModal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+        <div class="bg-surface-800 border border-gray-700/50 rounded-xl shadow-2xl w-full max-w-md mx-4">
+            <div class="flex items-center justify-between px-5 py-3.5 border-b border-gray-700/50">
+                <h2 class="text-sm font-semibold"><i class="fa-solid fa-plus-circle mr-2 text-blue-400"></i>Add Torrent</h2>
+                <button data-action="close-modal" data-modal="addModal" class="text-gray-500 hover:text-gray-300 transition"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <form id="addForm" data-submit="add-torrent" class="p-5 space-y-4">
+                <div>
+                    <label class="block text-xs text-gray-400 mb-1.5">Torrent File</label>
+                    <input type="file" id="torrentFile" accept=".torrent" class="block w-full text-xs text-gray-400 file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-medium file:bg-surface-600 file:text-gray-200 hover:file:bg-surface-700 file:cursor-pointer file:transition">
+                </div>
+                <div class="flex items-center gap-3"><hr class="flex-1 border-gray-700/50"><span class="text-[10px] text-gray-600 uppercase">or</span><hr class="flex-1 border-gray-700/50"></div>
+                <div>
+                    <label class="block text-xs text-gray-400 mb-1.5">Magnet Link</label>
+                    <input type="text" id="magnetInput" placeholder="magnet:?xt=urn:btih:..." class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-2 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500/50 transition">
+                </div>
+                <div>
+                    <label class="block text-xs text-gray-400 mb-1.5">Category (optional)</label>
+                    <select id="addCategory" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-2 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition">
+                        <option value="">None</option>
+                        <option value="__new__">+ New category...</option>
+                    </select>
+                    <input type="text" id="addNewCategory" placeholder="Enter new category name" class="hidden w-full mt-1.5 bg-surface-700 border border-gray-600/40 rounded-md px-3 py-2 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500/50 transition">
+                </div>
+                <div>
+                    <label class="block text-xs text-gray-400 mb-1.5">Save Path (optional)</label>
+                    <input type="text" id="savePath" placeholder="Default save location" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-2 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500/50 transition">
+                </div>
+                <div class="flex justify-end gap-2 pt-2">
+                    <button type="button" data-action="close-modal" data-modal="addModal" class="px-4 py-1.5 text-xs text-gray-400 hover:text-gray-200 rounded-md border border-gray-600/50 hover:bg-surface-700 transition">Cancel</button>
+                    <button type="submit" class="px-4 py-1.5 text-xs text-white bg-blue-600 hover:bg-blue-500 rounded-md font-medium transition"><i class="fa-solid fa-plus mr-1.5"></i>Add Torrent</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Import qBittorrent Modal -->
+    <div id="importModal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+        <div class="bg-surface-800 border border-gray-700/50 rounded-xl shadow-2xl w-full max-w-md mx-4">
+            <div class="flex items-center justify-between px-5 py-3.5 border-b border-gray-700/50">
+                <h2 class="text-sm font-semibold"><i class="fa-solid fa-file-import mr-2 text-blue-400"></i>Import from qBittorrent</h2>
+                <button data-action="close-modal" data-modal="importModal" class="text-gray-500 hover:text-gray-300 transition"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <div class="p-5 space-y-4">
+                <p class="text-xs text-gray-400">Import torrents and their configuration from an existing qBittorrent installation.</p>
+                <div>
+                    <label class="block text-xs text-gray-400 mb-1.5">qBittorrent Data Path</label>
+                    <input type="text" id="qbtPath" placeholder="Auto-detect (leave empty)" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-2 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500/50 transition">
+                    <p class="text-[10px] text-gray-600 mt-1">Linux: ~/.local/share/qBittorrent &bull; macOS: ~/Library/Application Support/qBittorrent</p>
+                </div>
+                <div id="importResult" class="hidden text-xs p-3 rounded-md"></div>
+                <div class="flex justify-end gap-2 pt-2">
+                    <button data-action="close-modal" data-modal="importModal" class="px-4 py-1.5 text-xs text-gray-400 hover:text-gray-200 rounded-md border border-gray-600/50 hover:bg-surface-700 transition">Cancel</button>
+                    <button data-action="import" id="importBtn" class="px-4 py-1.5 text-xs text-white bg-blue-600 hover:bg-blue-500 rounded-md font-medium transition"><i class="fa-solid fa-file-import mr-1.5"></i>Import</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Settings Modal -->
+    <div id="settingsModal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+        <div class="bg-surface-800 border border-gray-700/50 rounded-xl shadow-2xl w-full max-w-lg mx-4">
+            <div class="flex items-center justify-between px-5 py-3.5 border-b border-gray-700/50">
+                <h2 class="text-sm font-semibold"><i class="fa-solid fa-gear mr-2 text-blue-400"></i>Settings</h2>
+                <button data-action="close-modal" data-modal="settingsModal" class="text-gray-500 hover:text-gray-300 transition"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <form id="settingsForm" data-submit="save-settings" class="p-5 space-y-4 max-h-[70vh] overflow-y-auto">
+                <fieldset>
+                    <legend class="text-[10px] font-semibold uppercase tracking-wider text-gray-500 mb-3"><i class="fa-solid fa-network-wired mr-1"></i>Web Server</legend>
+                    <div class="grid grid-cols-2 gap-3">
+                        <div><label class="block text-xs text-gray-400 mb-1">Bind Address</label><input type="text" id="cfgBindAddr" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition"></div>
+                        <div><label class="block text-xs text-gray-400 mb-1">Port</label><input type="number" id="cfgPort" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition"></div>
+                    </div>
+                </fieldset>
+                <fieldset>
+                    <legend class="text-[10px] font-semibold uppercase tracking-wider text-gray-500 mb-3"><i class="fa-solid fa-download mr-1"></i>Downloads</legend>
+                    <div class="space-y-3">
+                        <div><label class="block text-xs text-gray-400 mb-1">Default Save Path</label><input type="text" id="cfgSavePath" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition"></div>
+                        <div><label class="block text-xs text-gray-400 mb-1">Incomplete Downloads Path <span class="text-gray-600">(blank = download directly to save path)</span></label><input type="text" id="cfgIncompletePath" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition" placeholder="/mnt/nas/Downloads/incomplete"></div>
+                        <div class="grid grid-cols-2 gap-3">
+                            <div><label class="block text-xs text-gray-400 mb-1">Max Concurrent Downloads</label><input type="number" id="cfgMaxDl" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition"></div>
+                            <div><label class="block text-xs text-gray-400 mb-1">Max Peers Per Torrent</label><input type="number" id="cfgMaxPeers" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition"></div>
+                        </div>
+                        <div class="grid grid-cols-2 gap-3">
+                            <div><label class="block text-xs text-gray-400 mb-1">Download Limit (B/s, 0=unlimited)</label><input type="number" id="cfgDlLimit" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition"></div>
+                            <div><label class="block text-xs text-gray-400 mb-1">Upload Limit (B/s, 0=unlimited)</label><input type="number" id="cfgUlLimit" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition"></div>
+                        </div>
+                        <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer"><input type="checkbox" id="cfgAutoStart" class="rounded border-gray-600 bg-surface-700 text-blue-600 focus:ring-blue-500/20"> Auto-start new downloads</label>
+                        <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer"><input type="checkbox" id="cfgDht" class="rounded border-gray-600 bg-surface-700 text-blue-600 focus:ring-blue-500/20"> Enable DHT</label>
+                        <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer"><input type="checkbox" id="cfgPex" class="rounded border-gray-600 bg-surface-700 text-blue-600 focus:ring-blue-500/20"> Enable Peer Exchange</label>
+                    </div>
+                </fieldset>
+                <fieldset>
+                    <legend class="text-[10px] font-semibold uppercase tracking-wider text-gray-500 mb-3"><i class="fa-solid fa-arrow-up-from-bracket mr-1"></i>Seeding</legend>
+                    <div class="space-y-2">
+                        <div><label class="block text-xs text-gray-400 mb-1">Seed Ratio Limit <span class="text-gray-600">(0 = seed forever)</span></label><input type="number" id="cfgSeedRatio" step="0.1" min="0" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition" placeholder="e.g. 1.5"></div>
+                        <p class="text-[10px] text-gray-600">Stop seeding a torrent once its share ratio (uploaded / downloaded) reaches this value. For example, 2.0 means stop after uploading 2x the download size.</p>
+                    </div>
+                </fieldset>
+                <div class="flex justify-end gap-2 pt-2">
+                    <button type="button" data-action="close-modal" data-modal="settingsModal" class="px-4 py-1.5 text-xs text-gray-400 rounded-md border border-gray-600/50 hover:bg-surface-700 transition">Cancel</button>
+                    <button type="submit" class="px-4 py-1.5 text-xs text-white bg-blue-600 hover:bg-blue-500 rounded-md font-medium transition"><i class="fa-solid fa-floppy-disk mr-1.5"></i>Save Settings</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- RSS Feeds Modal -->
+    <div id="rssModal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+        <div class="bg-surface-800 border border-gray-700/50 rounded-xl shadow-2xl w-full max-w-2xl mx-4">
+            <div class="flex items-center justify-between px-5 py-3.5 border-b border-gray-700/50">
+                <h2 class="text-sm font-semibold"><i class="fa-solid fa-rss mr-2 text-orange-400"></i>RSS Feed Scanner</h2>
+                <button data-action="close-modal" data-modal="rssModal" class="text-gray-500 hover:text-gray-300 transition"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <div class="p-5 space-y-4 max-h-[75vh] overflow-y-auto">
+                <!-- Global RSS Settings -->
+                <fieldset>
+                    <legend class="text-[10px] font-semibold uppercase tracking-wider text-gray-500 mb-3"><i class="fa-solid fa-clock mr-1"></i>Scanner Settings</legend>
+                    <div class="flex items-end gap-3">
+                        <div class="flex-1">
+                            <label class="block text-xs text-gray-400 mb-1">Poll Interval (seconds)</label>
+                            <input type="number" id="rssPollInterval" min="30" step="30" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition" placeholder="300">
+                        </div>
+                        <button data-action="rss-save-settings" class="px-3 py-1.5 text-xs text-white bg-blue-600 hover:bg-blue-500 rounded-md font-medium transition shrink-0"><i class="fa-solid fa-floppy-disk mr-1.5"></i>Save</button>
+                    </div>
+                    <p id="rssConfigPathInfo" class="text-[10px] text-gray-600 mt-1.5"></p>
+                </fieldset>
+
+                <hr class="border-gray-700/50">
+
+                <!-- Feed List -->
+                <div>
+                    <div class="flex items-center justify-between mb-3">
+                        <h3 class="text-[10px] font-semibold uppercase tracking-wider text-gray-500"><i class="fa-solid fa-list mr-1"></i>Configured Feeds</h3>
+                        <button data-action="rss-show-add" class="text-xs text-blue-400 hover:text-blue-300 transition"><i class="fa-solid fa-plus mr-1"></i>Add Feed</button>
+                    </div>
+                    <div id="rssFeedList" class="space-y-2">
+                        <p class="text-xs text-gray-600 px-3 py-4 text-center">No RSS feeds configured</p>
+                    </div>
+                </div>
+
+                <hr class="border-gray-700/50">
+
+                <!-- Add/Edit Feed Form (hidden by default) -->
+                <div id="rssFormSection" class="hidden">
+                    <h3 id="rssFormTitle" class="text-[10px] font-semibold uppercase tracking-wider text-gray-500 mb-3"><i class="fa-solid fa-plus-circle mr-1"></i>Add Feed</h3>
+                    <form id="rssForm" data-submit="rss-feed" class="space-y-3">
+                        <input type="hidden" id="rssEditLabel" value="">
+                        <div class="grid grid-cols-2 gap-3">
+                            <div>
+                                <label class="block text-xs text-gray-400 mb-1">Label <span class="text-gray-600">(unique name)</span></label>
+                                <input type="text" id="rssLabel" required class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition" placeholder="e.g. linux-isos">
+                            </div>
+                            <div>
+                                <label class="block text-xs text-gray-400 mb-1">Category</label>
+                                <input type="text" id="rssCategory" required class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition" placeholder="e.g. Linux ISOs">
+                            </div>
+                        </div>
+                        <div>
+                            <label class="block text-xs text-gray-400 mb-1">Feed URL</label>
+                            <input type="url" id="rssUrl" required class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition" placeholder="https://example.com/rss">
+                        </div>
+                        <div>
+                            <label class="block text-xs text-gray-400 mb-1">Search Pattern <span class="text-gray-600">(regex matched against title)</span></label>
+                            <input type="text" id="rssSearch" required class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-1.5 text-xs text-gray-200 font-mono focus:outline-none focus:border-blue-500/50 transition" placeholder="(?i)ubuntu.*amd64">
+                        </div>
+                        <div class="flex items-center gap-4">
+                            <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer"><input type="checkbox" id="rssEnabled" checked class="rounded border-gray-600 bg-surface-700 text-blue-600 focus:ring-blue-500/20"> Enabled</label>
+                            <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer"><input type="checkbox" id="rssSearchDesc" class="rounded border-gray-600 bg-surface-700 text-blue-600 focus:ring-blue-500/20"> Also search description</label>
+                        </div>
+                        <div id="rssFormError" class="hidden text-xs p-2 rounded-md bg-red-500/10 text-red-400"></div>
+                        <div class="flex justify-end gap-2 pt-1">
+                            <button type="button" data-action="rss-cancel-form" class="px-3 py-1.5 text-xs text-gray-400 rounded-md border border-gray-600/50 hover:bg-surface-700 transition">Cancel</button>
+                            <button type="submit" class="px-3 py-1.5 text-xs text-white bg-blue-600 hover:bg-blue-500 rounded-md font-medium transition"><i class="fa-solid fa-floppy-disk mr-1.5"></i><span id="rssFormSubmitText">Add Feed</span></button>
+                        </div>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Edit Torrent Modal -->
+    <div id="editModal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+        <div class="bg-surface-800 border border-gray-700/50 rounded-xl shadow-2xl w-full max-w-md mx-4">
+            <div class="flex items-center justify-between px-5 py-3.5 border-b border-gray-700/50">
+                <h2 class="text-sm font-semibold"><i class="fa-solid fa-pen-to-square mr-2 text-blue-400"></i>Edit Torrent</h2>
+                <button data-action="close-modal" data-modal="editModal" class="text-gray-500 hover:text-gray-300 transition"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <form id="editForm" data-submit="edit-torrent" class="p-5 space-y-4">
+                <input type="hidden" id="editHash" value="">
+                <div>
+                    <label class="block text-xs text-gray-400 mb-1">Name</label>
+                    <div id="editName" class="text-xs text-gray-300 bg-surface-700/50 border border-gray-700/30 rounded-md px-3 py-2 truncate select-all"></div>
+                </div>
+                <div>
+                    <label class="block text-xs text-gray-400 mb-1.5">Category</label>
+                    <select id="editCategory" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-2 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition">
+                        <option value="">None</option>
+                        <option value="__new__">+ New category...</option>
+                    </select>
+                    <input type="text" id="editNewCategory" placeholder="Enter new category name" class="hidden w-full mt-1.5 bg-surface-700 border border-gray-600/40 rounded-md px-3 py-2 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500/50 transition">
+                </div>
+                <div>
+                    <label class="block text-xs text-gray-400 mb-1.5">Save Path</label>
+                    <input type="text" id="editSavePath" class="w-full bg-surface-700 border border-gray-600/40 rounded-md px-3 py-2 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500/50 transition" placeholder="/downloads/complete">
+                    <p class="text-[10px] text-gray-600 mt-1">Leave empty to auto-compute from category. Set explicitly to override.</p>
+                </div>
+                <div id="editResult" class="hidden text-xs p-2.5 rounded-md"></div>
+                <div class="flex justify-end gap-2 pt-2">
+                    <button type="button" data-action="close-modal" data-modal="editModal" class="px-4 py-1.5 text-xs text-gray-400 hover:text-gray-200 rounded-md border border-gray-600/50 hover:bg-surface-700 transition">Cancel</button>
+                    <button type="submit" class="px-4 py-1.5 text-xs text-white bg-blue-600 hover:bg-blue-500 rounded-md font-medium transition"><i class="fa-solid fa-floppy-disk mr-1.5"></i>Save Changes</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+<script>
+"use strict";(()=>{var o={torrents:[],selectedHash:null,currentFilter:"all",currentCategory:null,searchQuery:"",ws:null,config:null,categories:[],collapsedCategories:new Set,sortColumn:null,sortDir:0,rssFeeds:[],rssPollInterval:300,rssConfigPath:""};async function u(e,t={}){let r=await fetch(e,{headers:{"Content-Type":"application/json"},...t});if(r.status===401)throw window.location.href="/login",new Error("Session expired");if(!r.ok){let s=await r.text();throw new Error(s||r.statusText)}return r.json()}var le=new Set(["name","status"]);function M(e){let{sortColumn:t,sortDir:r}=o;if(!t||r===0)return e;let s=le.has(t),i=t;return[...e].sort((l,d)=>{let c=l[i],m=d[i];c==null&&(c=s?"":0),m==null&&(m=s?"":0);let p;return s?p=String(c).localeCompare(String(m),void 0,{sensitivity:"base"}):p=(Number(c)||0)-(Number(m)||0),p*r})}function x(e){if(e===0)return"0 B";let t=["B","KB","MB","GB","TB"],r=0,s=e;for(;s>=1024&&r<t.length-1;)s/=1024,r++;return`${s.toFixed(r>0?1:0)} ${t[r]}`}function y(e){if(e===0)return"0 B/s";let t=["B/s","KB/s","MB/s","GB/s"],r=0,s=e;for(;s>=1024&&r<t.length-1;)s/=1024,r++;return`${s.toFixed(r>0?1:0)} ${t[r]}`}function I(e){if(!e||e<=0)return"—";if(e<60)return`${e}s`;if(e<3600)return`${Math.floor(e/60)}m`;if(e<86400){let t=Math.floor(e/3600),r=Math.floor(e%3600/60);return`${t}h ${r}m`}return`${Math.floor(e/86400)}d`}function f(e){let t=document.createElement("div");return t.textContent=e,t.innerHTML}function a(e){return document.getElementById(e)}function n(e){return document.getElementById(e)}function H(){a("sortHeader").querySelectorAll("th[data-sort]").forEach(t=>{let r=t.querySelector(".sort-icon");if(!r)return;t.dataset.sort===o.sortColumn&&o.sortDir!==0?(r.className=`sort-icon text-[9px] ml-0.5 opacity-100 fa-solid ${o.sortDir===1?"fa-caret-up":"fa-caret-down"}`,t.classList.add("text-blue-400"),t.classList.remove("text-gray-400")):(r.className="sort-icon text-[9px] ml-0.5 opacity-0",t.classList.remove("text-blue-400"),t.classList.add("text-gray-400"))})}function de(e){switch(e){case"Downloading":return"bg-blue-500/20 text-blue-400";case"Seeding":return"bg-green-500/20 text-green-400";case"Completed":case"Already Complete":return"bg-green-500/20 text-green-400";case"Paused":return"bg-gray-500/20 text-gray-400";case"Error":return"bg-red-500/20 text-red-400";case"Checking":return"bg-amber-500/20 text-amber-400";case"Queued":return"bg-gray-500/20 text-gray-400";default:return"bg-gray-500/20 text-gray-400"}}function ce(){let e={all:o.torrents.length,Downloading:0,Seeding:0,Completed:0,Paused:0,Error:0};for(let t of o.torrents)t.status==="Downloading"?e.Downloading++:t.status==="Seeding"?e.Seeding++:t.status==="Completed"||t.status==="Already Complete"?e.Completed++:t.status==="Paused"?e.Paused++:t.status==="Error"&&e.Error++;return e}function ue(){let e=ce();a("countAll").textContent=String(e.all),a("countDownloading").textContent=String(e.Downloading),a("countSeeding").textContent=String(e.Seeding),a("countCompleted").textContent=String(e.Completed),a("countPaused").textContent=String(e.Paused),a("countError").textContent=String(e.Error),v()}function fe(){let e={};for(let l of o.torrents)l.category&&(e[l.category]=(e[l.category]||0)+1);let t=new Set(o.categories.map(l=>l.name));for(let l of Object.keys(e))t.add(l);let r={name:"",fullPath:"",directCount:0,totalCount:0,children:{}};for(let l of t){let d=l.split("/"),c=r,m="";for(let p=0;p<d.length;p++)m+=(p>0?"/":"")+d[p],c.children[d[p]]||(c.children[d[p]]={name:d[p],fullPath:m,directCount:0,totalCount:0,children:{}}),c=c.children[d[p]]}function s(l){for(let d of Object.values(l.children))d.directCount=e[d.fullPath]||0,s(d)}s(r);function i(l){let d=l.directCount||0;for(let c of Object.values(l.children))d+=i(c);return l.totalCount=d,d}return i(r),r}var _="\0uncategorized";function pe(){let e=o.torrents.filter(l=>!l.category).length,t=o.currentCategory===_,r=t?"bg-blue-600/10 text-blue-400":"text-gray-400 hover:bg-surface-700 hover:text-gray-200",s=t?"text-blue-400":"text-gray-500",i=t?"bg-blue-600/20 text-blue-300":"text-gray-600";return[`<a href="#" data-action="filter-category" data-category="${f(_)}" class="cat-item flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md transition ${r}">`,`<i class="fa-solid fa-folder w-4 text-center text-[10px] ${s}"></i>`,'<span class="flex-1">Uncategorized</span>',`<span class="text-[10px] ${i} px-1.5 py-0.5 rounded-full">${e}</span>`,"</a>"].join("")}function v(){let e=a("categoryList"),t=fe(),r=Object.values(t.children);if(r.length===0){e.innerHTML='<p class="text-xs text-gray-600 px-2.5 py-1">No categories</p>';return}r.sort((d,c)=>d.name.localeCompare(c.name));let s="",i=o.currentCategory===null&&o.currentFilter==="all";s+=`<a href="#" data-action="filter-category" class="cat-item flex items-center gap-2 px-2.5 py-1.5 text-xs rounded-md transition ${i?"bg-blue-600/10 text-blue-400":"text-gray-400 hover:bg-surface-700 hover:text-gray-200"}">
+        <i class="fa-solid fa-folder-open w-4 text-center text-[10px]"></i>
+        <span class="flex-1">All Categories</span>
+        <span class="text-[10px] ${i?"bg-blue-600/20 text-blue-300":"text-gray-600"} px-1.5 py-0.5 rounded-full">${o.torrents.length}</span>
+    </a>`,s+=pe();function l(d,c){let m=Object.keys(d.children).length>0,p=o.collapsedCategories.has(d.fullPath),E=o.currentCategory===d.fullPath,se=c*12,ae=Object.values(d.children).sort(($,ie)=>$.name.localeCompare(ie.name));s+=`<div class="flex items-center gap-1 px-1 py-0.5 text-xs rounded-md transition ${E?"bg-blue-600/10 text-blue-400":"text-gray-400 hover:bg-surface-700 hover:text-gray-200"}" style="padding-left:${8+se}px">`,m?s+=`<button data-action="toggle-category" data-category="${f(d.fullPath)}" class="p-0.5 text-gray-500 hover:text-gray-300 transition w-4 text-center" title="${p?"Expand":"Collapse"}">
+                <i class="fa-solid ${p?"fa-chevron-right":"fa-chevron-down"} text-[8px]"></i>
+            </button>`:s+='<span class="w-4"></span>',s+=`<a href="#" data-action="filter-category" data-category="${f(d.fullPath)}" class="flex-1 flex items-center gap-1.5 py-1 truncate" title="${f(d.fullPath)}">
+            <i class="fa-solid ${m?"fa-folder":"fa-folder-open"} w-3.5 text-center text-[10px] ${E?"text-blue-400":"text-gray-500"}"></i>
+            <span class="truncate">${f(d.name)}</span>
+        </a>`;let ne=m?d.totalCount:d.directCount;if(s+=`<span class="text-[10px] ${E?"bg-blue-600/20 text-blue-300":"text-gray-600"} px-1.5 py-0.5 rounded-full shrink-0">${ne}</span>`,s+="</div>",m&&!p)for(let $ of ae)l($,c+1)}for(let d of r)l(d,0);e.innerHTML=s}function ge(e){let t=(e.progress*100).toFixed(1),r=de(e.status),s=e.info_hash===o.selectedHash,i=e.status==="Paused"?"torrent-start":"torrent-pause",l=e.status==="Paused"?"fa-play":"fa-pause",d=e.status==="Paused"?"hover:text-green-400":"hover:text-amber-400",c=e.status==="Paused"?"Start":"Pause";return`<tr class="torrent-row cursor-pointer${s?" selected":""}" data-action="select" data-hash="${e.info_hash}">
+        <td class="px-4 py-2.5"><div class="font-medium text-gray-200 truncate max-w-xs" title="${f(e.name)}">${f(e.name)}</div>${e.category?`<span class="text-[10px] text-gray-500">${f(e.category)}</span>`:""}</td>
+        <td class="px-3 py-2.5 text-right text-gray-400 tabular-nums">${x(e.total_size)}</td>
+        <td class="px-3 py-2.5"><div class="flex items-center gap-2"><div class="flex-1 h-1.5 bg-surface-600 rounded-full overflow-hidden"><div class="h-full rounded-full ${e.progress>=1?"bg-green-500":"bg-blue-500"}" style="width:${t}%"></div></div><span class="text-[10px] tabular-nums text-gray-400 w-10 text-right">${t}%</span></div></td>
+        <td class="px-3 py-2.5 text-center"><span class="inline-block px-2 py-0.5 rounded-full text-[10px] font-medium ${r}">${e.status}</span></td>
+        <td class="px-3 py-2.5 text-center tabular-nums text-gray-400">${e.seeds}</td>
+        <td class="px-3 py-2.5 text-center tabular-nums text-gray-400">${e.peers}</td>
+        <td class="px-3 py-2.5 text-right tabular-nums text-green-400">${e.download_speed>0?y(e.download_speed):"—"}</td>
+        <td class="px-3 py-2.5 text-right tabular-nums text-purple-400">${e.upload_speed>0?y(e.upload_speed):"—"}</td>
+        <td class="px-3 py-2.5 text-right tabular-nums text-gray-400">${e.ratio!=null?e.ratio.toFixed(2):"—"}</td>
+        <td class="px-3 py-2.5 text-right tabular-nums text-gray-400">${e.eta?I(e.eta):"—"}</td>
+        <td class="px-3 py-2.5">
+            <div class="flex items-center gap-0.5">
+                <button data-action="${i}" data-hash="${e.info_hash}" class="p-1 text-gray-500 ${d} rounded transition" title="${c}"><i class="fa-solid ${l} text-[10px]"></i></button>
+                <button data-action="torrent-verify" data-hash="${e.info_hash}" class="p-1 text-gray-500 hover:text-blue-400 rounded transition" title="Verify (hash check)"><i class="fa-solid fa-magnifying-glass-chart text-[10px]"></i></button>
+                <button data-action="torrent-remove" data-hash="${e.info_hash}" class="p-1 text-gray-500 hover:text-red-400 rounded transition" title="Remove"><i class="fa-solid fa-trash-can text-[10px]"></i></button>
+            </div>
+        </td>
+    </tr>`}function g(){let e=a("torrentList"),t=o.torrents;if(o.currentFilter!=="all"&&(t=t.filter(r=>r.status===o.currentFilter||r.status==="Already Complete"&&o.currentFilter==="Completed")),o.currentCategory!==null)if(o.currentCategory===_)t=t.filter(r=>!r.category);else{let r=o.currentCategory;t=t.filter(s=>s.category?s.category===r||s.category.startsWith(r+"/"):!1)}if(o.searchQuery){let r=o.searchQuery;t=t.filter(s=>s.name.toLowerCase().includes(r))}if(t=M(t),ue(),t.length===0){e.innerHTML=`<tr><td colspan="11" class="text-center py-16 text-gray-600">
+            <div class="flex flex-col items-center gap-3">
+                <i class="fa-solid fa-cloud-arrow-up text-4xl text-gray-700"></i>
+                <p>${o.currentFilter!=="all"?"No torrents match this filter":"No torrents yet"}</p>
+            </div>
+        </td></tr>`;return}e.innerHTML=t.map(ge).join("")}async function h(){try{o.torrents=await u("/api/torrents"),g(),b()}catch(e){console.error("Failed to fetch torrents:",e)}}async function R(){try{o.config=await u("/api/config")}catch(e){console.error("Failed to fetch config:",e)}}async function b(){try{o.categories=await u("/api/categories"),v()}catch(e){console.error("Failed to fetch categories:",e)}}function P(){let e=location.protocol==="https:"?"wss:":"ws:",t=new WebSocket(`${e}//${location.host}/ws`);o.ws=t,t.onmessage=r=>{try{let s=JSON.parse(r.data);if(s.type==="stats_update"){if(a("globalDown").textContent=y(s.download_speed),a("globalUp").textContent=y(s.upload_speed),a("activeTorrents").textContent=String(s.active_torrents),a("totalPeers").textContent=String(s.total_peers),s.torrents){for(let i of s.torrents){let l=o.torrents.find(d=>d.info_hash===i.info_hash);l&&me(l,i)}g()}}else s.type==="event"&&s.event_type==="torrent_added"&&h()}catch(s){console.error("WS parse error:",s)}},t.onclose=()=>{setTimeout(P,3e3)},t.onerror=()=>{t.close()}}function me(e,t){e.progress=t.progress,e.status=t.status,e.download_speed=t.download_speed,e.upload_speed=t.upload_speed,e.peers=t.peers,e.seeds=t.seeds,e.downloaded=t.downloaded,e.uploaded=t.uploaded}function D(e,t){let r=a(e);for(;r.options.length>2;)r.remove(2);for(let i of o.categories){let l=document.createElement("option");l.value=i.name,l.textContent=i.name,r.appendChild(l)}let s=n(t);s.classList.add("hidden"),s.value="",r.onchange=()=>{r.value==="__new__"?(s.classList.remove("hidden"),s.focus()):(s.classList.add("hidden"),s.value="")}}function A(e,t){let r=a(e);return r.value==="__new__"?n(t).value.trim():r.value}function k(){D("addCategory","addNewCategory"),a("addModal").classList.remove("hidden")}function N(){a("importModal").classList.remove("hidden"),a("importResult").classList.add("hidden")}function O(){o.config&&(n("cfgBindAddr").value=o.config.bind_address,n("cfgPort").value=String(o.config.web_port),n("cfgSavePath").value=o.config.default_save_path,n("cfgIncompletePath").value=o.config.incomplete_path||"",n("cfgMaxDl").value=String(o.config.download.max_downloads),n("cfgMaxPeers").value=String(o.config.download.max_peers_per_torrent),n("cfgDlLimit").value=String(o.config.download.download_limit),n("cfgUlLimit").value=String(o.config.download.upload_limit),n("cfgAutoStart").checked=o.config.auto_start,n("cfgDht").checked=o.config.download.enable_dht,n("cfgPex").checked=o.config.download.enable_pex,n("cfgSeedRatio").value=String(o.config.download.seed_ratio_limit||0)),a("settingsModal").classList.remove("hidden")}function C(e){a(e).classList.add("hidden")}async function B(e){e.preventDefault();let t=new FormData,s=n("torrentFile").files?.[0],i=n("magnetInput").value.trim(),l=n("savePath").value.trim(),d=A("addCategory","addNewCategory");if(s)t.append("torrent",s);else if(i)t.append("magnet",i);else return alert("Provide a .torrent file or magnet link"),!1;l&&t.append("save_path",l),d&&t.append("category",d);try{let c=await fetch("/api/torrents",{method:"POST",body:t});if(!c.ok)throw new Error(await c.text());C("addModal"),a("addForm").reset(),h()}catch(c){alert("Failed: "+c.message)}return!1}async function U(){let e=a("importBtn"),t=a("importResult");e.disabled=!0,e.textContent="Importing...";try{let r=n("qbtPath").value.trim(),s=await u("/api/import/qbittorrent",{method:"POST",body:JSON.stringify({path:r||null})});t.classList.remove("hidden","bg-red-500/10","text-red-400"),t.classList.add("bg-green-500/10","text-green-400"),t.innerHTML=`Imported ${s.imported} torrent(s).${s.errors.length?`<br><span class="text-amber-400">${s.errors.length} error(s)</span>`:""}`,h()}catch(r){t.classList.remove("hidden","bg-green-500/10","text-green-400"),t.classList.add("bg-red-500/10","text-red-400"),t.textContent="Import failed: "+r.message}e.disabled=!1,e.textContent="Import"}function q(){if(!o.selectedHash)return;let e=o.torrents.find(r=>r.info_hash===o.selectedHash);if(!e)return;D("editCategory","editNewCategory"),n("editHash").value=e.info_hash,a("editName").textContent=e.name,a("editCategory").value=e.category||"",n("editSavePath").value=e.save_path||"";let t=a("editResult");t.classList.add("hidden"),t.textContent="",a("editModal").classList.remove("hidden")}async function j(e){e.preventDefault();let t=n("editHash").value;if(!t)return!1;let r=A("editCategory","editNewCategory")||null,s=n("editSavePath").value.trim()||null,i=a("editResult");try{await u(`/api/torrents/${t}/edit`,{method:"PUT",body:JSON.stringify({category:r,save_path:s})}),i.classList.remove("hidden","bg-red-500/10","text-red-400"),i.classList.add("bg-green-500/10","text-green-400"),i.textContent="Changes saved successfully.",h(),b(),setTimeout(()=>C("editModal"),600)}catch(l){i.classList.remove("hidden","bg-green-500/10","text-green-400"),i.classList.add("bg-red-500/10","text-red-400"),i.textContent="Failed: "+l.message}return!1}async function z(e){if(e.preventDefault(),!o.config)return!1;let t=o.config;t.bind_address=n("cfgBindAddr").value,t.web_port=parseInt(n("cfgPort").value,10),t.default_save_path=n("cfgSavePath").value;let r=n("cfgIncompletePath").value.trim();t.incomplete_path=r||null,t.download.max_downloads=parseInt(n("cfgMaxDl").value,10),t.download.max_peers_per_torrent=parseInt(n("cfgMaxPeers").value,10),t.download.download_limit=parseInt(n("cfgDlLimit").value,10),t.download.upload_limit=parseInt(n("cfgUlLimit").value,10),t.auto_start=n("cfgAutoStart").checked,t.download.enable_dht=n("cfgDht").checked,t.download.enable_pex=n("cfgPex").checked,t.download.seed_ratio_limit=parseFloat(n("cfgSeedRatio").value)||0;try{await u("/api/config",{method:"PUT",body:JSON.stringify(t)}),C("settingsModal")}catch(s){alert("Save failed: "+s.message)}return!1}async function S(e,t){try{await u(`/api/torrents/${e}/${t}`,{method:"POST"}),h()}catch(r){alert("Action failed: "+r.message)}}async function F(e){try{let t=await u(`/api/torrents/${e}/verify`,{method:"POST"}),r=t.all_valid?`Verified: all ${t.valid_pieces}/${t.total_pieces} pieces valid — seeding`:`Incomplete: ${t.valid_pieces}/${t.total_pieces} pieces valid (${(t.progress*100).toFixed(1)}%)`;alert(r),h()}catch(t){alert("Verify failed: "+t.message)}}async function W(e){if(confirm("Remove this torrent?"))try{await fetch(`/api/torrents/${e}`,{method:"DELETE"}),o.torrents=o.torrents.filter(t=>t.info_hash!==e),o.selectedHash===e&&(o.selectedHash=null,a("detailPanel").classList.add("hidden")),g()}catch(t){alert("Remove failed: "+t.message)}}async function J(e){for(let t of o.torrents)try{await u(`/api/torrents/${t.info_hash}/${e}`,{method:"POST"})}catch{}h()}function Q(e){o.selectedHash=e;let t=o.torrents.find(r=>r.info_hash===e);t&&(a("detailPanel").classList.remove("hidden"),a("detName").textContent=t.name,a("detHash").textContent=t.info_hash,a("detSource").textContent=t.source,a("detPath").textContent=t.save_path,a("detSize").textContent=x(t.total_size),a("detAdded").textContent=t.added_at?new Date(t.added_at).toLocaleString():"—",a("detDownloaded").textContent=x(t.downloaded),a("detUploaded").textContent=x(t.uploaded),a("detRatio").textContent=t.ratio!=null?t.ratio.toFixed(2):"0.00",a("detCategory").textContent=t.category||"—",a("detTags").textContent=t.tags?.length?t.tags.join(", "):"—",g())}function V(){a("detailPanel").classList.add("hidden"),o.selectedHash=null,g()}function G(e){if(o.currentCategory=e,e!==null){o.currentFilter="all",document.querySelectorAll(".filter-item").forEach(r=>{r.classList.remove("bg-blue-600/10","text-blue-400"),r.classList.add("text-gray-400")});let t=document.querySelector('[data-filter="all"]');t&&(t.classList.remove("text-gray-400"),t.classList.add("bg-blue-600/10","text-blue-400"))}g(),v()}function K(e){o.collapsedCategories.has(e)?o.collapsedCategories.delete(e):o.collapsedCategories.add(e),v()}async function w(){try{let e=await u("/api/rss");o.rssFeeds=e.feeds,o.rssPollInterval=e.poll_interval,o.rssConfigPath=e.config_path}catch(e){console.error("Failed to fetch RSS config:",e)}}function Z(){w().then(()=>{n("rssPollInterval").value=String(o.rssPollInterval);let e=document.getElementById("rssConfigPathInfo");e&&(e.textContent=`Config file: ${o.rssConfigPath}`),T(),L()}),a("rssModal").classList.remove("hidden")}function T(){let e=a("rssFeedList");if(o.rssFeeds.length===0){e.innerHTML='<p class="text-xs text-gray-600 px-3 py-4 text-center">No RSS feeds configured</p>';return}e.innerHTML=o.rssFeeds.map(t=>`
+    <div class="bg-surface-700/50 border border-gray-700/30 rounded-lg px-3 py-2.5 group">
+      <div class="flex items-center gap-2">
+        <div class="flex-1 min-w-0">
+          <div class="flex items-center gap-2">
+            <span class="text-xs font-medium text-gray-200 truncate">${f(t.label)}</span>
+            <span class="text-[10px] px-1.5 py-0.5 rounded-full ${t.enabled?"bg-green-500/10 text-green-400":"bg-gray-600/30 text-gray-500"}">${t.enabled?"Active":"Disabled"}</span>
+            <span class="text-[10px] px-1.5 py-0.5 rounded-full bg-blue-500/10 text-blue-400">${f(t.category)}</span>
+          </div>
+          <div class="text-[10px] text-gray-500 truncate mt-0.5">${f(t.url)}</div>
+          <div class="text-[10px] text-gray-600 mt-0.5"><span class="text-gray-500">Pattern:</span> <code class="font-mono text-amber-400/70">${f(t.search)}</code>${t.search_description?' <span class="text-gray-600">(+ description)</span>':""}</div>
+        </div>
+        <div class="flex items-center gap-1 opacity-60 group-hover:opacity-100 transition shrink-0">
+          <button data-action="rss-toggle" data-label="${f(t.label)}" class="p-1.5 text-gray-400 hover:text-amber-400 rounded transition" title="${t.enabled?"Disable":"Enable"}">
+            <i class="fa-solid ${t.enabled?"fa-toggle-on text-green-400":"fa-toggle-off"} text-sm"></i>
+          </button>
+          <button data-action="rss-edit" data-label="${f(t.label)}" class="p-1.5 text-gray-400 hover:text-blue-400 rounded transition" title="Edit">
+            <i class="fa-solid fa-pen-to-square text-xs"></i>
+          </button>
+          <button data-action="rss-delete" data-label="${f(t.label)}" class="p-1.5 text-gray-400 hover:text-red-400 rounded transition" title="Delete">
+            <i class="fa-solid fa-trash text-xs"></i>
+          </button>
+        </div>
+      </div>
+    </div>`).join("")}function X(){n("rssEditLabel").value="",n("rssLabel").value="",n("rssLabel").disabled=!1,n("rssUrl").value="",n("rssSearch").value="",n("rssCategory").value="",n("rssEnabled").checked=!0,n("rssSearchDesc").checked=!1,a("rssFormTitle").innerHTML='<i class="fa-solid fa-plus-circle mr-1"></i>Add Feed',a("rssFormSubmitText").textContent="Add Feed",a("rssFormError").classList.add("hidden"),a("rssFormSection").classList.remove("hidden")}function Y(e){let t=o.rssFeeds.find(r=>r.label===e);t&&(n("rssEditLabel").value=t.label,n("rssLabel").value=t.label,n("rssLabel").disabled=!0,n("rssUrl").value=t.url,n("rssSearch").value=t.search,n("rssCategory").value=t.category,n("rssEnabled").checked=t.enabled,n("rssSearchDesc").checked=t.search_description,a("rssFormTitle").innerHTML='<i class="fa-solid fa-pen-to-square mr-1"></i>Edit Feed',a("rssFormSubmitText").textContent="Save Changes",a("rssFormError").classList.add("hidden"),a("rssFormSection").classList.remove("hidden"))}function L(){a("rssFormSection").classList.add("hidden")}async function ee(e){e.preventDefault();let t=a("rssFormError");t.classList.add("hidden");let r=n("rssEditLabel").value,s=r!=="",i={label:n("rssLabel").value.trim(),url:n("rssUrl").value.trim(),search:n("rssSearch").value.trim(),category:n("rssCategory").value.trim(),enabled:n("rssEnabled").checked,search_description:n("rssSearchDesc").checked};if(!i.label||!i.url||!i.search||!i.category){t.textContent="All fields are required",t.classList.remove("hidden");return}try{s?await u(`/api/rss/feeds/${encodeURIComponent(r)}`,{method:"PUT",body:JSON.stringify(i)}):await u("/api/rss/feeds",{method:"POST",body:JSON.stringify(i)}),await w(),T(),L()}catch(l){t.textContent=l.message,t.classList.remove("hidden")}}async function te(e){try{await u(`/api/rss/feeds/${encodeURIComponent(e)}/toggle`,{method:"POST"}),await w(),T()}catch(t){alert("Toggle failed: "+t.message)}}async function re(e){if(confirm(`Remove RSS feed "${e}"?`))try{await u(`/api/rss/feeds/${encodeURIComponent(e)}`,{method:"DELETE"}),await w(),T()}catch(t){alert("Delete failed: "+t.message)}}async function oe(){let e=parseInt(n("rssPollInterval").value,10);if(!e||e<10){alert("Poll interval must be at least 10 seconds");return}try{await u("/api/rss",{method:"PUT",body:JSON.stringify({poll_interval:e})}),o.rssPollInterval=e}catch(t){alert("Save failed: "+t.message)}}var he={"show-modal":e=>{let t=e.dataset.modal;t&&(t==="addModal"?k():t==="importModal"?N():t==="settingsModal"?O():t==="rssModal"&&Z())},"close-modal":e=>{let t=e.dataset.modal;t&&C(t)},import:()=>{U()},bulk:e=>{let t=e.dataset.bulk;t&&J(t)},select:e=>{let t=e.dataset.hash;t&&Q(t)},"torrent-start":(e,t)=>{t.stopPropagation();let r=e.dataset.hash;r&&S(r,"start")},"torrent-pause":(e,t)=>{t.stopPropagation();let r=e.dataset.hash;r&&S(r,"pause")},"torrent-verify":(e,t)=>{t.stopPropagation();let r=e.dataset.hash;r&&F(r)},"torrent-remove":(e,t)=>{t.stopPropagation();let r=e.dataset.hash;r&&W(r)},"close-detail":()=>{V()},"verify-selected":()=>{o.selectedHash&&F(o.selectedHash)},"recheck-selected":()=>{o.selectedHash&&S(o.selectedHash,"recheck")},"edit-selected":()=>{q()},"filter-category":(e,t)=>{t.preventDefault();let r=e.dataset.category;G(r!==void 0&&r!==""?r:null)},"toggle-category":(e,t)=>{t.preventDefault(),t.stopPropagation();let r=e.dataset.category;r!==void 0&&K(r)},"rss-show-add":()=>{X()},"rss-cancel-form":()=>{L()},"rss-edit":e=>{let t=e.dataset.label;t&&Y(t)},"rss-delete":e=>{let t=e.dataset.label;t&&re(t)},"rss-toggle":e=>{let t=e.dataset.label;t&&te(t)},"rss-save-settings":()=>{oe()}};function xe(){document.addEventListener("click",e=>{let r=e.target.closest("[data-action]");if(!r)return;let s=r.dataset.action;if(!s)return;let i=he[s];i?i(r,e):console.warn(`Unknown data-action: "${s}"`)})}function ye(){document.addEventListener("submit",e=>{let r=e.target.dataset.submit;r&&(e.preventDefault(),r==="add-torrent"?B(e):r==="save-settings"?z(e):r==="edit-torrent"?j(e):r==="rss-feed"&&ee(e))})}function ve(){a("sortHeader").addEventListener("click",e=>{let r=e.target.closest("th[data-sort]");if(!r)return;let s=r.dataset.sort;o.sortColumn===s?(o.sortDir=o.sortDir===1?-1:o.sortDir===-1?0:1,o.sortDir===0&&(o.sortColumn=null)):(o.sortColumn=s,o.sortDir=1),H(),g()})}function be(){document.querySelectorAll(".filter-item").forEach(e=>{e.addEventListener("click",t=>{t.preventDefault(),o.currentFilter=e.dataset.filter??"all",o.currentCategory=null,document.querySelectorAll(".filter-item").forEach(r=>{r.classList.remove("bg-blue-600/10","text-blue-400"),r.classList.add("text-gray-400")}),e.classList.remove("text-gray-400"),e.classList.add("bg-blue-600/10","text-blue-400"),g()})}),document.querySelectorAll(".detail-tab").forEach(e=>{e.addEventListener("click",()=>{document.querySelectorAll(".detail-tab").forEach(s=>{s.classList.remove("text-blue-400","border-blue-400","font-medium"),s.classList.add("text-gray-500","border-transparent")}),e.classList.remove("text-gray-500","border-transparent"),e.classList.add("text-blue-400","border-blue-400","font-medium"),document.querySelectorAll("#detailContent > div").forEach(s=>s.classList.add("hidden"));let t=e.dataset.tab??"general",r="tab"+t.charAt(0).toUpperCase()+t.slice(1);a(r).classList.remove("hidden")})})}function Ce(){fetch("/api/auth/status").then(e=>e.json()).then(e=>{if(e.auth_enabled){let t=document.getElementById("logoutBtn");t&&(t.style.display="")}}).catch(()=>{})}document.addEventListener("DOMContentLoaded",()=>{xe(),ye(),be(),ve(),Ce(),a("searchInput").addEventListener("input",e=>{o.searchQuery=e.target.value.toLowerCase(),g()}),h(),R(),b(),P()});})();
+</script>
+</body>
+</html>

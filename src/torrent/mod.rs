@@ -6,8 +6,9 @@ mod metadata;
 pub mod piece;
 
 pub use parser::TorrentParser;
-pub use metadata::{TorrentMetadata, TorrentFile, FileInfo, FilePriority};
-pub use piece::{Piece, PieceState, PieceManager};
+pub use metadata::{TorrentMetadata, FileInfo};
+#[cfg(test)]
+pub use metadata::FilePriority;
 
 use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
@@ -15,8 +16,10 @@ use chrono::{DateTime, Utc};
 
 /// Status of a torrent in the system
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum TorrentStatus {
     /// Queued for download
+    #[default]
     Queued,
     /// Currently downloading
     Downloading,
@@ -34,11 +37,6 @@ pub enum TorrentStatus {
     AlreadyComplete,
 }
 
-impl Default for TorrentStatus {
-    fn default() -> Self {
-        Self::Queued
-    }
-}
 
 impl std::fmt::Display for TorrentStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

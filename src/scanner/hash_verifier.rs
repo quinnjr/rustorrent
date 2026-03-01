@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use anyhow::{Result, Context};
-use sha1_smol::Sha1;
+use sha1::{Sha1, Digest};
 
 use crate::torrent::{TorrentMetadata, FileInfo};
 
@@ -24,7 +24,7 @@ pub enum PieceVerification {
 /// Hash verifier for torrent pieces
 pub struct HashVerifier {
     piece_length: u64,
-    piece_hashes: Vec<String>,
+    piece_hashes: Vec<[u8; 20]>,
     files: Vec<FileInfo>,
     base_path: PathBuf,
     torrent_name: String,
@@ -52,9 +52,7 @@ impl HashVerifier {
         
         match self.read_piece_data(piece_index) {
             Ok(data) => {
-                let mut hasher = Sha1::new();
-                hasher.update(&data);
-                let hash = hex::encode(hasher.digest().bytes());
+                let hash: [u8; 20] = Sha1::digest(&data).into();
                 
                 if hash == self.piece_hashes[piece_index] {
                     PieceVerification::Valid
@@ -111,11 +109,7 @@ impl HashVerifier {
             // Check if this file overlaps with the piece
             if file_end > piece_start && file_offset < piece_end {
                 // Calculate read boundaries within this file
-                let read_start = if piece_start > file_offset {
-                    piece_start - file_offset
-                } else {
-                    0
-                };
+                let read_start = piece_start.saturating_sub(file_offset);
                 
                 let read_end = if piece_end < file_end {
                     piece_end - file_offset
@@ -161,7 +155,7 @@ impl HashVerifier {
     
     /// Get bitfield of valid pieces
     pub fn get_bitfield(&self, results: &[PieceVerification]) -> Vec<u8> {
-        let num_bytes = (results.len() + 7) / 8;
+        let num_bytes = results.len().div_ceil(8);
         let mut bitfield = vec![0u8; num_bytes];
         
         for (i, result) in results.iter().enumerate() {
@@ -231,9 +225,8 @@ mod tests {
             };
             
             let data: Vec<u8> = (0..piece_size).map(|j| ((i * 256 + j as usize) % 256) as u8).collect();
-            let mut hasher = Sha1::new();
-            hasher.update(&data);
-            piece_hashes.push(hex::encode(hasher.digest().bytes()));
+            let hash: [u8; 20] = Sha1::digest(&data).into();
+            piece_hashes.push(hash);
         }
         
         TorrentMetadata {
@@ -326,10 +319,7 @@ mod tests {
             let piece_length = 100u64;
             let data: Vec<u8> = (0..piece_length).map(|i| (i % 256) as u8).collect();
             
-            // Calculate expected hash
-            let mut hasher = Sha1::new();
-            hasher.update(&data);
-            let expected_hash = hex::encode(hasher.digest().bytes());
+            let expected_hash: [u8; 20] = Sha1::digest(&data).into();
             
             // Create file
             create_test_file(temp_dir.path(), "testfile.dat", &data);
@@ -382,7 +372,7 @@ mod tests {
                 total_size: piece_length,
                 piece_length,
                 num_pieces: 1,
-                piece_hashes: vec!["0000000000000000000000000000000000000000".to_string()],
+                piece_hashes: vec![[0u8; 20]],
                 files: vec![FileInfo {
                     path: PathBuf::from("testfile.dat"),
                     size: piece_length,

@@ -82,7 +82,7 @@ impl QBittorrentDatabase {
             .filter_map(|e| e.ok())
         {
             let path = entry.path();
-            if path.extension().map_or(false, |e| e == "fastresume") {
+            if path.extension().is_some_and(|e| e == "fastresume") {
                 match self.parse_fastresume(path) {
                     Ok(torrent) => result.torrents.push(torrent),
                     Err(e) => result.add_error(format!(
@@ -129,29 +129,27 @@ impl QBittorrentDatabase {
             ))
         })?;
         
-        for row in rows {
-            if let Ok((hash, name, category, save_path)) = row {
-                // Check if we already have this torrent from fastresume
-                if !result.torrents.iter().any(|t| t.info_hash == hash) {
-                    result.torrents.push(QBTorrent {
-                        info_hash: hash,
-                        name,
-                        save_path: PathBuf::from(save_path),
-                        content_path: None,
-                        category,
-                        tags: Vec::new(),
-                        added_on: 0,
-                        completed_on: None,
-                        total_size: 0,
-                        downloaded: 0,
-                        uploaded: 0,
-                        ratio: 0.0,
-                        is_complete: false,
-                        torrent_file_path: None,
-                        file_priorities: Vec::new(),
-                        trackers: Vec::new(),
-                    });
-                }
+        for (hash, name, category, save_path) in rows.flatten() {
+            // Check if we already have this torrent from fastresume
+            if !result.torrents.iter().any(|t| t.info_hash == hash) {
+                result.torrents.push(QBTorrent {
+                    info_hash: hash,
+                    name,
+                    save_path: PathBuf::from(save_path),
+                    content_path: None,
+                    category,
+                    tags: Vec::new(),
+                    added_on: 0,
+                    completed_on: None,
+                    total_size: 0,
+                    downloaded: 0,
+                    uploaded: 0,
+                    ratio: 0.0,
+                    is_complete: false,
+                    torrent_file_path: None,
+                    file_priorities: Vec::new(),
+                    trackers: Vec::new(),
+                });
             }
         }
         

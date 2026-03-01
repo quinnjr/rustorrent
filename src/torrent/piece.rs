@@ -1,12 +1,14 @@
 //! Piece management for torrents
 
 use serde::{Deserialize, Serialize};
-use sha1_smol::Sha1;
+use sha1::{Sha1, Digest};
 
 /// State of a single piece
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum PieceState {
     /// Not downloaded
+    #[default]
     Missing,
     /// Partially downloaded
     Partial,
@@ -18,19 +20,14 @@ pub enum PieceState {
     Invalid,
 }
 
-impl Default for PieceState {
-    fn default() -> Self {
-        Self::Missing
-    }
-}
 
 /// A piece with its state and data tracking
 #[derive(Debug, Clone)]
 pub struct Piece {
     /// Piece index
     pub index: usize,
-    /// Expected SHA1 hash (hex)
-    pub expected_hash: String,
+    /// Expected SHA1 hash (raw 20-byte digest)
+    pub expected_hash: [u8; 20],
     /// Piece length
     pub length: u64,
     /// Current state
@@ -43,25 +40,22 @@ pub struct Piece {
 
 /// State of a block within a piece
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default)]
 pub enum BlockState {
+    #[default]
     Missing,
     Requested,
     Received,
 }
 
-impl Default for BlockState {
-    fn default() -> Self {
-        Self::Missing
-    }
-}
 
 impl Piece {
     /// Standard block size (16KB)
     pub const BLOCK_SIZE: u64 = 16 * 1024;
     
     /// Create a new piece
-    pub fn new(index: usize, length: u64, expected_hash: String) -> Self {
-        let num_blocks = (length + Self::BLOCK_SIZE - 1) / Self::BLOCK_SIZE;
+    pub fn new(index: usize, length: u64, expected_hash: [u8; 20]) -> Self {
+        let num_blocks = length.div_ceil(Self::BLOCK_SIZE);
         
         Self {
             index,
@@ -118,9 +112,7 @@ impl Piece {
     
     /// Verify piece data against expected hash
     pub fn verify(&mut self, data: &[u8]) -> bool {
-        let mut hasher = Sha1::new();
-        hasher.update(data);
-        let hash = hex::encode(hasher.digest().bytes());
+        let hash: [u8; 20] = Sha1::digest(data).into();
         let valid = hash == self.expected_hash;
         
         self.state = if valid {
@@ -143,7 +135,7 @@ pub struct PieceManager {
 
 impl PieceManager {
     /// Create from torrent metadata
-    pub fn new(piece_length: u64, total_size: u64, piece_hashes: Vec<String>) -> Self {
+    pub fn new(piece_length: u64, total_size: u64, piece_hashes: Vec<[u8; 20]>) -> Self {
         let total_pieces = piece_hashes.len();
         let mut pieces = Vec::with_capacity(total_pieces);
         
@@ -195,7 +187,7 @@ impl PieceManager {
     
     /// Get bitfield for peer communication
     pub fn bitfield(&self) -> Vec<u8> {
-        let num_bytes = (self.total_pieces + 7) / 8;
+        let num_bytes = self.total_pieces.div_ceil(8);
         let mut bitfield = vec![0u8; num_bytes];
         
         for (i, piece) in self.pieces.iter().enumerate() {

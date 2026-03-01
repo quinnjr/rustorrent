@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 
 use mdns_sd::{ServiceDaemon, ServiceInfo};
-use tracing;
 
 use crate::{CompletionAnnouncement, Error, Result, SERVICE_TYPE};
 

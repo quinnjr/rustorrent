@@ -89,10 +89,9 @@ impl TorrentParser {
         // lava_torrent::Torrent::info_hash() already returns a lowercase hex string
         let info_hash = torrent.info_hash();
         
-        // Extract piece hashes
-        let piece_hashes: Vec<String> = torrent.pieces
+        let piece_hashes: Vec<[u8; 20]> = torrent.pieces
             .iter()
-            .map(|p| hex::encode(p))
+            .filter_map(|p| <[u8; 20]>::try_from(p.as_slice()).ok())
             .collect();
         
         let num_pieces = piece_hashes.len();
@@ -103,7 +102,7 @@ impl TorrentParser {
                 let mut total = 0u64;
                 let mut files = Vec::new();
                 
-                for file in file_list {
+                for (idx, file) in file_list.iter().enumerate() {
                     let start_piece = (total / piece_length) as usize;
                     let start_offset = total % piece_length;
                     total += file.length as u64;
@@ -113,6 +112,17 @@ impl TorrentParser {
                     for component in &file.path {
                         if !component.is_empty() {
                             file_path.push(component);
+                        }
+                    }
+
+                    // Degenerate torrents may have files with empty paths
+                    // (e.g. path components that are all empty strings or "/").
+                    // Fall back to torrent name or a generated filename.
+                    if file_path.as_os_str().is_empty() {
+                        if file_list.len() == 1 {
+                            file_path = PathBuf::from(&torrent.name);
+                        } else {
+                            file_path = PathBuf::from(format!("file_{}", idx));
                         }
                     }
 
@@ -126,7 +136,11 @@ impl TorrentParser {
                     });
                 }
                 
-                (files, total, false)
+                // If there's exactly one file whose path matches the torrent
+                // name, this is effectively a single-file torrent.
+                let is_single = file_list.len() == 1
+                    && files[0].path.to_string_lossy() == torrent.name;
+                (files, total, is_single)
             }
             None => {
                 // Single file torrent
@@ -147,9 +161,7 @@ impl TorrentParser {
         let announce_list: Vec<Vec<String>> = torrent.announce_list
             .as_ref()
             .map(|list| {
-                list.iter()
-                    .map(|tier| tier.clone())
-                    .collect()
+                list.to_vec()
             })
             .unwrap_or_default();
         

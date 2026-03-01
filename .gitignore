@@ -1,6 +1,13 @@
 /target
 /data
-*.redb# Asset build artifacts (generated from TS sources)
-assets/node_modules/
-assets/dist/
-assets/index.html
+*.redb
+
+# Svelte frontend build artifacts
+frontend/node_modules/
+frontend/dist/
+
+# Git worktrees
+.worktrees/
+
+# Plan documents (local-only working references)
+docs/plans/

@@ -103,7 +103,7 @@ impl StorageLocation {
     
     /// Check if there's enough space for a download
     pub fn has_space_for(&self, bytes: u64) -> bool {
-        self.available_space.map_or(true, |available| available > bytes)
+        self.available_space.is_none_or(|available| available > bytes)
     }
     
     /// Get a subdirectory path
@@ -143,7 +143,7 @@ pub fn get_disk_space(path: &Path) -> Result<DiskSpace> {
             let mut stat: MaybeUninit<libc::statvfs> = MaybeUninit::uninit();
             if libc::statvfs(c_path.as_ptr(), stat.as_mut_ptr()) == 0 {
                 let stat = stat.assume_init();
-                let block_size = stat.f_frsize as u64;
+                let block_size = stat.f_frsize;
                 let total = stat.f_blocks * block_size;
                 let available = stat.f_bavail * block_size;
                 let used = total - (stat.f_bfree * block_size);

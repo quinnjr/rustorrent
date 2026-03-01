@@ -86,17 +86,25 @@ impl AuthState {
         }
     }
 
-    /// Check whether a JWT is valid (signature + expiration).
-    pub fn validate_token(&self, token: &str) -> bool {
-        let Some(inner) = &self.inner else { return true };
+    /// Decode and validate a JWT, returning the claims on success.
+    pub fn validate_token(&self, token: &str) -> Option<Claims> {
+        let inner = self.inner.as_ref()?;
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_required_spec_claims(&["exp", "sub", "iat"]);
         validation.sub = Some("admin".to_string());
-        decode::<Claims>(token, &inner.decoding_key, &validation).is_ok()
+        decode::<Claims>(token, &inner.decoding_key, &validation)
+            .ok()
+            .map(|td| td.claims)
+    }
+
+    /// Check if a token's age is past the refresh threshold (half its lifetime).
+    pub fn needs_refresh(&self, claims: &Claims) -> bool {
+        let age = now_unix().saturating_sub(claims.iat);
+        age > TOKEN_LIFETIME_SECS / 2
     }
 
     /// Issue a new JWT with standard claims.
-    fn issue_token(&self) -> String {
+    pub fn issue_token(&self) -> String {
         let inner = self.inner.as_ref().expect("auth enabled");
         let now = now_unix();
         let claims = Claims {
@@ -106,6 +114,17 @@ impl AuthState {
         };
         encode(&Header::default(), &claims, &inner.encoding_key)
             .expect("JWT encoding should never fail")
+    }
+
+    /// Build a Set-Cookie header value for a fresh JWT.
+    pub fn refresh_cookie(&self) -> String {
+        let token = self.issue_token();
+        format!(
+            "{}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}",
+            SESSION_COOKIE,
+            token,
+            TOKEN_LIFETIME_SECS,
+        )
     }
 }
 
@@ -170,6 +189,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Unauthenticated requests to anything other than the login endpoints
 /// receive a `401 Unauthorized`.  The login page itself (`/login`,
 /// `/api/login`) is always accessible.
+///
+/// When a valid token is past half its lifetime, the response includes
+/// a fresh `Set-Cookie` so active sessions never expire (sliding window).
 pub async fn require_auth(
     State(auth): State<AuthState>,
     req: Request<Body>,
@@ -193,8 +215,15 @@ pub async fn require_auth(
             for part in cookies.split(';') {
                 let part = part.trim();
                 if let Some(value) = part.strip_prefix(&format!("{}=", SESSION_COOKIE)) {
-                    if auth.validate_token(value) {
-                        return next.run(req).await;
+                    if let Some(claims) = auth.validate_token(value) {
+                        let needs_refresh = auth.needs_refresh(&claims);
+                        let mut response = next.run(req).await;
+                        if needs_refresh {
+                            if let Ok(hv) = auth.refresh_cookie().parse() {
+                                response.headers_mut().append(header::SET_COOKIE, hv);
+                            }
+                        }
+                        return response;
                     }
                 }
             }
@@ -203,7 +232,7 @@ pub async fn require_auth(
 
     // Not authenticated.  API calls get 401 JSON; browser requests
     // get redirected to the login page.
-    if path.starts_with("/api/") || path == "/ws" {
+    if path.starts_with("/api/") || path == "/ws" || path == "/events" {
         (StatusCode::UNAUTHORIZED, "Authentication required").into_response()
     } else {
         Response::builder()

@@ -4,15 +4,16 @@ mod manager;
 mod peer;
 mod tracker;
 mod protocol;
+pub mod dht;
 pub mod engine;
 pub mod download_engine;
 
-pub use manager::{DownloadManager, DownloadTask, DownloadState, VerifyResult};
+pub use manager::{DownloadManager, AddTorrentResult};
 pub(crate) use manager::normalize_info_hash;
-pub use peer::{Peer, PeerState, PeerConnection};
-pub use tracker::{TrackerClient, TrackerResponse, AnnounceEvent};
-pub use protocol::{Message, Handshake, PROTOCOL_ID};
+pub use peer::Peer;
+pub use tracker::TrackerClient;
 pub use engine::{SeedingEngine, SeedEntry};
+pub use dht::DhtNode;
 pub use download_engine::DownloadEngine;
 use serde::{Deserialize, Serialize};
 
@@ -81,6 +82,10 @@ pub struct DownloadStats {
 
 /// Build the on-disk path for a torrent file entry, sanitizing path
 /// components to prevent absolute paths from bypassing the save directory.
+///
+/// For multi-file torrents whose file path sanitizes to empty (e.g.
+/// degenerate entries with only non-Normal components), fall back to
+/// `save_path/<name>` — treating it like a single-file torrent.
 pub fn resolve_file_path(
     save_path: &std::path::Path,
     name: &str,
@@ -91,8 +96,8 @@ pub fn resolve_file_path(
         .components()
         .filter(|c| matches!(c, std::path::Component::Normal(_)))
         .collect();
-    if is_single {
-        save_path.join(&safe)
+    if is_single || safe.as_os_str().is_empty() {
+        save_path.join(if safe.as_os_str().is_empty() { std::path::Path::new(name) } else { &safe })
     } else {
         save_path.join(name).join(&safe)
     }

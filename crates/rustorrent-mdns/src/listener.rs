@@ -6,7 +6,6 @@
 
 use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent};
 use tokio::sync::mpsc;
-use tracing;
 
 use crate::{CompletionAnnouncement, DiscoveryEvent, Error, Result, SERVICE_TYPE};
 

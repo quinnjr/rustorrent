@@ -60,6 +60,14 @@ pub enum DownloadState {
     Error,
 }
 
+/// Result of attempting to add a torrent.
+pub enum AddTorrentResult {
+    /// Torrent was newly added.
+    Added(String),
+    /// Torrent already existed; trackers were merged.
+    Merged { info_hash: String, new_trackers: usize },
+}
+
 /// A download task
 pub struct DownloadTask {
     pub torrent: ManagedTorrent,
@@ -135,8 +143,8 @@ impl DownloadManager {
         // Generate peer ID (-RT0001-xxxxxxxxxxxx format)
         let mut peer_id = [0u8; 20];
         peer_id[0..8].copy_from_slice(b"-RT0001-");
-        for i in 8..20 {
-            peer_id[i] = rand::random();
+        for byte in &mut peer_id[8..20] {
+            *byte = rand::random();
         }
         
         Self {
@@ -180,16 +188,26 @@ impl DownloadManager {
         save_path: PathBuf,
         source: String,
         category: Option<String>,
-    ) -> Result<String> {
+    ) -> Result<AddTorrentResult> {
         let mut metadata = metadata;
         metadata.info_hash = normalize_info_hash(&metadata.info_hash);
         let info_hash = metadata.info_hash.clone();
 
-        // Check if already exists
+        // If the torrent already exists, merge trackers and return
         {
-            let tasks = self.tasks.read().await;
-            if tasks.contains_key(&info_hash) {
-                anyhow::bail!("Torrent already added: {}", info_hash);
+            let mut tasks = self.tasks.write().await;
+            if let Some(task) = tasks.get_mut(&info_hash) {
+                let merged = self.merge_trackers_inner(task, &metadata);
+                if merged > 0 {
+                    tracing::info!(
+                        "Torrent {} already exists — merged {} new tracker(s)",
+                        info_hash, merged,
+                    );
+                }
+                return Ok(AddTorrentResult::Merged {
+                    info_hash,
+                    new_trackers: merged,
+                });
             }
         }
 
@@ -211,16 +229,14 @@ impl DownloadManager {
 
         // Decide where to actually download: incomplete dir or final path
         let incomplete_dir = self.incomplete_path.read().await.clone();
-        let (active_path, final_path) = if already_complete || incomplete_dir.is_none() {
-            // Already complete at final location, or no incomplete dir configured
-            (save_path.clone(), None)
-        } else {
-            let inc = incomplete_dir.unwrap();
-            if let Err(e) = std::fs::create_dir_all(&inc) {
-                tracing::warn!("Failed to create incomplete dir {}: {}", inc.display(), e);
+        let (active_path, final_path) = match incomplete_dir {
+            Some(inc) if !already_complete => {
+                if let Err(e) = std::fs::create_dir_all(&inc) {
+                    tracing::warn!("Failed to create incomplete dir {}: {}", inc.display(), e);
+                }
+                (inc, Some(save_path.clone()))
             }
-            // Also check if there's partial progress in the incomplete dir
-            (inc.clone(), Some(save_path.clone()))
+            _ => (save_path.clone(), None),
         };
 
         // Create managed torrent with the active download path
@@ -286,7 +302,7 @@ impl DownloadManager {
         // Send event
         let _ = self.event_tx.send(DownloadEvent::TorrentAdded(info_hash.clone()));
         
-        Ok(info_hash)
+        Ok(AddTorrentResult::Added(info_hash))
     }
     
     /// Restore a torrent from a persisted `TorrentState`.
@@ -352,39 +368,51 @@ impl DownloadManager {
         // Sanitize file paths — old parser could produce absolute paths
         // (e.g., "/") from malformed path components.  Strip non-Normal
         // components so they stay relative to save_path.
-        for file_info in &mut metadata.files {
+        let file_count = metadata.files.len();
+        for (idx, file_info) in metadata.files.iter_mut().enumerate() {
             let safe: std::path::PathBuf = file_info.path.components()
                 .filter(|c| matches!(c, std::path::Component::Normal(_)))
                 .collect();
-            if safe.as_os_str().is_empty() && !file_info.path.as_os_str().is_empty() {
-                tracing::warn!(
-                    "Torrent {} has corrupted file path {:?} — filename lost",
-                    state.name, file_info.path,
-                );
+            if safe.as_os_str().is_empty() {
+                if !file_info.path.as_os_str().is_empty() {
+                    tracing::warn!(
+                        "Torrent {} file {:?} sanitized to empty — recovering",
+                        state.name, file_info.path,
+                    );
+                }
+                // Recover: single-entry multi-file → use torrent name;
+                // otherwise generate a sequential filename.
+                file_info.path = if file_count == 1 {
+                    std::path::PathBuf::from(&state.name)
+                } else {
+                    std::path::PathBuf::from(format!("file_{}", idx))
+                };
+                // A single-entry torrent with an empty path is effectively
+                // single-file; fix the flag so resolve_file_path works.
+                if file_count == 1 {
+                    metadata.is_single_file = true;
+                }
+            } else {
+                file_info.path = safe;
             }
-            file_info.path = safe;
         }
 
         // Ensure the metadata's info_hash is also normalised
         metadata.info_hash = normalize_info_hash(&metadata.info_hash);
 
         let final_save_path = state.save_path.clone();
-        let is_completed = state.completed;
+        let is_completed = state.completed
+            || state.progress.unwrap_or(0.0) >= 1.0
+            || matches!(state.status.as_deref(), Some("Seeding") | Some("Completed") | Some("Already Complete"));
 
         // If the torrent is NOT complete and an incomplete path is
         // configured, the active path should be the incomplete dir.
         let incomplete_dir = self.incomplete_path.read().await.clone();
-        let (active_path, final_path) = if is_completed || incomplete_dir.is_none() {
-            (final_save_path.clone(), None)
-        } else {
-            let inc = incomplete_dir.unwrap();
-            // If files exist in the incomplete dir, keep using it.
-            // Otherwise fall back to the final path.
-            if inc.exists() {
+        let (active_path, final_path) = match incomplete_dir {
+            Some(inc) if !is_completed && inc.exists() => {
                 (inc, Some(final_save_path.clone()))
-            } else {
-                (final_save_path.clone(), None)
             }
+            _ => (final_save_path.clone(), None),
         };
 
         let mut torrent = ManagedTorrent::new(metadata.clone(), active_path.clone(), "Restored".into())
@@ -405,10 +433,17 @@ impl DownloadManager {
 
         let (status, dl_state) = match state.status.as_deref() {
             Some("Seeding") => (TorrentStatus::Seeding, DownloadState::Seeding),
-            Some("Completed") | Some("Already Complete") => (TorrentStatus::Completed, DownloadState::Stopped),
+            Some("Completed") | Some("Already Complete") if is_completed => {
+                (TorrentStatus::Seeding, DownloadState::Seeding)
+            }
+            Some("Completed") | Some("Already Complete") => {
+                (TorrentStatus::Queued, DownloadState::Queued)
+            }
             Some("Paused") => (TorrentStatus::Paused, DownloadState::Paused),
             Some("Error") => (TorrentStatus::Error, DownloadState::Error),
+            Some("Downloading") if is_completed => (TorrentStatus::Seeding, DownloadState::Seeding),
             Some("Downloading") => (TorrentStatus::Downloading, DownloadState::Downloading),
+            Some("Queued") if is_completed => (TorrentStatus::Seeding, DownloadState::Seeding),
             Some("Queued") => (TorrentStatus::Queued, DownloadState::Queued),
             _ if is_completed => (TorrentStatus::Seeding, DownloadState::Seeding),
             _ => (TorrentStatus::Downloading, DownloadState::Downloading),
@@ -522,7 +557,15 @@ impl DownloadManager {
         let tasks = self.tasks.read().await;
         tasks.get(info_hash).map(|t| t.torrent.clone())
     }
-    
+
+    pub async fn update_tags(&self, info_hash: &str, tags: Vec<String>) -> Result<()> {
+        let mut tasks = self.tasks.write().await;
+        let task = tasks.get_mut(info_hash)
+            .context("Torrent not found")?;
+        task.torrent.tags = tags;
+        Ok(())
+    }
+
     /// Get download statistics
     pub async fn get_stats(&self) -> DownloadStats {
         let tasks = self.tasks.read().await;
@@ -532,13 +575,19 @@ impl DownloadManager {
         for task in tasks.values() {
             stats.total_downloaded += task.torrent.downloaded;
             stats.total_uploaded += task.torrent.uploaded;
-            stats.download_speed += task.torrent.download_speed;
-            stats.upload_speed += task.torrent.upload_speed;
-            
-            if task.state == DownloadState::Downloading || task.state == DownloadState::Seeding {
-                stats.active_torrents += 1;
+
+            match task.state {
+                DownloadState::Downloading | DownloadState::Queued => {
+                    stats.download_speed += task.torrent.download_speed;
+                    stats.active_torrents += 1;
+                }
+                DownloadState::Seeding => {
+                    stats.upload_speed += task.torrent.upload_speed;
+                    stats.active_torrents += 1;
+                }
+                _ => {}
             }
-            
+
             stats.total_peers += task.torrent.peers;
             stats.total_seeds += task.torrent.seeds;
         }
@@ -604,13 +653,19 @@ impl DownloadManager {
     /// `new_save_path` must already be the resolved category path
     /// (computed via `AppConfig::effective_torrent_save_path`).
     /// The directory will be created if it doesn't exist.
+    ///
+    /// When the torrent is downloading to the incomplete directory,
+    /// this updates `final_save_path` (the post-completion destination)
+    /// rather than the active download path.
+    ///
+    /// For completed torrents whose files are at the old save path,
+    /// the files are moved to the new location.
     pub async fn set_category(
         &self,
         info_hash: &str,
         category: Option<String>,
         new_save_path: PathBuf,
     ) -> Result<()> {
-        // Ensure the new directory exists
         if let Err(e) = std::fs::create_dir_all(&new_save_path) {
             tracing::warn!(
                 "Failed to create category directory {}: {}",
@@ -623,7 +678,8 @@ impl DownloadManager {
         let task = tasks.get_mut(info_hash)
             .context("Torrent not found")?;
 
-        task.torrent.set_category(category, new_save_path);
+        task.torrent.category = category;
+        Self::apply_new_save_path(task, new_save_path);
 
         Ok(())
     }
@@ -634,6 +690,13 @@ impl DownloadManager {
     /// category changes, `new_save_path` should carry the computed
     /// category path; when an explicit save path is supplied, pass it
     /// directly.
+    ///
+    /// When the torrent is downloading to the incomplete directory,
+    /// path updates go to `final_save_path` so the move-on-completion
+    /// targets the correct destination.
+    ///
+    /// For completed torrents whose files are at the old save path,
+    /// the files are moved to the new location.
     pub async fn update_properties(
         &self,
         info_hash: &str,
@@ -656,10 +719,160 @@ impl DownloadManager {
                     e
                 );
             }
-            task.torrent.save_path = path;
+            Self::apply_new_save_path(task, path);
         }
 
         Ok(())
+    }
+
+    /// Update category and save_path metadata without moving any files.
+    ///
+    /// Use this when files have already been relocated externally and
+    /// Rustorrent just needs its internal state updated to match.
+    pub async fn update_properties_no_move(
+        &self,
+        info_hash: &str,
+        category: Option<String>,
+        new_save_path: PathBuf,
+    ) -> Result<()> {
+        let mut tasks = self.tasks.write().await;
+        let task = tasks.get_mut(info_hash)
+            .context("Torrent not found")?;
+
+        task.torrent.category = category;
+
+        if let Err(e) = std::fs::create_dir_all(&new_save_path) {
+            tracing::warn!(
+                "Failed to create directory {}: {}",
+                new_save_path.display(),
+                e
+            );
+        }
+        task.torrent.save_path = new_save_path;
+
+        Ok(())
+    }
+
+    /// Apply a new save path to a task, moving files when the torrent
+    /// is already complete and the path actually changed.
+    fn apply_new_save_path(task: &mut DownloadTask, new_path: PathBuf) {
+        if task.final_save_path.is_some() {
+            task.final_save_path = Some(new_path);
+            return;
+        }
+
+        let old_path = &task.torrent.save_path;
+        if *old_path == new_path {
+            return;
+        }
+
+        let is_complete = matches!(
+            task.torrent.status,
+            TorrentStatus::Seeding
+                | TorrentStatus::Completed
+                | TorrentStatus::AlreadyComplete
+        );
+
+        if is_complete {
+            Self::move_torrent_files(task, &new_path);
+        } else {
+            task.torrent.save_path = new_path;
+        }
+    }
+
+    /// Move a completed torrent's files from the current save path to
+    /// `dest`, updating `task.torrent.save_path` on success.
+    fn move_torrent_files(task: &mut DownloadTask, dest: &PathBuf) {
+        let src = &task.torrent.save_path;
+        let name = &task.torrent.metadata.name;
+        let is_single = task.torrent.metadata.is_single_file;
+
+        if let Err(e) = std::fs::create_dir_all(dest) {
+            tracing::error!(
+                "Failed to create destination directory {}: {}",
+                dest.display(), e
+            );
+            return;
+        }
+
+        let from = if is_single {
+            super::resolve_file_path(
+                src,
+                name,
+                &task.torrent.metadata.files.first()
+                    .map(|f| f.path.clone())
+                    .unwrap_or_else(|| std::path::PathBuf::from(name)),
+                true,
+            )
+        } else {
+            src.join(name)
+        };
+
+        if !from.exists() {
+            tracing::warn!(
+                "Cannot move torrent {}: source {} does not exist, updating path only",
+                name, from.display()
+            );
+            task.torrent.save_path = dest.clone();
+            return;
+        }
+
+        let to = if is_single {
+            super::resolve_file_path(
+                dest,
+                name,
+                &task.torrent.metadata.files.first()
+                    .map(|f| f.path.clone())
+                    .unwrap_or_else(|| std::path::PathBuf::from(name)),
+                true,
+            )
+        } else {
+            dest.join(name)
+        };
+
+        if let Some(parent) = to.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        if let Err(e) = std::fs::rename(&from, &to) {
+            tracing::warn!(
+                "rename failed ({} → {}), trying copy: {}",
+                from.display(), to.display(), e
+            );
+            if from.is_dir() {
+                match copy_dir_recursive(&from, &to) {
+                    Ok(_) => {
+                        let _ = std::fs::remove_dir_all(&from);
+                    }
+                    Err(e2) => {
+                        tracing::error!(
+                            "Failed to move {} → {}: {}",
+                            from.display(), to.display(), e2
+                        );
+                        return;
+                    }
+                }
+            } else {
+                match std::fs::copy(&from, &to) {
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&from);
+                    }
+                    Err(e2) => {
+                        tracing::error!(
+                            "Failed to move {} → {}: {}",
+                            from.display(), to.display(), e2
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+
+        tracing::info!(
+            "Moved torrent {} from {} → {}",
+            task.torrent.name, src.display(), dest.display()
+        );
+        task.torrent.save_path = dest.clone();
     }
 
     /// Quick recheck of torrent files (size-based, no hash verification).
@@ -799,6 +1012,53 @@ impl DownloadManager {
         });
 
         Ok(verify_result)
+    }
+
+    /// Merge new tracker URLs into an existing task. Returns the number
+    /// of trackers that were actually new.
+    fn merge_trackers_inner(
+        &self,
+        task: &mut DownloadTask,
+        metadata: &TorrentMetadata,
+    ) -> usize {
+        let mut added = 0usize;
+        let new_trackers = metadata.all_trackers();
+        for url in &new_trackers {
+            if !task.torrent.trackers.contains(url) {
+                task.torrent.trackers.push(url.clone());
+                added += 1;
+            }
+        }
+        if added > 0 {
+            // Also update the metadata's announce list so piece
+            // verification / seeding use the expanded tracker set.
+            for url in &new_trackers {
+                if task.torrent.metadata.announce.is_none() {
+                    task.torrent.metadata.announce = Some(url.clone());
+                }
+                let dominated = task.torrent.metadata.announce_list.iter()
+                    .any(|tier| tier.contains(url));
+                if !dominated {
+                    task.torrent.metadata.announce_list.push(vec![url.clone()]);
+                }
+            }
+        }
+        added
+    }
+
+    /// Merge trackers from an external metadata source into an existing
+    /// torrent.  Returns the number of newly added tracker URLs.
+    pub async fn merge_trackers(
+        &self,
+        info_hash: &str,
+        metadata: &TorrentMetadata,
+    ) -> usize {
+        let mut tasks = self.tasks.write().await;
+        if let Some(task) = tasks.get_mut(info_hash) {
+            self.merge_trackers_inner(task, metadata)
+        } else {
+            0
+        }
     }
 
     /// Enrich metadata for a torrent from a parsed `.torrent` file.
