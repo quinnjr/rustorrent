@@ -172,6 +172,43 @@ impl CategoryConfig {
     }
 }
 
+/// Configuration for outbound webhook notifications.
+///
+/// When enabled, HTTP POST requests are sent to each URL on torrent
+/// addition and download completion events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookConfig {
+    /// Destination URLs to receive webhook POST requests.
+    #[serde(default)]
+    pub urls: Vec<String>,
+
+    /// Global enable/disable switch.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// Per-request timeout in seconds.
+    #[serde(default = "default_webhook_timeout")]
+    pub timeout_secs: u64,
+
+    /// Maximum retry attempts on transient failures.
+    #[serde(default = "default_webhook_retries")]
+    pub max_retries: u32,
+}
+
+fn default_webhook_timeout() -> u64 { 10 }
+fn default_webhook_retries() -> u32 { 3 }
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self {
+            urls: Vec::new(),
+            enabled: true,
+            timeout_secs: default_webhook_timeout(),
+            max_retries: default_webhook_retries(),
+        }
+    }
+}
+
 /// Main application configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -211,6 +248,10 @@ pub struct AppConfig {
     /// RSS feed scanner configuration.
     #[serde(default)]
     pub rss: RssConfig,
+
+    /// Webhook notification configuration.
+    #[serde(default)]
+    pub webhook: WebhookConfig,
 }
 
 /// Theme setting for the web UI
@@ -238,6 +279,7 @@ impl Default for AppConfig {
             qbt_paths: Vec::new(),
             categories: Vec::new(),
             rss: RssConfig::default(),
+            webhook: WebhookConfig::default(),
         }
     }
 }
@@ -888,6 +930,75 @@ mod tests {
 
             let config: AppConfig = serde_json::from_str(json).unwrap();
             assert!(config.categories.is_empty());
+        }
+    }
+
+    mod webhook_config {
+        use super::*;
+
+        #[test]
+        fn test_webhook_config_defaults() {
+            let wh = WebhookConfig::default();
+            assert!(wh.urls.is_empty());
+            assert!(wh.enabled);
+            assert_eq!(wh.timeout_secs, 10);
+            assert_eq!(wh.max_retries, 3);
+        }
+
+        #[test]
+        fn test_webhook_config_serialization_roundtrip() {
+            let wh = WebhookConfig {
+                urls: vec!["https://example.com/hook".into()],
+                enabled: true,
+                timeout_secs: 5,
+                max_retries: 2,
+            };
+            let json = serde_json::to_string(&wh).unwrap();
+            let deserialized: WebhookConfig = serde_json::from_str(&json).unwrap();
+            assert_eq!(deserialized.urls, wh.urls);
+            assert_eq!(deserialized.enabled, wh.enabled);
+            assert_eq!(deserialized.timeout_secs, wh.timeout_secs);
+            assert_eq!(deserialized.max_retries, wh.max_retries);
+        }
+
+        #[test]
+        fn test_app_config_webhook_defaults() {
+            let config = AppConfig::default();
+            assert!(config.webhook.urls.is_empty());
+            assert!(config.webhook.enabled);
+        }
+
+        #[test]
+        fn test_app_config_backward_compat_without_webhook() {
+            let json = r#"{
+                "bind_address": "0.0.0.0",
+                "web_port": 8080,
+                "download": {
+                    "max_downloads": 5,
+                    "max_peers_per_torrent": 50,
+                    "max_total_connections": 200,
+                    "download_limit": 0,
+                    "upload_limit": 0,
+                    "port_range": [6881, 6889],
+                    "enable_dht": true,
+                    "enable_pex": true,
+                    "enable_lpd": true,
+                    "preallocate": false,
+                    "verify_on_complete": true
+                },
+                "nas_configs": [],
+                "active_nas": null,
+                "default_save_path": "/downloads",
+                "theme": "Dark",
+                "auto_start": true,
+                "move_completed": false,
+                "completed_path": null,
+                "qbt_paths": []
+            }"#;
+
+            let config: AppConfig = serde_json::from_str(json).unwrap();
+            assert!(config.webhook.urls.is_empty());
+            assert!(config.webhook.enabled);
         }
     }
 

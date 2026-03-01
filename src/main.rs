@@ -18,6 +18,7 @@ mod download;
 mod config;
 mod db;
 mod web;
+mod webhook;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -62,6 +63,19 @@ async fn main() -> anyhow::Result<()> {
     // Allow incomplete path override via environment variable
     if let Ok(inc) = std::env::var("RUSTORRENT_INCOMPLETE_DIR") {
         app_config.incomplete_path = Some(PathBuf::from(inc));
+    }
+
+    // Seed webhook URLs from environment variable
+    if let Ok(urls_str) = std::env::var("RUSTORRENT_WEBHOOK_URLS") {
+        let urls: Vec<String> = urls_str
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !urls.is_empty() {
+            tracing::info!("Webhook URLs configured from environment: {}", urls.len());
+            app_config.webhook.urls = urls;
+        }
     }
 
     // Admin password (optional — when unset, no authentication required)
@@ -402,6 +416,17 @@ async fn main() -> anyhow::Result<()> {
         seeding_engine: seeding_engine.clone(),
         auth: auth_state,
     };
+
+    // ── Webhook notifications ───────────────────────────────────────
+    {
+        let webhook_rx = state.event_tx.subscribe();
+        webhook::spawn_webhook_listener(
+            webhook_rx,
+            download_manager.clone(),
+            state.config.clone(),
+        );
+        tracing::info!("Webhook notification listener started");
+    }
 
     // Start web server
     tracing::info!("{} is ready", APP_NAME);
