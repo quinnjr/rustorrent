@@ -459,26 +459,43 @@ impl DownloadManager {
         // For non-complete torrents, check if files have appeared on disk
         // since the state was last persisted (e.g. manually copied, or the
         // torrent was queued/downloading while files already exist).
-        if dl_state != DownloadState::Seeding && metadata.num_pieces > 0 {
-            let scan_result = self.file_checker.scan(&metadata, &final_save_path);
-            match &scan_result.status {
-                CompletionStatus::Complete | CompletionStatus::PresentUnverified => {
+        if dl_state != DownloadState::Seeding {
+            if metadata.num_pieces > 0 {
+                let scan_result = self.file_checker.scan(&metadata, &final_save_path);
+                match &scan_result.status {
+                    CompletionStatus::Complete | CompletionStatus::PresentUnverified => {
+                        tracing::info!(
+                            "Restored torrent {} has complete files at {} — promoting to Seeding",
+                            info_hash, final_save_path.display(),
+                        );
+                        torrent.save_path = final_save_path.clone();
+                        torrent.mark_already_complete();
+                        status = TorrentStatus::Seeding;
+                        dl_state = DownloadState::Seeding;
+                    }
+                    CompletionStatus::Partial { bytes_present, bytes_total, .. }
+                        if *bytes_present > torrent.downloaded =>
+                    {
+                        torrent.progress = *bytes_present as f64 / *bytes_total as f64;
+                        torrent.downloaded = *bytes_present;
+                    }
+                    _ => {}
+                }
+            } else if metadata.files.is_empty() {
+                // Magnet-only imports with no file list — fall back to
+                // directory-based detection.
+                let dir = final_save_path.join(&metadata.name);
+                let single = final_save_path.join(&torrent.name);
+                if dir.is_dir() || single.is_file() {
                     tracing::info!(
-                        "Restored torrent {} has complete files at {} — promoting to Seeding",
-                        info_hash, final_save_path.display(),
+                        "Restored torrent {} (no file list) found on disk at {} — promoting to Seeding",
+                        info_hash, if dir.is_dir() { &dir } else { &single }.display(),
                     );
                     torrent.save_path = final_save_path.clone();
                     torrent.mark_already_complete();
                     status = TorrentStatus::Seeding;
                     dl_state = DownloadState::Seeding;
                 }
-                CompletionStatus::Partial { bytes_present, bytes_total, .. }
-                    if *bytes_present > torrent.downloaded =>
-                {
-                    torrent.progress = *bytes_present as f64 / *bytes_total as f64;
-                    torrent.downloaded = *bytes_present;
-                }
-                _ => {}
             }
         }
 
@@ -927,9 +944,15 @@ impl DownloadManager {
         task.state = DownloadState::Checking;
         task.torrent.status = TorrentStatus::Checking;
         
-        // Quick file-presence + size scan
+        // Quick file-presence + size scan.
+        //
+        // When metadata.files is empty (magnet-only imports that never
+        // fetched the file list from peers), the scanner can't check
+        // individual files.  Fall back to checking whether a directory
+        // named after the torrent exists at the save path and contains
+        // any files at all — if so, assume complete.
         let result = self.file_checker.scan(&task.torrent.metadata, &task.torrent.save_path);
-        
+
         match &result.status {
             CompletionStatus::Complete | CompletionStatus::PresentUnverified => {
                 task.torrent.mark_already_complete();
@@ -943,6 +966,26 @@ impl DownloadManager {
                 task.torrent.downloaded = *bytes_present;
                 task.state = DownloadState::Queued;
                 task.torrent.status = TorrentStatus::Queued;
+            }
+            CompletionStatus::Missing if task.torrent.metadata.files.is_empty() => {
+                // No file list in metadata — try directory-based detection
+                let dir = task.torrent.save_path.join(&task.torrent.metadata.name);
+                let single = task.torrent.save_path.join(&task.torrent.name);
+                if dir.is_dir() || single.is_file() {
+                    tracing::info!(
+                        "Recheck: no file list for {} but found on disk at {} — marking complete",
+                        task.torrent.name, if dir.is_dir() { &dir } else { &single }.display(),
+                    );
+                    task.torrent.mark_already_complete();
+                    task.state = DownloadState::Seeding;
+                    task.torrent.status = TorrentStatus::Seeding;
+                    Self::maybe_move_completed(task);
+                } else {
+                    task.torrent.progress = 0.0;
+                    task.torrent.downloaded = 0;
+                    task.state = DownloadState::Queued;
+                    task.torrent.status = TorrentStatus::Queued;
+                }
             }
             CompletionStatus::Missing => {
                 task.torrent.progress = 0.0;
