@@ -292,7 +292,14 @@ impl DownloadManager {
         // Create download task
         let mut task = DownloadTask::new(torrent, active_path);
         task.final_save_path = final_path;
-        
+
+        // If files are already complete, go straight to Seeding so the
+        // seeding engine picks them up and start() doesn't silently no-op.
+        if task.torrent.status == TorrentStatus::AlreadyComplete {
+            task.state = DownloadState::Seeding;
+            task.torrent.status = TorrentStatus::Seeding;
+        }
+
         // Add to tasks
         {
             let mut tasks = self.tasks.write().await;
@@ -431,7 +438,7 @@ impl DownloadManager {
         let progress = state.progress.unwrap_or(if is_completed { 1.0 } else { 0.0 });
         torrent.progress = progress;
 
-        let (status, dl_state) = match state.status.as_deref() {
+        let (mut status, mut dl_state) = match state.status.as_deref() {
             Some("Seeding") => (TorrentStatus::Seeding, DownloadState::Seeding),
             Some("Completed") | Some("Already Complete") if is_completed => {
                 (TorrentStatus::Seeding, DownloadState::Seeding)
@@ -448,9 +455,36 @@ impl DownloadManager {
             _ if is_completed => (TorrentStatus::Seeding, DownloadState::Seeding),
             _ => (TorrentStatus::Downloading, DownloadState::Downloading),
         };
+
+        // For non-complete torrents, check if files have appeared on disk
+        // since the state was last persisted (e.g. manually copied, or the
+        // torrent was queued/downloading while files already exist).
+        if dl_state != DownloadState::Seeding && metadata.num_pieces > 0 {
+            let scan_result = self.file_checker.scan(&metadata, &final_save_path);
+            match &scan_result.status {
+                CompletionStatus::Complete | CompletionStatus::PresentUnverified => {
+                    tracing::info!(
+                        "Restored torrent {} has complete files at {} — promoting to Seeding",
+                        info_hash, final_save_path.display(),
+                    );
+                    torrent.save_path = final_save_path.clone();
+                    torrent.mark_already_complete();
+                    status = TorrentStatus::Seeding;
+                    dl_state = DownloadState::Seeding;
+                }
+                CompletionStatus::Partial { bytes_present, bytes_total, .. }
+                    if *bytes_present > torrent.downloaded =>
+                {
+                    torrent.progress = *bytes_present as f64 / *bytes_total as f64;
+                    torrent.downloaded = *bytes_present;
+                }
+                _ => {}
+            }
+        }
+
         torrent.status = status;
-        if is_completed {
-            torrent.completed_at = Some(Utc::now());
+        if dl_state == DownloadState::Seeding {
+            torrent.completed_at = torrent.completed_at.or(Some(Utc::now()));
         }
 
         let mut task = DownloadTask::new(torrent, active_path);
@@ -478,23 +512,30 @@ impl DownloadManager {
         Ok(())
     }
 
-    /// Start downloading a torrent
+    /// Start downloading a torrent.
+    ///
+    /// If the torrent is already complete (files verified on disk), it
+    /// transitions to Seeding instead of Downloading so the seeding
+    /// engine can pick it up.
     pub async fn start(&self, info_hash: &str) -> Result<()> {
         let mut tasks = self.tasks.write().await;
         let task = tasks.get_mut(info_hash)
             .context("Torrent not found")?;
-        
-        // Skip if already complete
+
+        // Already complete — transition to seeding, not downloading
         if task.torrent.status == TorrentStatus::AlreadyComplete ||
-           task.torrent.status == TorrentStatus::Completed {
+           task.torrent.status == TorrentStatus::Completed ||
+           task.torrent.status == TorrentStatus::Seeding {
+            task.state = DownloadState::Seeding;
+            task.torrent.status = TorrentStatus::Seeding;
             return Ok(());
         }
-        
+
         task.state = DownloadState::Downloading;
         task.torrent.status = TorrentStatus::Downloading;
-        
+
         let _ = self.event_tx.send(DownloadEvent::DownloadStarted(info_hash.to_string()));
-        
+
         Ok(())
     }
     
