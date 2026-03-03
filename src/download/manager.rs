@@ -499,6 +499,22 @@ impl DownloadManager {
                     }
                     _ => {}
                 }
+            } else if metadata.files.is_empty() {
+                // num_pieces == 0 AND no file list — magnet-only import that
+                // never fetched metadata from peers.  Check for a directory
+                // or file named after the torrent.
+                let dir = final_save_path.join(&metadata.name);
+                let single = final_save_path.join(&torrent.name);
+                if dir.is_dir() || single.is_file() {
+                    tracing::info!(
+                        "Restored torrent {} (no metadata) found on disk at {} — promoting to Seeding",
+                        info_hash, if dir.is_dir() { &dir } else { &single }.display(),
+                    );
+                    torrent.save_path = final_save_path.clone();
+                    torrent.mark_already_complete();
+                    status = TorrentStatus::Seeding;
+                    dl_state = DownloadState::Seeding;
+                }
             }
         }
 
