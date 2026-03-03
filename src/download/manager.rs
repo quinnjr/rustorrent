@@ -479,22 +479,25 @@ impl DownloadManager {
                         torrent.progress = *bytes_present as f64 / *bytes_total as f64;
                         torrent.downloaded = *bytes_present;
                     }
+                    CompletionStatus::Missing if metadata.files.is_empty() => {
+                        // Magnet-only imports with no file list — the scanner
+                        // has nothing to iterate so it returns Missing even
+                        // when data is present.  Fall back to checking whether
+                        // a directory or file named after the torrent exists.
+                        let dir = final_save_path.join(&metadata.name);
+                        let single = final_save_path.join(&torrent.name);
+                        if dir.is_dir() || single.is_file() {
+                            tracing::info!(
+                                "Restored torrent {} (no file list) found on disk at {} — promoting to Seeding",
+                                info_hash, if dir.is_dir() { &dir } else { &single }.display(),
+                            );
+                            torrent.save_path = final_save_path.clone();
+                            torrent.mark_already_complete();
+                            status = TorrentStatus::Seeding;
+                            dl_state = DownloadState::Seeding;
+                        }
+                    }
                     _ => {}
-                }
-            } else if metadata.files.is_empty() {
-                // Magnet-only imports with no file list — fall back to
-                // directory-based detection.
-                let dir = final_save_path.join(&metadata.name);
-                let single = final_save_path.join(&torrent.name);
-                if dir.is_dir() || single.is_file() {
-                    tracing::info!(
-                        "Restored torrent {} (no file list) found on disk at {} — promoting to Seeding",
-                        info_hash, if dir.is_dir() { &dir } else { &single }.display(),
-                    );
-                    torrent.save_path = final_save_path.clone();
-                    torrent.mark_already_complete();
-                    status = TorrentStatus::Seeding;
-                    dl_state = DownloadState::Seeding;
                 }
             }
         }
