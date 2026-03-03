@@ -56,7 +56,7 @@ export function getStatusClass(s: string): string {
     case "Checking":
       return "bg-amber-500/20 text-amber-400";
     case "Queued":
-      return "bg-gray-500/20 text-gray-400";
+      return "bg-purple-500/20 text-purple-400";
     default:
       return "bg-gray-500/20 text-gray-400";
   }

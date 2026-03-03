@@ -12,7 +12,6 @@ export default defineConfig({
       input: {
         main: resolve(__dirname, 'index.html'),
         login: resolve(__dirname, 'login.html'),
-        'add-torrents': resolve(__dirname, 'add-torrents.html'),
       },
     },
   },

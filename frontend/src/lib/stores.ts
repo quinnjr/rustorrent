@@ -35,6 +35,8 @@ export const globalStats = writable({
 
 export const authEnabled = writable(false);
 
+export const pendingEntries = writable<import("./types").TorrentEntry[]>([]);
+
 export const UNCATEGORIZED = "\0uncategorized";
 
 const STRING_COLS: ReadonlySet<SortColumn> = new Set<SortColumn>(["name", "status", "added_at", "completed_at"]);
@@ -72,6 +74,7 @@ export const filterCounts = derived(
       Seeding: 0,
       Completed: 0,
       Paused: 0,
+      Queued: 0,
       Error: 0,
     };
     for (const t of $torrents) {
@@ -83,6 +86,7 @@ export const filterCounts = derived(
       )
         counts.Completed++;
       else if (t.status === "Paused") counts.Paused++;
+      else if (t.status === "Queued") counts.Queued++;
       else if (t.status === "Error") counts.Error++;
     }
     return counts;

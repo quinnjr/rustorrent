@@ -48,11 +48,6 @@ pub async fn index() -> Response {
     serve_embedded("index.html")
 }
 
-/// Serve the add-torrents popup page
-pub async fn add_torrents_page() -> Response {
-    serve_embedded("add-torrents.html")
-}
-
 /// Serve static frontend assets (JS, CSS, etc.)
 pub async fn static_asset(Path(path): Path<String>) -> Response {
     serve_embedded(&format!("assets/{}", path))

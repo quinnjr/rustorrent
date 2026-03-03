@@ -44,7 +44,6 @@ pub fn build_router(state: AppState) -> Router {
         // ── Protected routes ─────────────────────────────────────
         // Web UI
         .route("/", get(routes::index))
-        .route("/add-torrents", get(routes::add_torrents_page))
         // Torrent API
         .route("/api/torrents", get(routes::list_torrents))
         .route("/api/torrents", post(routes::add_torrent))

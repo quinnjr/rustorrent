@@ -111,6 +111,7 @@ export interface FilterCounts {
   Seeding: number;
   Completed: number;
   Paused: number;
+  Queued: number;
   Error: number;
 }
 
@@ -145,7 +146,6 @@ export interface TorrentEntry {
   category: string;
   savePath: string;
   tags: string;
-  file?: File;
   base64?: string;
   magnetUri?: string;
   serverPath?: string;

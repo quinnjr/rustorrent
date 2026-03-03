@@ -1,14 +1,13 @@
 <script lang="ts">
   import { createEventDispatcher } from "svelte";
-  import { categories } from "../lib/stores";
-  import { fetchTorrents, fetchCategories } from "../lib/data";
+  import { categories, pendingEntries } from "../lib/stores";
   import { parseTorrentFile, parseMagnetName } from "../lib/bencode";
   import type { TorrentEntry, ScanPreviewResponse } from "../lib/types";
 
   export let open = false;
   export let presetCategory = "";
 
-  const dispatch = createEventDispatcher<{ close: void }>();
+  const dispatch = createEventDispatcher<{ close: void; navigate: string }>();
 
   let processing = false;
   let fileCount = 0;
@@ -84,7 +83,6 @@
             category: presetCategory,
             savePath: "",
             tags: "",
-            file,
             base64: b64,
             totalSize: info.totalSize,
           });
@@ -96,7 +94,6 @@
             category: presetCategory,
             savePath: "",
             tags: "",
-            file,
             base64: await fileToBase64(file),
           });
         }
@@ -152,52 +149,14 @@
       return;
     }
 
-    const bc = new BroadcastChannel("rustorrent-add-torrents");
-
-    const onMessage = (ev: MessageEvent) => {
-      if (ev.data?.type === "popup-ready") {
-        bc.postMessage({
-          type: "torrent-entries",
-          entries: entries.map((e) => ({
-            ...e,
-            file: undefined,
-          })),
-          categories: $categories,
-        });
-      }
-      if (ev.data?.type === "add-complete") {
-        fetchTorrents();
-        fetchCategories();
-        bc.removeEventListener("message", onMessage);
-        bc.close();
-        handleClose();
-        magnets = "";
-        directory = "";
-        fileCount = 0;
-        errorText = "";
-        form.reset();
-      }
-    };
-    bc.addEventListener("message", onMessage);
-
-    const w = 1100;
-    const h = 650;
-    const left = (screen.width - w) / 2;
-    const top = (screen.height - h) / 2;
-    const popup = window.open(
-      "/add-torrents",
-      "rustorrent-add",
-      `width=${w},height=${h},left=${left},top=${top},resizable=yes,scrollbars=yes`,
-    );
-
-    if (!popup) {
-      errorText = "Popup blocked by browser. Please allow popups for this site.";
-      bc.removeEventListener("message", onMessage);
-      bc.close();
-    } else {
-      handleClose();
-    }
-
+    pendingEntries.set(entries);
+    dispatch("navigate", "bulk-add");
+    handleClose();
+    magnets = "";
+    directory = "";
+    fileCount = 0;
+    errorText = "";
+    form.reset();
     processing = false;
   }
 </script>
@@ -305,7 +264,7 @@
         </div>
 
         <p class="text-center text-[10px] text-gray-600">
-          A new window will open to configure category, path, and tags for each torrent.
+          Configure category, path, and tags for each torrent on the next screen.
         </p>
       </form>
     </div>

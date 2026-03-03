@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { formatSize } from "../lib/utils";
+  import { categories } from "../lib/stores";
+  import { fetchTorrents, fetchCategories } from "../lib/data";
   import type {
     TorrentEntry,
     BulkV2Request,
@@ -9,9 +11,14 @@
     CategoryEntry,
   } from "../lib/types";
 
+  interface Props {
+    entries: TorrentEntry[];
+    onclose: () => void;
+  }
+  let { entries: initialEntries, onclose }: Props = $props();
+
   let entries: TorrentEntry[] = $state([]);
   let cats: CategoryEntry[] = $state([]);
-  let loading = $state(true);
   let submitting = $state(false);
   let result: BulkAddResult | null = $state(null);
   let error: string | null = $state(null);
@@ -22,15 +29,8 @@
     "bg-surface-700 border border-gray-600/40 rounded px-2 py-1 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition w-full";
 
   onMount(() => {
-    const bc = new BroadcastChannel("rustorrent-add-torrents");
-    bc.onmessage = (ev) => {
-      if (ev.data?.type === "torrent-entries") {
-        entries = ev.data.entries;
-        cats = ev.data.categories ?? [];
-        loading = false;
-      }
-    };
-    bc.postMessage({ type: "popup-ready" });
+    entries = initialEntries.map((e) => ({ ...e }));
+    cats = $categories;
 
     fetch("/api/categories")
       .then((r) => r.json())
@@ -38,8 +38,6 @@
         cats = data;
       })
       .catch(() => {});
-
-    return () => bc.close();
   });
 
   function removeEntry(id: string) {
@@ -54,7 +52,7 @@
 
     const torrents: BulkV2TorrentItem[] = entries.map((e) => {
       const item: BulkV2TorrentItem = {};
-      if (e.source === "file" && e.file) {
+      if (e.source === "file" && e.base64) {
         item.torrent_data = e.base64;
       } else if (e.source === "magnet" && e.magnetUri) {
         item.magnet = e.magnetUri;
@@ -80,10 +78,8 @@
       });
       if (!res.ok) throw new Error(await res.text());
       result = await res.json();
-
-      const bc = new BroadcastChannel("rustorrent-add-torrents");
-      bc.postMessage({ type: "add-complete", result });
-      bc.close();
+      fetchTorrents();
+      fetchCategories();
     } catch (err) {
       error = (err as Error).message;
     }
@@ -103,9 +99,7 @@
     <h1 class="text-sm font-medium text-gray-100 flex items-center gap-2">
       <i class="fa-solid fa-plus-circle text-blue-400"></i>
       Configure Torrents
-      {#if !loading}
-        <span class="text-xs text-gray-500">({entries.length} item{entries.length !== 1 ? "s" : ""})</span>
-      {/if}
+      <span class="text-xs text-gray-500">({entries.length} item{entries.length !== 1 ? "s" : ""})</span>
     </h1>
     <div class="flex items-center gap-2">
       {#if entries.length > 1}
@@ -126,12 +120,7 @@
 
   <!-- Table -->
   <div class="flex-1 overflow-auto">
-    {#if loading}
-      <div class="flex items-center justify-center h-full text-gray-500 text-sm">
-        <i class="fa-solid fa-spinner animate-spin mr-2"></i>
-        Waiting for torrent data...
-      </div>
-    {:else if entries.length === 0}
+    {#if entries.length === 0}
       <div class="flex items-center justify-center h-full text-gray-500 text-sm">
         No torrents to add.
       </div>
@@ -234,22 +223,24 @@
         <button
           type="button"
           class="px-4 py-1.5 text-xs text-gray-400 hover:text-gray-200 rounded-md border border-gray-600/50 hover:bg-surface-700 transition"
-          onclick={() => window.close()}
+          onclick={onclose}
         >
-          Cancel
+          {result ? "Done" : "Cancel"}
         </button>
-        <button
-          type="button"
-          class="px-4 py-1.5 text-xs text-white bg-blue-600 hover:bg-blue-500 rounded-md font-medium transition disabled:opacity-50 disabled:cursor-not-allowed"
-          disabled={submitting || entries.length === 0}
-          onclick={handleSubmit}
-        >
-          {#if submitting}
-            <i class="fa-solid fa-spinner animate-spin mr-1"></i> Adding...
-          {:else}
-            <i class="fa-solid fa-plus mr-1"></i> Add {entries.length} Torrent{entries.length !== 1 ? "s" : ""}
-          {/if}
-        </button>
+        {#if !result}
+          <button
+            type="button"
+            class="px-4 py-1.5 text-xs text-white bg-blue-600 hover:bg-blue-500 rounded-md font-medium transition disabled:opacity-50 disabled:cursor-not-allowed"
+            disabled={submitting || entries.length === 0}
+            onclick={handleSubmit}
+          >
+            {#if submitting}
+              <i class="fa-solid fa-spinner animate-spin mr-1"></i> Adding...
+            {:else}
+              <i class="fa-solid fa-plus mr-1"></i> Add {entries.length} Torrent{entries.length !== 1 ? "s" : ""}
+            {/if}
+          </button>
+        {/if}
       </div>
     </div>
   </div>
