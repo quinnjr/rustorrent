@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::fs;
 use walkdir::WalkDir;
 
-use crate::torrent::{TorrentMetadata, FileInfo};
+use crate::torrent::{TorrentMetadata, FileInfo, FilePriority};
 use super::{CompletionStatus, ScanOptions};
 
 /// Status of a single file
@@ -80,36 +80,49 @@ impl FileChecker {
         Self::new(ScanOptions::default())
     }
     
-    /// Scan a torrent's files at the given base path
+    /// Scan a torrent's files at the given base path.
+    ///
+    /// Files with `priority == Skip` are excluded from the completion
+    /// calculation — a torrent is "complete" when all non-skipped files
+    /// are present with correct sizes.
     pub fn scan(&self, metadata: &TorrentMetadata, base_path: &Path) -> ScanResult {
         let start = std::time::Instant::now();
-        
+
         let mut file_statuses = Vec::new();
         let mut bytes_present: u64 = 0;
-        let bytes_total = metadata.total_size;
+        let mut bytes_total: u64 = 0;
         let mut files_present = 0;
-        let files_total = metadata.files.len();
-        
+        let mut files_total = 0;
+
         for file_info in &metadata.files {
             let file_path = crate::download::resolve_file_path(
                 base_path, &metadata.name, &file_info.path, metadata.is_single_file,
             );
-            
+
             let status = self.check_file(&file_path, file_info);
-            
-            if status.is_present() {
-                files_present += 1;
-                if status.is_complete() {
-                    bytes_present += file_info.size;
-                } else if let FileStatus::SizeMismatch { actual, .. } = &status {
-                    bytes_present += *actual;
+
+            // Always record the status, but only count non-skipped files
+            // towards completion.
+            if file_info.priority != FilePriority::Skip {
+                files_total += 1;
+                bytes_total += file_info.size;
+                if status.is_present() {
+                    files_present += 1;
+                    if status.is_complete() {
+                        bytes_present += file_info.size;
+                    } else if let FileStatus::SizeMismatch { actual, .. } = &status {
+                        bytes_present += *actual;
+                    }
                 }
             }
-            
+
             file_statuses.push((file_path, status));
         }
-        
-        let status = if files_present == 0 {
+
+        let status = if files_total == 0 {
+            // All files skipped or no files — treat as complete.
+            CompletionStatus::Complete
+        } else if files_present == 0 {
             CompletionStatus::Missing
         } else if files_present == files_total && bytes_present >= bytes_total {
             if self.options.verify_hashes {
@@ -125,7 +138,7 @@ impl FileChecker {
                 bytes_total,
             }
         };
-        
+
         ScanResult {
             info_hash: metadata.info_hash.clone(),
             status,

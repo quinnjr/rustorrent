@@ -15,7 +15,7 @@ use tokio::sync::RwLock;
 use super::AppState;
 use super::auth::SESSION_COOKIE;
 use crate::config::{AppConfig, CategoryConfig, TorrentState};
-use crate::torrent::{ManagedTorrent, TorrentParser, TorrentStatus};
+use crate::torrent::{ManagedTorrent, TorrentParser, TorrentStatus, FilePriority};
 use crate::qbittorrent::QBittorrentDatabase;
 use crate::download::{DownloadStats, SeedEntry, AddTorrentResult, info_hash_to_bytes};
 
@@ -187,6 +187,23 @@ impl From<&ManagedTorrent> for TorrentInfo {
     }
 }
 
+/// File info for the API
+#[derive(Serialize)]
+pub struct FileInfoResponse {
+    pub index: usize,
+    pub path: String,
+    pub size: u64,
+    pub priority: String,
+}
+
+/// Detailed torrent info (single-torrent endpoint) — includes file list.
+#[derive(Serialize)]
+pub struct TorrentDetailInfo {
+    #[serde(flatten)]
+    pub info: TorrentInfo,
+    pub files: Vec<FileInfoResponse>,
+}
+
 /// List all torrents
 pub async fn list_torrents(
     State(state): State<AppState>,
@@ -196,15 +213,88 @@ pub async fn list_torrents(
     Json(info)
 }
 
-/// Get a specific torrent
+/// Get a specific torrent (with file list)
 pub async fn get_torrent(
     State(state): State<AppState>,
     Path(hash): Path<String>,
-) -> Result<Json<TorrentInfo>, StatusCode> {
+) -> Result<Json<TorrentDetailInfo>, StatusCode> {
     match state.download_manager.get_torrent(&hash).await {
-        Some(torrent) => Ok(Json(TorrentInfo::from(&torrent))),
+        Some(torrent) => {
+            // Files may have been stripped during bulk restore to save
+            // memory.  Reload from the database on demand for the detail
+            // view.
+            let file_list = if torrent.metadata.files.is_empty() {
+                state.db.load_torrent_state(&hash)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.metadata)
+                    .map(|m| m.files)
+                    .unwrap_or_default()
+            } else {
+                torrent.metadata.files.clone()
+            };
+
+            let files: Vec<FileInfoResponse> = file_list.iter().enumerate().map(|(i, f)| {
+                FileInfoResponse {
+                    index: i,
+                    path: f.path.display().to_string(),
+                    size: f.size,
+                    priority: format!("{:?}", f.priority),
+                }
+            }).collect();
+            Ok(Json(TorrentDetailInfo {
+                info: TorrentInfo::from(&torrent),
+                files,
+            }))
+        }
         None => Err(StatusCode::NOT_FOUND),
     }
+}
+
+// ── File priority API ────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct FilePriorityEntry {
+    pub index: usize,
+    pub priority: String,
+}
+
+#[derive(Deserialize)]
+pub struct SetFilePrioritiesRequest {
+    pub priorities: Vec<FilePriorityEntry>,
+}
+
+fn parse_priority(s: &str) -> Result<FilePriority, String> {
+    match s {
+        "Skip" => Ok(FilePriority::Skip),
+        "Low" => Ok(FilePriority::Low),
+        "Normal" => Ok(FilePriority::Normal),
+        "High" => Ok(FilePriority::High),
+        other => Err(format!("Invalid priority: {}", other)),
+    }
+}
+
+/// Set file priorities for a torrent
+pub async fn set_file_priorities(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+    Json(req): Json<SetFilePrioritiesRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let mut priorities = Vec::new();
+    for entry in &req.priorities {
+        let p = parse_priority(&entry.priority)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        priorities.push((entry.index, p));
+    }
+
+    state.download_manager
+        .set_file_priorities(&hash, priorities)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    persist_torrent_state(&state, &hash).await;
+
+    Ok(Json(serde_json::json!({ "message": "File priorities updated" })))
 }
 
 /// Request body for adding a torrent via magnet link
@@ -507,6 +597,8 @@ pub struct BulkV2TorrentItem {
     pub save_path: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub file_priorities: Vec<FilePriorityEntry>,
 }
 
 #[derive(Deserialize)]
@@ -587,6 +679,16 @@ pub async fn bulk_add_torrents_v2(
             failed += 1;
             continue;
         };
+
+        // Apply file priorities from the request before adding.
+        let mut metadata = metadata;
+        for fp in &item.file_priorities {
+            if let Ok(p) = parse_priority(&fp.priority) {
+                if let Some(file) = metadata.files.get_mut(fp.index) {
+                    file.priority = p;
+                }
+            }
+        }
 
         match state
             .download_manager
@@ -706,6 +808,7 @@ pub async fn start_torrent(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     state.download_manager.start(&hash).await
         .map_err(|_| StatusCode::NOT_FOUND)?;
+    persist_torrent_state(&state, &hash).await;
     Ok(Json(serde_json::json!({"message": "Torrent started"})))
 }
 
@@ -716,6 +819,7 @@ pub async fn pause_torrent(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     state.download_manager.pause(&hash).await
         .map_err(|_| StatusCode::NOT_FOUND)?;
+    persist_torrent_state(&state, &hash).await;
     Ok(Json(serde_json::json!({"message": "Torrent paused"})))
 }
 

@@ -3,12 +3,76 @@
   import { selectedHash, torrents } from "../lib/stores";
   import { formatSize } from "../lib/utils";
   import { torrentAction, verifyTorrent } from "../lib/actions";
+  import { fetchTorrentDetail, setFilePriorities } from "../lib/data";
+  import type { FileInfoResponse } from "../lib/types";
 
   const dispatch = createEventDispatcher<{ showmodal: string }>();
 
   let activeTab = "general";
+  let files: FileInfoResponse[] = [];
+  let filesLoading = false;
+  let filesError: string | null = null;
+  let lastFetchedHash: string | null = null;
 
   $: torrent = $torrents.find((t) => t.info_hash === $selectedHash);
+
+  // Fetch file list when the Files tab is selected or the hash changes.
+  $: if (activeTab === "files" && $selectedHash && $selectedHash !== lastFetchedHash) {
+    loadFiles($selectedHash);
+  }
+
+  // Reset when selection changes.
+  $: if ($selectedHash !== lastFetchedHash) {
+    files = [];
+    filesError = null;
+  }
+
+  async function loadFiles(hash: string) {
+    filesLoading = true;
+    filesError = null;
+    try {
+      const detail = await fetchTorrentDetail(hash);
+      files = detail.files;
+      lastFetchedHash = hash;
+    } catch (e) {
+      filesError = (e as Error).message;
+    }
+    filesLoading = false;
+  }
+
+  async function toggleFile(file: FileInfoResponse) {
+    if (!$selectedHash) return;
+    const newPriority = file.priority === "Skip" ? "Normal" : "Skip";
+    try {
+      await setFilePriorities($selectedHash, [{ index: file.index, priority: newPriority }]);
+      file.priority = newPriority;
+      files = files;
+    } catch (e) {
+      console.error("Failed to set file priority:", e);
+    }
+  }
+
+  async function selectAll() {
+    if (!$selectedHash || files.length === 0) return;
+    const priorities = files.map((f) => ({ index: f.index, priority: "Normal" }));
+    try {
+      await setFilePriorities($selectedHash, priorities);
+      files = files.map((f) => ({ ...f, priority: "Normal" }));
+    } catch (e) {
+      console.error("Failed to set file priorities:", e);
+    }
+  }
+
+  async function selectNone() {
+    if (!$selectedHash || files.length === 0) return;
+    const priorities = files.map((f) => ({ index: f.index, priority: "Skip" }));
+    try {
+      await setFilePriorities($selectedHash, priorities);
+      files = files.map((f) => ({ ...f, priority: "Skip" }));
+    } catch (e) {
+      console.error("Failed to set file priorities:", e);
+    }
+  }
 
   function formatDate(iso: string): string {
     try {
@@ -20,6 +84,11 @@
 
   function formatRatio(ratio: number): string {
     return ratio === Infinity || ratio >= 1e10 ? "∞" : ratio.toFixed(2);
+  }
+
+  function fileName(path: string): string {
+    const parts = path.split("/");
+    return parts[parts.length - 1] || path;
   }
 </script>
 
@@ -137,7 +206,61 @@
             </div>
           </div>
         {:else if activeTab === "files"}
-          <p class="text-gray-500 text-xs">File information not available for this torrent.</p>
+          {#if filesLoading}
+            <p class="text-gray-500 text-xs">Loading files...</p>
+          {:else if filesError}
+            <p class="text-red-400 text-xs">{filesError}</p>
+          {:else if files.length === 0}
+            <p class="text-gray-500 text-xs">No file information available for this torrent.</p>
+          {:else}
+            <div class="flex gap-2 mb-2">
+              <button
+                type="button"
+                class="text-[10px] text-blue-400 hover:text-blue-300 transition"
+                onclick={selectAll}
+              >Select All</button>
+              <button
+                type="button"
+                class="text-[10px] text-blue-400 hover:text-blue-300 transition"
+                onclick={selectNone}
+              >Select None</button>
+            </div>
+            <table class="w-full text-xs">
+              <thead>
+                <tr class="text-gray-500 text-left border-b border-gray-700/50">
+                  <th class="pb-1 w-6"></th>
+                  <th class="pb-1">Path</th>
+                  <th class="pb-1 w-20 text-right">Size</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each files as file (file.index)}
+                  <tr
+                    class="border-b border-gray-700/20 hover:bg-surface-700/30 transition-colors cursor-pointer"
+                    onclick={() => toggleFile(file)}
+                  >
+                    <td class="py-0.5">
+                      <input
+                        type="checkbox"
+                        checked={file.priority !== "Skip"}
+                        class="accent-blue-500 w-3 h-3"
+                        onclick={(e) => { e.stopPropagation(); toggleFile(file); }}
+                      />
+                    </td>
+                    <td
+                      class="py-0.5 truncate max-w-[400px] {file.priority === 'Skip' ? 'text-gray-600 line-through' : 'text-gray-300'}"
+                      title={file.path}
+                    >
+                      {file.path}
+                    </td>
+                    <td class="py-0.5 text-right text-gray-400 whitespace-nowrap">
+                      {formatSize(file.size)}
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          {/if}
         {:else if activeTab === "trackers"}
           <p class="text-gray-500 text-xs">Tracker information not available for this torrent.</p>
         {/if}

@@ -10,6 +10,7 @@ use anyhow::{Result, Context};
 use redb::{Database, TableDefinition, ReadableTable};
 
 use crate::config::{AppConfig, TorrentState};
+use crate::torrent::TorrentMetadata;
 
 /// Table for application configuration (key -> JSON bytes)
 const CONFIG_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("config");
@@ -93,7 +94,19 @@ impl AppDatabase {
 
     // ── Torrent States ────────────────────────────────────────────
 
-    /// Load all persisted torrent states
+    /// Load all persisted torrent states with minimal memory footprint.
+    ///
+    /// Uses lightweight "bulk" deserialization structs that tell serde to
+    /// skip `piece_hashes` and `files` entirely.  The database stores
+    /// piece hashes as JSON arrays of 20-element byte arrays — for 2000+
+    /// torrents this can total hundreds of megabytes.  By using
+    /// `#[serde(skip)]`, serde_json tokenises past those fields without
+    /// allocating any Rust data structures, dramatically reducing both
+    /// peak memory and CPU time.
+    ///
+    /// The download engine lazily reloads full metadata from the
+    /// database (via [`load_torrent_state`]) for the small number of
+    /// torrents that are actively downloading at any given time.
     pub fn load_torrent_states(&self) -> Result<Vec<TorrentState>> {
         let read_txn = self.db.begin_read()?;
         let table = read_txn.open_table(TORRENT_TABLE)?;
@@ -102,12 +115,26 @@ impl AppDatabase {
         let iter = table.iter()?;
         for entry in iter {
             let (_, value) = entry?;
-            let state: TorrentState = serde_json::from_slice(value.value())
+            let bulk: BulkTorrentState = serde_json::from_slice(value.value())
                 .context("Failed to deserialize torrent state")?;
-            states.push(state);
+            states.push(bulk.into_torrent_state());
         }
 
         Ok(states)
+    }
+
+    /// Load a single torrent state by info hash with full metadata.
+    pub fn load_torrent_state(&self, info_hash: &str) -> Result<Option<TorrentState>> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(TORRENT_TABLE)?;
+        match table.get(info_hash)? {
+            Some(value) => {
+                let state: TorrentState = serde_json::from_slice(value.value())
+                    .context("Failed to deserialize torrent state")?;
+                Ok(Some(state))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Save a single torrent state
@@ -179,6 +206,110 @@ impl AppDatabase {
 /// Create a shared database handle
 pub fn open_shared(path: impl AsRef<Path>) -> Result<Arc<AppDatabase>> {
     Ok(Arc::new(AppDatabase::open(path)?))
+}
+
+// ── Lightweight bulk-loading structs ───────────────────────────────
+//
+// These mirror `TorrentMetadata` and `TorrentState` but use
+// `#[serde(skip)]` on the heavyweight fields (`piece_hashes`,
+// `files`).  When serde_json encounters those keys in the JSON it
+// tokenises past them with `IgnoredAny` — no `Vec` allocation, no
+// per-element parsing.  This turns a multi-minute, multi-GiB
+// deserialisation into a seconds-long, low-memory scan.
+
+#[derive(serde::Deserialize)]
+struct BulkTorrentMetadata {
+    #[serde(default)]
+    pub info_hash: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub total_size: u64,
+    #[serde(default)]
+    pub piece_length: u64,
+    #[serde(default)]
+    pub num_pieces: usize,
+    #[serde(default)]
+    pub is_single_file: bool,
+    #[serde(default)]
+    pub announce: Option<String>,
+    #[serde(default)]
+    pub announce_list: Vec<Vec<String>>,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub created_by: Option<String>,
+    #[serde(default)]
+    pub creation_date: Option<i64>,
+    #[serde(default)]
+    pub is_private: bool,
+}
+
+impl BulkTorrentMetadata {
+    fn into_metadata(self) -> TorrentMetadata {
+        TorrentMetadata {
+            info_hash: self.info_hash,
+            name: self.name,
+            total_size: self.total_size,
+            piece_length: self.piece_length,
+            num_pieces: self.num_pieces,
+            piece_hashes: Arc::new(Vec::new()),
+            files: Vec::new(),
+            is_single_file: self.is_single_file,
+            announce: self.announce,
+            announce_list: self.announce_list,
+            comment: self.comment,
+            created_by: self.created_by,
+            creation_date: self.creation_date,
+            is_private: self.is_private,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct BulkTorrentState {
+    pub info_hash: String,
+    pub name: String,
+    pub save_path: std::path::PathBuf,
+    #[serde(default)]
+    pub torrent_file: Option<std::path::PathBuf>,
+    pub added_at: i64,
+    pub completed: bool,
+    pub downloaded: u64,
+    pub uploaded: u64,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub metadata: Option<BulkTorrentMetadata>,
+    #[serde(default)]
+    pub trackers: Vec<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub progress: Option<f64>,
+}
+
+impl BulkTorrentState {
+    fn into_torrent_state(self) -> TorrentState {
+        TorrentState {
+            info_hash: self.info_hash,
+            name: self.name,
+            save_path: self.save_path,
+            torrent_file: self.torrent_file,
+            added_at: self.added_at,
+            completed: self.completed,
+            downloaded: self.downloaded,
+            uploaded: self.uploaded,
+            category: self.category,
+            tags: self.tags,
+            metadata: self.metadata.map(BulkTorrentMetadata::into_metadata),
+            trackers: self.trackers,
+            status: self.status,
+            progress: self.progress,
+        }
+    }
 }
 
 #[cfg(test)]

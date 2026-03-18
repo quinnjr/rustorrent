@@ -99,63 +99,69 @@ async fn main() -> anyhow::Result<()> {
         download_manager.set_incomplete_path(Some(inc.clone())).await;
     }
 
-    // Restore persisted torrent states into the download manager
-    let torrent_states = database.load_torrent_states()?;
-    if !torrent_states.is_empty() {
-        tracing::info!("Restoring {} torrent(s) from database", torrent_states.len());
-        let mut restored = 0usize;
-        let mut hashes_fixed = 0usize;
-        for state in &torrent_states {
-            // Detect double-hex-encoded hashes that need fixing
-            let needs_fix = state.info_hash.len() == 80;
-            match download_manager.restore_torrent(state).await {
-                Ok(()) => {
-                    restored += 1;
-                    if needs_fix {
-                        hashes_fixed += 1;
-                    }
-                    tracing::debug!("  {} ({})", state.name, state.info_hash);
-                }
-                Err(e) => {
-                    tracing::warn!("  Failed to restore {}: {}", state.info_hash, e);
-                }
-            }
-        }
-        tracing::info!("Restored {}/{} torrent(s) into download manager", restored, torrent_states.len());
+    // Restore persisted torrent states into the download manager.
+    // Process one at a time so we don't hold all metadata in memory
+    // simultaneously (piece_hashes for 2000+ torrents can exceed 2GB).
+    {
+        let torrent_states = database.load_torrent_states()?;
+        let total = torrent_states.len();
+        if total > 0 {
+            tracing::info!("Restoring {} torrent(s) from database", total);
+            let mut restored = 0usize;
+            let mut hashes_fixed = 0usize;
+            let mut bad_hashes: Vec<String> = Vec::new();
 
-        // Re-persist corrected hashes if any were fixed
-        if hashes_fixed > 0 {
-            tracing::info!("Fixing {} double-hex-encoded info hash(es) in database", hashes_fixed);
-            let corrected = download_manager.get_torrents().await;
-            // Remove old entries with bad hashes and insert corrected ones
-            for old_state in &torrent_states {
-                if old_state.info_hash.len() == 80 {
-                    let _ = database.remove_torrent_state(&old_state.info_hash);
+            for state in torrent_states {
+                let needs_fix = state.info_hash.len() == 80;
+                if needs_fix {
+                    bad_hashes.push(state.info_hash.clone());
                 }
+                match download_manager.restore_torrent(&state).await {
+                    Ok(()) => {
+                        restored += 1;
+                        if needs_fix {
+                            hashes_fixed += 1;
+                        }
+                        tracing::debug!("  {} ({})", state.name, state.info_hash);
+                    }
+                    Err(e) => {
+                        tracing::warn!("  Failed to restore {}: {}", state.info_hash, e);
+                    }
+                }
+                // `state` is dropped here, freeing its metadata
             }
-            for torrent in &corrected {
-                let save_path = download_manager
-                    .get_final_save_path(&torrent.info_hash).await
-                    .unwrap_or_else(|| torrent.save_path.clone());
-                let ts = config::TorrentState {
-                    info_hash: torrent.info_hash.clone(),
-                    name: torrent.name.clone(),
-                    save_path,
-                    torrent_file: torrent.torrent_file.clone(),
-                    added_at: torrent.added_at.timestamp(),
-                    completed: torrent.progress >= 1.0,
-                    downloaded: torrent.downloaded,
-                    uploaded: torrent.uploaded,
-                    category: torrent.category.clone(),
-                    tags: torrent.tags.clone(),
-                    metadata: Some(torrent.metadata.clone()),
-                    trackers: torrent.trackers.clone(),
-                    status: Some(torrent.status.to_string()),
-                    progress: Some(torrent.progress),
-                };
-                let _ = database.save_torrent_state(&ts);
+            tracing::info!("Restored {}/{} torrent(s) into download manager", restored, total);
+
+            if hashes_fixed > 0 {
+                tracing::info!("Fixing {} double-hex-encoded info hash(es) in database", hashes_fixed);
+                for old_hash in &bad_hashes {
+                    let _ = database.remove_torrent_state(old_hash);
+                }
+                let corrected = download_manager.get_torrents().await;
+                for torrent in &corrected {
+                    let save_path = download_manager
+                        .get_final_save_path(&torrent.info_hash).await
+                        .unwrap_or_else(|| torrent.save_path.clone());
+                    let ts = config::TorrentState {
+                        info_hash: torrent.info_hash.clone(),
+                        name: torrent.name.clone(),
+                        save_path,
+                        torrent_file: torrent.torrent_file.clone(),
+                        added_at: torrent.added_at.timestamp(),
+                        completed: torrent.progress >= 1.0,
+                        downloaded: torrent.downloaded,
+                        uploaded: torrent.uploaded,
+                        category: torrent.category.clone(),
+                        tags: torrent.tags.clone(),
+                        metadata: Some(torrent.metadata.clone()),
+                        trackers: torrent.trackers.clone(),
+                        status: Some(torrent.status.to_string()),
+                        progress: Some(torrent.progress),
+                    };
+                    let _ = database.save_torrent_state(&ts);
+                }
+                tracing::info!("Database migration complete — {} hash(es) corrected", hashes_fixed);
             }
-            tracing::info!("Database migration complete — {} hash(es) corrected", hashes_fixed);
         }
     }
 
@@ -263,13 +269,22 @@ async fn main() -> anyhow::Result<()> {
         download_manager.config_arc(),
         download_manager.event_sender(),
         dht_node.clone(),
+        download_manager.http_client(),
     );
     match seeding_engine.start().await {
         Ok(()) => {
             let entries = download_manager.seeding_entries().await;
             let n = entries.len();
-            for entry in entries {
-                seeding_engine.add(entry).await;
+            // Register seeding torrents in batches to avoid overwhelming
+            // the system with thousands of entries at once.
+            const REG_BATCH: usize = 100;
+            for (i, chunk) in entries.chunks(REG_BATCH).enumerate() {
+                for entry in chunk {
+                    seeding_engine.add(entry.clone()).await;
+                }
+                if i > 0 && (i + 1) * REG_BATCH < n {
+                    tokio::task::yield_now().await;
+                }
             }
             tracing::info!(
                 "Seeding engine started — {} torrent(s) registered, port {}",
@@ -290,6 +305,7 @@ async fn main() -> anyhow::Result<()> {
     let download_engine = Arc::new(DownloadEngine::new(
         download_manager.clone(),
         seeding_engine.clone(),
+        database.clone(),
         download_manager.peer_id(),
         download_manager.config_arc(),
         download_manager.event_sender(),

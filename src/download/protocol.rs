@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use bendy::decoding::{Decoder, Object};
 
 /// BitTorrent protocol identifier
@@ -340,6 +340,7 @@ impl Message {
 // ═══════════════════════════════════════════════════════════════════
 
 pub const UT_PEX_ID: u8 = 1;
+pub const UT_METADATA_ID: u8 = 2;
 
 /// Parsed extension handshake from a peer.
 #[derive(Debug, Clone)]
@@ -350,26 +351,47 @@ pub struct ExtensionHandshake {
     pub v: Option<String>,
     /// DHT port the peer is listening on.
     pub p: Option<u16>,
+    /// BEP 9: size of the info dictionary in bytes.
+    pub metadata_size: Option<usize>,
 }
 
 /// Build our extension handshake payload (bencoded dict sent with
 /// `Extended { id: 0, data }`).
 ///
-/// Advertises `ut_pex` with ID 1 and optionally includes the DHT
-/// listen port.
+/// Advertises `ut_pex` (ID 1) and `ut_metadata` (ID 2), and
+/// optionally includes the DHT listen port and our metadata size.
 pub fn build_extension_handshake(
     dht_port: Option<u16>,
     enable_pex: bool,
 ) -> Vec<u8> {
+    build_extension_handshake_with_metadata_size(dht_port, enable_pex, None)
+}
+
+/// Build the extension handshake, optionally including `metadata_size`
+/// so peers know the size of our info dictionary (required for serving
+/// BEP 9 metadata requests).
+pub fn build_extension_handshake_with_metadata_size(
+    dht_port: Option<u16>,
+    enable_pex: bool,
+    metadata_size: Option<usize>,
+) -> Vec<u8> {
     let mut buf = Vec::with_capacity(128);
     buf.push(b'd');
 
-    // m dict
+    // m dict — advertise supported extensions
     buf.extend_from_slice(b"1:md");
+    buf.extend_from_slice(b"11:ut_metadatai2e");
     if enable_pex {
         buf.extend_from_slice(b"6:ut_pexi1e");
     }
     buf.push(b'e');
+
+    // metadata_size — BEP 9: total size of the info dictionary
+    if let Some(size) = metadata_size {
+        buf.extend_from_slice(b"13:metadata_sizei");
+        buf.extend_from_slice(size.to_string().as_bytes());
+        buf.push(b'e');
+    }
 
     // p — DHT port
     if let Some(port) = dht_port {
@@ -394,6 +416,7 @@ pub fn parse_extension_handshake(data: &[u8]) -> Result<ExtensionHandshake> {
     let mut m = HashMap::new();
     let mut v = None;
     let mut p = None;
+    let mut metadata_size = None;
 
     let mut decoder = Decoder::new(data);
     let dict = match decoder.next_object().map_err(|e| anyhow::anyhow!("{:?}", e))? {
@@ -430,13 +453,141 @@ pub fn parse_extension_handshake(data: &[u8]) -> Result<ExtensionHandshake> {
                     }
                 }
             }
-            _ => {
-                // skip unknown keys
+            b"metadata_size" => {
+                if let Object::Integer(s) = value {
+                    if let Ok(size) = s.parse::<usize>() {
+                        metadata_size = Some(size);
+                    }
+                }
             }
+            _ => {}
         }
     }
 
-    Ok(ExtensionHandshake { m, v, p })
+    Ok(ExtensionHandshake { m, v, p, metadata_size })
+}
+
+// ── BEP 9 — ut_metadata (Metadata Extension) ───────────────────
+
+/// BEP 9 message type IDs.
+pub const METADATA_REQUEST: u8 = 0;
+pub const METADATA_DATA: u8 = 1;
+pub const METADATA_REJECT: u8 = 2;
+
+/// Maximum metadata piece size (BEP 9 standard: 16 KiB).
+pub const METADATA_PIECE_SIZE: usize = 16 * 1024;
+
+/// Build a BEP 9 metadata request message for the given piece index.
+pub fn build_metadata_request(piece: usize) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(32);
+    buf.push(b'd');
+    buf.extend_from_slice(b"8:msg_typei0e");
+    buf.extend_from_slice(b"5:piecei");
+    buf.extend_from_slice(piece.to_string().as_bytes());
+    buf.push(b'e');
+    buf.push(b'e');
+    buf
+}
+
+/// Parse a BEP 9 ut_metadata message.
+///
+/// Returns `(msg_type, piece_index, total_size_if_data)` and optionally
+/// the raw metadata bytes appended after the bencoded dict (for data
+/// messages).
+pub fn parse_metadata_message(data: &[u8]) -> Result<(u8, usize, Option<usize>, Vec<u8>)> {
+    let mut msg_type: Option<u8> = None;
+    let mut piece: Option<usize> = None;
+    let mut total_size: Option<usize> = None;
+
+    let mut decoder = Decoder::new(data);
+    let dict = match decoder.next_object().map_err(|e| anyhow::anyhow!("{:?}", e))? {
+        Some(Object::Dict(d)) => d,
+        _ => bail!("Metadata message is not a dict"),
+    };
+
+    let mut dict = dict;
+    while let Some(pair) = dict.next_pair().map_err(|e| anyhow::anyhow!("{:?}", e))? {
+        let (key, value) = pair;
+        match key {
+            b"msg_type" => {
+                if let Object::Integer(s) = value {
+                    msg_type = s.parse::<u8>().ok();
+                }
+            }
+            b"piece" => {
+                if let Object::Integer(s) = value {
+                    piece = s.parse::<usize>().ok();
+                }
+            }
+            b"total_size" => {
+                if let Object::Integer(s) = value {
+                    total_size = s.parse::<usize>().ok();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let msg_type = msg_type.context("Missing msg_type in metadata message")?;
+    let piece = piece.context("Missing piece in metadata message")?;
+
+    // For data messages, the raw info dict bytes are appended after
+    // the bencoded dict.  We need to find where the dict ends.
+    let trailing = if msg_type == METADATA_DATA {
+        let dict_end = find_bencode_dict_end(data).unwrap_or(data.len());
+        data[dict_end..].to_vec()
+    } else {
+        Vec::new()
+    };
+
+    Ok((msg_type, piece, total_size, trailing))
+}
+
+/// Find the end position of a bencoded dictionary in the byte slice.
+/// BEP 9 data messages append raw bytes after the bencoded dict.
+fn find_bencode_dict_end(data: &[u8]) -> Option<usize> {
+    if data.first() != Some(&b'd') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < data.len() {
+        match data[i] {
+            b'd' | b'l' => {
+                depth += 1;
+                i += 1;
+            }
+            b'e' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            b'i' => {
+                i += 1;
+                while i < data.len() && data[i] != b'e' {
+                    i += 1;
+                }
+                i += 1; // skip 'e'
+            }
+            b'0'..=b'9' => {
+                let start = i;
+                while i < data.len() && data[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i < data.len() && data[i] == b':' {
+                    let len_str = std::str::from_utf8(&data[start..i]).ok()?;
+                    let len: usize = len_str.parse().ok()?;
+                    i += 1 + len; // skip ':' + string content
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 // ── PeX (BEP 11) compact peer encoding ─────────────────────────

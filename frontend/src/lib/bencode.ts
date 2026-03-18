@@ -67,10 +67,16 @@ async function sha1Hex(data: Uint8Array): Promise<string> {
     .join("");
 }
 
+export interface TorrentFileEntry {
+  path: string;
+  size: number;
+}
+
 export interface TorrentPreviewInfo {
   name: string;
   infoHash: string;
   totalSize: number;
+  files: TorrentFileEntry[];
 }
 
 export async function parseTorrentFile(file: File): Promise<TorrentPreviewInfo> {
@@ -87,21 +93,29 @@ export async function parseTorrentFile(file: File): Promise<TorrentPreviewInfo> 
     : file.name.replace(/\.torrent$/i, "");
 
   let totalSize = 0;
+  const fileEntries: TorrentFileEntry[] = [];
   const files = info.get("files") as BValue[] | undefined;
   if (files) {
     for (const f of files) {
       const fd = f as BDict;
-      totalSize += (fd.get("length") as number) ?? 0;
+      const length = (fd.get("length") as number) ?? 0;
+      totalSize += length;
+      const pathList = fd.get("path") as BValue[] | undefined;
+      const path = pathList
+        ? pathList.map((p) => new TextDecoder().decode(p as Uint8Array)).join("/")
+        : `file_${fileEntries.length}`;
+      fileEntries.push({ path, size: length });
     }
   } else {
     totalSize = (info.get("length") as number) ?? 0;
+    fileEntries.push({ path: name, size: totalSize });
   }
 
   const span = findInfoSpan(buf);
   if (!span) throw new Error("Cannot locate info dictionary for hashing");
   const infoHash = await sha1Hex(buf.slice(span[0], span[1]));
 
-  return { name, infoHash, totalSize };
+  return { name, infoHash, totalSize, files: fileEntries };
 }
 
 export function parseMagnetName(uri: string): string {

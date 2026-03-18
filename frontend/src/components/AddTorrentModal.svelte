@@ -85,6 +85,8 @@
             tags: "",
             base64: b64,
             totalSize: info.totalSize,
+            files: info.files,
+            skippedFiles: new Set(),
           });
         } catch {
           entries.push({

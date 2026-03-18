@@ -1,14 +1,12 @@
 //! Core torrent management module
 //! Handles parsing, metadata extraction, and torrent file operations
 
-mod parser;
+pub mod parser;
 mod metadata;
 pub mod piece;
 
 pub use parser::TorrentParser;
-pub use metadata::{TorrentMetadata, FileInfo};
-#[cfg(test)]
-pub use metadata::FilePriority;
+pub use metadata::{TorrentMetadata, FileInfo, FilePriority};
 
 use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
@@ -35,6 +33,8 @@ pub enum TorrentStatus {
     Checking,
     /// Files already exist, skipping download
     AlreadyComplete,
+    /// Fetching metadata from peers (magnet link)
+    FetchingMetadata,
 }
 
 
@@ -49,6 +49,7 @@ impl std::fmt::Display for TorrentStatus {
             Self::Error => write!(f, "Error"),
             Self::Checking => write!(f, "Checking"),
             Self::AlreadyComplete => write!(f, "Already Complete"),
+            Self::FetchingMetadata => write!(f, "Fetching Metadata"),
         }
     }
 }
@@ -183,6 +184,17 @@ impl ManagedTorrent {
         self.status = TorrentStatus::Completed;
         self.progress = 1.0;
         self.downloaded = self.metadata.total_size;
+        self.completed_at = Some(Utc::now());
+    }
+
+    /// Mark as completed with selective file downloading.
+    ///
+    /// `selected_bytes` is the total size of pieces needed by non-skipped
+    /// files — the actual amount downloaded when not all files are selected.
+    pub fn mark_completed_selective(&mut self, selected_bytes: u64) {
+        self.status = TorrentStatus::Completed;
+        self.progress = 1.0;
+        self.downloaded = selected_bytes;
         self.completed_at = Some(Utc::now());
     }
 

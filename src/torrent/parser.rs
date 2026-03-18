@@ -1,6 +1,7 @@
 //! Torrent file parser
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use lava_torrent::torrent::v1::Torrent;
 
@@ -66,7 +67,7 @@ impl TorrentParser {
             total_size: 0, // Unknown until metadata received
             piece_length: 0,
             num_pieces: 0,
-            piece_hashes: Vec::new(),
+            piece_hashes: Arc::new(Vec::new()),
             files: Vec::new(),
             is_single_file: false,
             announce: trackers.first().cloned(),
@@ -171,7 +172,7 @@ impl TorrentParser {
             total_size,
             piece_length,
             num_pieces,
-            piece_hashes,
+            piece_hashes: Arc::new(piece_hashes),
             files,
             is_single_file,
             announce: torrent.announce.clone(),
@@ -183,6 +184,35 @@ impl TorrentParser {
             creation_date: None,
             is_private: torrent.is_private(),
         })
+    }
+
+    /// Build `TorrentMetadata` from a raw bencoded info dictionary
+    /// received via BEP 9 (ut_metadata). Verifies the SHA-1 hash
+    /// matches `expected_info_hash`.
+    pub fn parse_info_dict(info_bytes: &[u8], expected_info_hash: &str) -> Result<TorrentMetadata> {
+        use sha1::{Sha1, Digest};
+
+        let actual_hash: [u8; 20] = Sha1::digest(info_bytes).into();
+        let actual_hex = hex::encode(actual_hash);
+        if actual_hex != expected_info_hash.to_lowercase() {
+            bail!(
+                "Info dict hash mismatch: expected {}, got {}",
+                expected_info_hash,
+                actual_hex,
+            );
+        }
+
+        // Wrap in a minimal torrent structure: d4:info<bytes>e
+        // so lava_torrent can parse it.
+        let mut wrapper = Vec::with_capacity(info_bytes.len() + 16);
+        wrapper.extend_from_slice(b"d4:info");
+        wrapper.extend_from_slice(info_bytes);
+        wrapper.push(b'e');
+
+        let torrent = Torrent::read_from_bytes(&wrapper)
+            .context("Failed to parse info dict from BEP 9 metadata")?;
+
+        Self::extract_metadata(&torrent)
     }
 }
 

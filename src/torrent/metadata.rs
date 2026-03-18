@@ -1,6 +1,7 @@
 //! Torrent metadata structures
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Information about a single file in a torrent
@@ -47,9 +48,11 @@ pub struct TorrentMetadata {
     pub piece_length: u64,
     /// Number of pieces
     pub num_pieces: usize,
-    /// SHA1 hashes of each piece (raw 20-byte digests)
+    /// SHA1 hashes of each piece (raw 20-byte digests).
+    /// Wrapped in `Arc` so cloning metadata doesn't duplicate potentially
+    /// megabytes of hash data per torrent.
     #[serde(deserialize_with = "deserialize_piece_hashes")]
-    pub piece_hashes: Vec<[u8; 20]>,
+    pub piece_hashes: Arc<Vec<[u8; 20]>>,
     /// List of files
     pub files: Vec<FileInfo>,
     /// Whether this is a single-file torrent
@@ -70,7 +73,7 @@ pub struct TorrentMetadata {
 
 /// Deserialize piece hashes from either the new `[[u8; 20], ...]` format or
 /// the legacy `["hex_string", ...]` format stored in older databases.
-fn deserialize_piece_hashes<'de, D>(deserializer: D) -> Result<Vec<[u8; 20]>, D::Error>
+fn deserialize_piece_hashes<'de, D>(deserializer: D) -> Result<Arc<Vec<[u8; 20]>>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -82,7 +85,7 @@ where
     }
 
     let entries: Vec<HashEntry> = Vec::deserialize(deserializer)?;
-    entries
+    let hashes: Vec<[u8; 20]> = entries
         .into_iter()
         .map(|e| match e {
             HashEntry::Bytes(b) => Ok(b),
@@ -93,7 +96,8 @@ where
                     .map_err(|_| serde::de::Error::custom("SHA1 hash must be 20 bytes"))
             }
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok(Arc::new(hashes))
 }
 
 impl TorrentMetadata {
@@ -154,7 +158,7 @@ mod tests {
             total_size: 1024 * 1024, // 1 MB
             piece_length: 16384,
             num_pieces: 64,
-            piece_hashes: (0..64).map(|i| { let mut h = [0u8; 20]; h[0] = i as u8; h }).collect(),
+            piece_hashes: Arc::new((0..64).map(|i| { let mut h = [0u8; 20]; h[0] = i as u8; h }).collect()),
             files: vec![
                 FileInfo {
                     path: PathBuf::from("file1.txt"),

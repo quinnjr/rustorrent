@@ -58,6 +58,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/torrents/{hash}/verify", post(routes::verify_torrent))
         .route("/api/torrents/{hash}/category", put(routes::set_torrent_category))
         .route("/api/torrents/{hash}/edit", put(routes::edit_torrent))
+        .route("/api/torrents/{hash}/files", post(routes::set_file_priorities))
         // Category management
         .route("/api/categories", get(routes::list_categories))
         .route("/api/categories", post(routes::add_category))

@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::config::TorrentState;
-use crate::torrent::{ManagedTorrent, TorrentMetadata, TorrentStatus};
+use crate::torrent::{ManagedTorrent, TorrentMetadata, TorrentStatus, FilePriority};
 use crate::torrent::piece::PieceManager;
 use crate::scanner::{FileChecker, ScanOptions, CompletionStatus, HashVerifier};
 use crate::scanner::hash_verifier::PieceVerification;
@@ -58,6 +58,8 @@ pub enum DownloadState {
     Stopped,
     /// Error
     Error,
+    /// Fetching metadata from peers (magnet link)
+    FetchingMetadata,
 }
 
 /// Result of attempting to add a torrent.
@@ -86,16 +88,29 @@ pub struct DownloadTask {
 }
 
 impl DownloadTask {
-    pub fn new(torrent: ManagedTorrent, _save_path: PathBuf) -> Self {
-        let piece_manager = PieceManager::new(
-            torrent.metadata.piece_length,
-            torrent.metadata.total_size,
-            torrent.metadata.piece_hashes.clone(),
-        );
+    pub fn new(torrent: ManagedTorrent, _save_path: PathBuf, http_client: Option<reqwest::Client>) -> Self {
+        Self::new_inner(torrent, false, http_client)
+    }
+
+    pub fn new_completed(torrent: ManagedTorrent, _save_path: PathBuf, http_client: Option<reqwest::Client>) -> Self {
+        Self::new_inner(torrent, true, http_client)
+    }
+
+    fn new_inner(torrent: ManagedTorrent, already_complete: bool, http_client: Option<reqwest::Client>) -> Self {
+        let piece_manager = if already_complete {
+            PieceManager::completed(torrent.metadata.num_pieces)
+        } else {
+            PieceManager::new(
+                torrent.metadata.piece_length,
+                torrent.metadata.total_size,
+                &torrent.metadata.piece_hashes,
+            )
+        };
         
-        let tracker_client = TrackerClient::new(
+        let tracker_client = TrackerClient::with_client(
             torrent.metadata.info_hash.clone(),
             torrent.metadata.all_trackers(),
+            http_client,
         );
         
         Self {
@@ -126,6 +141,12 @@ pub struct DownloadManager {
     event_tx: broadcast::Sender<DownloadEvent>,
     /// File checker for completion detection
     file_checker: Arc<FileChecker>,
+    /// Shared HTTP client for all tracker communication.
+    /// `reqwest::Client` uses `Arc` internally so clones are cheap.
+    /// Sharing one client avoids allocating a separate TLS context
+    /// (and loading the root certificate store) for each of the 2000+
+    /// torrents.
+    http_client: reqwest::Client,
     /// Our peer ID
     #[allow(dead_code)]
     peer_id: [u8; 20],
@@ -146,15 +167,26 @@ impl DownloadManager {
         for byte in &mut peer_id[8..20] {
             *byte = rand::random();
         }
+
+        let http_client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_default();
         
         Self {
             tasks: Arc::new(RwLock::new(HashMap::new())),
             config: Arc::new(RwLock::new(config)),
             event_tx,
             file_checker: Arc::new(FileChecker::new(ScanOptions::quick())),
+            http_client,
             peer_id,
             incomplete_path: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// Get a clone of the shared HTTP client.
+    pub fn http_client(&self) -> reqwest::Client {
+        self.http_client.clone()
     }
 
     /// Set the incomplete download directory.
@@ -220,8 +252,12 @@ impl DownloadManager {
             );
         }
         
-        // Check for existing files at the FINAL save path first
-        let scan_result = self.file_checker.scan(&metadata, &save_path);
+        let checker = self.file_checker.clone();
+        let meta_c = metadata.clone();
+        let sp_c = save_path.clone();
+        let scan_result = tokio::task::spawn_blocking(move || {
+            checker.scan(&meta_c, &sp_c)
+        }).await.expect("spawn_blocking panicked");
         let already_complete = matches!(
             &scan_result.status,
             CompletionStatus::Complete | CompletionStatus::PresentUnverified
@@ -263,8 +299,12 @@ impl DownloadManager {
                 );
             }
             _ if final_path.is_some() => {
-                // Downloading to incomplete dir — check for partial progress there
-                let inc_scan = self.file_checker.scan(&metadata, &active_path);
+                let checker = self.file_checker.clone();
+                let meta_c = metadata.clone();
+                let ap_c = active_path.clone();
+                let inc_scan = tokio::task::spawn_blocking(move || {
+                    checker.scan(&meta_c, &ap_c)
+                }).await.expect("spawn_blocking panicked");
                 match &inc_scan.status {
                     CompletionStatus::Partial { bytes_present, bytes_total, .. } => {
                         torrent.progress = *bytes_present as f64 / *bytes_total as f64;
@@ -289,12 +329,15 @@ impl DownloadManager {
             _ => {}
         }
         
-        // Create download task
-        let mut task = DownloadTask::new(torrent, active_path);
+        let is_already_complete = torrent.status == TorrentStatus::AlreadyComplete;
+        let client = Some(self.http_client.clone());
+        let mut task = if is_already_complete {
+            DownloadTask::new_completed(torrent, active_path, client)
+        } else {
+            DownloadTask::new(torrent, active_path, client)
+        };
         task.final_save_path = final_path;
 
-        // If files are already complete, go straight to Seeding so the
-        // seeding engine picks them up and start() doesn't silently no-op.
         if task.torrent.status == TorrentStatus::AlreadyComplete {
             task.state = DownloadState::Seeding;
             task.torrent.status = TorrentStatus::Seeding;
@@ -331,36 +374,24 @@ impl DownloadManager {
             }
         }
 
-        // Build a TorrentMetadata -- either from the full persisted copy or
-        // a minimal stub so the torrent at least shows up in listings.
-        // If a .torrent file is available on disk, prefer re-parsing from it
-        // to recover from any corruption in the persisted metadata.
-        let mut metadata = None;
-        if let Some(ref tf_path) = state.torrent_file {
-            if tf_path.exists() {
-                match crate::torrent::TorrentParser::parse_file(tf_path) {
-                    Ok(f) => {
-                        tracing::debug!("Re-parsed metadata from {}", tf_path.display());
-                        metadata = Some(f.metadata);
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to re-parse torrent file {}: {:#}",
-                            tf_path.display(), e,
-                        );
-                    }
-                }
-            }
-        }
+        let is_completed = state.completed
+            || state.progress.unwrap_or(0.0) >= 1.0
+            || matches!(state.status.as_deref(), Some("Seeding") | Some("Completed") | Some("Already Complete"));
 
-        let mut metadata = metadata.or(state.metadata.clone()).unwrap_or_else(|| {
+        // Build a TorrentMetadata from the persisted copy or a minimal
+        // stub.  Piece hashes are intentionally empty here (stripped
+        // during bulk DB load) to keep memory low when restoring
+        // thousands of torrents.  The download engine lazily reloads
+        // them from the database for the few torrents that actually
+        // start downloading.
+        let mut metadata = state.metadata.clone().unwrap_or_else(|| {
             TorrentMetadata {
                 info_hash: info_hash.clone(),
                 name: state.name.clone(),
                 total_size: state.downloaded, // best guess
                 piece_length: 0,
                 num_pieces: 0,
-                piece_hashes: vec![],
+                piece_hashes: std::sync::Arc::new(vec![]),
                 files: vec![],
                 is_single_file: false,
                 announce: None,
@@ -408,9 +439,6 @@ impl DownloadManager {
         metadata.info_hash = normalize_info_hash(&metadata.info_hash);
 
         let final_save_path = state.save_path.clone();
-        let is_completed = state.completed
-            || state.progress.unwrap_or(0.0) >= 1.0
-            || matches!(state.status.as_deref(), Some("Seeding") | Some("Completed") | Some("Already Complete"));
 
         // If the torrent is NOT complete and an incomplete path is
         // configured, the active path should be the incomplete dir.
@@ -448,6 +476,9 @@ impl DownloadManager {
             }
             Some("Paused") => (TorrentStatus::Paused, DownloadState::Paused),
             Some("Error") => (TorrentStatus::Error, DownloadState::Error),
+            Some("Fetching Metadata") | Some("FetchingMetadata") => {
+                (TorrentStatus::FetchingMetadata, DownloadState::FetchingMetadata)
+            }
             Some("Downloading") if is_completed => (TorrentStatus::Seeding, DownloadState::Seeding),
             Some("Downloading") => (TorrentStatus::Downloading, DownloadState::Downloading),
             Some("Queued") if is_completed => (TorrentStatus::Seeding, DownloadState::Seeding),
@@ -456,65 +487,24 @@ impl DownloadManager {
             _ => (TorrentStatus::Downloading, DownloadState::Downloading),
         };
 
-        // For non-complete torrents, check if files have appeared on disk
-        // since the state was last persisted (e.g. manually copied, or the
-        // torrent was queued/downloading while files already exist).
+        // Lightweight check for non-complete torrents: does the content
+        // directory / file already exist on disk?  Full per-file
+        // scanning is skipped during bulk restore to keep memory low
+        // (the file list is stripped from bulk-loaded metadata).
+        // The download engine will do proper piece verification when
+        // it actually starts a session for a queued torrent.
         if dl_state != DownloadState::Seeding {
-            if metadata.num_pieces > 0 {
-                let scan_result = self.file_checker.scan(&metadata, &final_save_path);
-                match &scan_result.status {
-                    CompletionStatus::Complete | CompletionStatus::PresentUnverified => {
-                        tracing::info!(
-                            "Restored torrent {} has complete files at {} — promoting to Seeding",
-                            info_hash, final_save_path.display(),
-                        );
-                        torrent.save_path = final_save_path.clone();
-                        torrent.mark_already_complete();
-                        status = TorrentStatus::Seeding;
-                        dl_state = DownloadState::Seeding;
-                    }
-                    CompletionStatus::Partial { bytes_present, bytes_total, .. }
-                        if *bytes_present > torrent.downloaded =>
-                    {
-                        torrent.progress = *bytes_present as f64 / *bytes_total as f64;
-                        torrent.downloaded = *bytes_present;
-                    }
-                    CompletionStatus::Missing if metadata.files.is_empty() => {
-                        // Magnet-only imports with no file list — the scanner
-                        // has nothing to iterate so it returns Missing even
-                        // when data is present.  Fall back to checking whether
-                        // a directory or file named after the torrent exists.
-                        let dir = final_save_path.join(&metadata.name);
-                        let single = final_save_path.join(&torrent.name);
-                        if dir.is_dir() || single.is_file() {
-                            tracing::info!(
-                                "Restored torrent {} (no file list) found on disk at {} — promoting to Seeding",
-                                info_hash, if dir.is_dir() { &dir } else { &single }.display(),
-                            );
-                            torrent.save_path = final_save_path.clone();
-                            torrent.mark_already_complete();
-                            status = TorrentStatus::Seeding;
-                            dl_state = DownloadState::Seeding;
-                        }
-                    }
-                    _ => {}
-                }
-            } else if metadata.files.is_empty() {
-                // num_pieces == 0 AND no file list — magnet-only import that
-                // never fetched metadata from peers.  Check for a directory
-                // or file named after the torrent.
-                let dir = final_save_path.join(&metadata.name);
-                let single = final_save_path.join(&torrent.name);
-                if dir.is_dir() || single.is_file() {
-                    tracing::info!(
-                        "Restored torrent {} (no metadata) found on disk at {} — promoting to Seeding",
-                        info_hash, if dir.is_dir() { &dir } else { &single }.display(),
-                    );
-                    torrent.save_path = final_save_path.clone();
-                    torrent.mark_already_complete();
-                    status = TorrentStatus::Seeding;
-                    dl_state = DownloadState::Seeding;
-                }
+            let dir = final_save_path.join(&metadata.name);
+            let single = final_save_path.join(&torrent.name);
+            if dir.is_dir() || single.is_file() {
+                tracing::debug!(
+                    "Restored torrent {} found on disk — promoting to Seeding",
+                    info_hash,
+                );
+                torrent.save_path = final_save_path.clone();
+                torrent.mark_already_complete();
+                status = TorrentStatus::Seeding;
+                dl_state = DownloadState::Seeding;
             }
         }
 
@@ -523,7 +513,12 @@ impl DownloadManager {
             torrent.completed_at = torrent.completed_at.or(Some(Utc::now()));
         }
 
-        let mut task = DownloadTask::new(torrent, active_path);
+        // Always use the lightweight constructor during restore.
+        // Piece hashes were stripped during bulk DB load, so PieceManager
+        // cannot do per-piece tracking anyway.  The download engine
+        // creates its own PieceTracker (with lazily-reloaded hashes) for
+        // torrents that actually start downloading.
+        let mut task = DownloadTask::new_completed(torrent, active_path, Some(self.http_client.clone()));
         task.state = dl_state;
         task.final_save_path = final_path;
 
@@ -609,8 +604,13 @@ impl DownloadManager {
             if delete_files {
                 let save_path = &task.torrent.save_path;
                 if task.torrent.metadata.is_single_file {
-                    let file_path = save_path.join(&task.torrent.metadata.files[0].path);
-                    let _ = std::fs::remove_file(&file_path);
+                    if let Some(f) = task.torrent.metadata.files.first() {
+                        let file_path = save_path.join(&f.path);
+                        let _ = std::fs::remove_file(&file_path);
+                    } else {
+                        let file_path = save_path.join(&task.torrent.metadata.name);
+                        let _ = std::fs::remove_file(&file_path);
+                    }
                 } else {
                     let content_path = save_path.join(&task.torrent.metadata.name);
                     let _ = std::fs::remove_dir_all(&content_path);
@@ -640,6 +640,57 @@ impl DownloadManager {
         let task = tasks.get_mut(info_hash)
             .context("Torrent not found")?;
         task.torrent.tags = tags;
+        Ok(())
+    }
+
+    /// Update file priorities for a torrent.
+    ///
+    /// Changes the priority of individual files.  When a previously-completed
+    /// torrent now has un-skipped files that require new pieces, it transitions
+    /// back to Queued so the download engine picks it up.  When a downloading
+    /// torrent's priorities change, it is briefly set to Queued so the engine
+    /// restarts its session with the updated metadata.
+    pub async fn set_file_priorities(
+        &self,
+        info_hash: &str,
+        priorities: Vec<(usize, FilePriority)>,
+    ) -> Result<()> {
+        let mut tasks = self.tasks.write().await;
+        let task = tasks.get_mut(info_hash)
+            .context("Torrent not found")?;
+
+        for (idx, priority) in &priorities {
+            if let Some(file) = task.torrent.metadata.files.get_mut(*idx) {
+                file.priority = *priority;
+            }
+        }
+
+        // If the torrent was completed/seeding, check whether new pieces are
+        // now needed — if so, transition back to downloading.
+        let was_done = matches!(
+            task.state,
+            DownloadState::Seeding | DownloadState::Stopped
+        ) || task.torrent.status == TorrentStatus::Completed
+           || task.torrent.status == TorrentStatus::AlreadyComplete;
+
+        if was_done {
+            // Check if any previously-skipped file is now un-skipped
+            let has_selected = task.torrent.metadata.files.iter()
+                .any(|f| f.priority != FilePriority::Skip);
+            if has_selected {
+                task.torrent.status = TorrentStatus::Queued;
+                task.state = DownloadState::Queued;
+                task.torrent.progress = 0.0;
+                let _ = self.event_tx.send(DownloadEvent::DownloadStarted(info_hash.to_string()));
+            }
+        } else if task.state == DownloadState::Downloading {
+            // Restart the session so PieceTracker picks up new selection.
+            // Briefly transition to Queued; the 3s orchestration tick will
+            // stop the old session and start a new one.
+            task.torrent.status = TorrentStatus::Queued;
+            task.state = DownloadState::Queued;
+        }
+
         Ok(())
     }
 
