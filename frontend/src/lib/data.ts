@@ -1,4 +1,4 @@
-import type { TorrentInfo, AppConfig, CategoryEntry } from "./types";
+import type { TorrentInfo, TorrentDetailInfo, AppConfig, CategoryEntry } from "./types";
 import { api } from "./api";
 import { torrents, config, categories } from "./stores";
 
@@ -22,8 +22,23 @@ export async function fetchConfig(): Promise<void> {
 
 export async function fetchCategories(): Promise<void> {
   try {
-    categories.set(await api<CategoryEntry[]>("/api/categories"));
+    const raw = await api<CategoryEntry[]>("/api/categories");
+    categories.set(raw.sort((a, b) => b.name.localeCompare(a.name)));
   } catch (e) {
     console.error("Failed to fetch categories:", e);
   }
+}
+
+export async function fetchTorrentDetail(hash: string): Promise<TorrentDetailInfo> {
+  return api<TorrentDetailInfo>(`/api/torrents/${hash}`);
+}
+
+export async function setFilePriorities(
+  hash: string,
+  priorities: { index: number; priority: string }[],
+): Promise<void> {
+  await api(`/api/torrents/${hash}/files`, {
+    method: "POST",
+    body: JSON.stringify({ priorities }),
+  });
 }

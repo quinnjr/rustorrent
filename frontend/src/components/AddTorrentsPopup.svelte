@@ -9,6 +9,7 @@
     BulkV2TorrentItem,
     BulkAddResult,
     CategoryEntry,
+    FilePriorityEntry,
   } from "../lib/types";
 
   interface Props {
@@ -22,6 +23,10 @@
   let submitting = $state(false);
   let result: BulkAddResult | null = $state(null);
   let error: string | null = $state(null);
+  let expandedId: string | null = $state(null);
+  let creatingCategoryFor: string | null = $state(null);
+  let newCatName = $state("");
+  let newCatError = $state("");
 
   const inputClass =
     "bg-surface-700 border border-gray-600/40 rounded px-2 py-1 text-xs text-gray-200 placeholder-gray-600 focus:outline-none focus:border-blue-500/50 transition w-full";
@@ -35,13 +40,27 @@
     fetch("/api/categories")
       .then((r) => r.json())
       .then((data: CategoryEntry[]) => {
-        cats = data;
+        cats = data.sort((a, b) => b.name.localeCompare(a.name));
       })
       .catch(() => {});
   });
 
   function removeEntry(id: string) {
     entries = entries.filter((e) => e.id !== id);
+  }
+
+  function toggleExpand(id: string) {
+    expandedId = expandedId === id ? null : id;
+  }
+
+  function toggleFileSkip(entry: TorrentEntry, fileIdx: number) {
+    if (!entry.skippedFiles) entry.skippedFiles = new Set();
+    if (entry.skippedFiles.has(fileIdx)) {
+      entry.skippedFiles.delete(fileIdx);
+    } else {
+      entry.skippedFiles.add(fileIdx);
+    }
+    entries = entries;
   }
 
   async function handleSubmit() {
@@ -67,6 +86,12 @@
           .map((t) => t.trim())
           .filter(Boolean);
       }
+      if (e.skippedFiles && e.skippedFiles.size > 0 && e.files) {
+        item.file_priorities = e.files.map((_, idx) => ({
+          index: idx,
+          priority: e.skippedFiles!.has(idx) ? "Skip" : "Normal",
+        }));
+      }
       return item;
     });
 
@@ -84,6 +109,36 @@
       error = (err as Error).message;
     }
     submitting = false;
+  }
+
+  async function createCategory(entry: TorrentEntry, name: string) {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    newCatError = "";
+    try {
+      const res = await fetch("/api/categories", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: trimmed }),
+      });
+      // 409 = already exists — treat as success
+      if (!res.ok && res.status !== 409) {
+        const msg = await res.text();
+        newCatError = msg || "Failed to create category";
+        return;
+      }
+      // Add to local list if not already present
+      if (!cats.some((c) => c.name === trimmed)) {
+        cats = [...cats, { name: trimmed, save_path: "" }].sort((a, b) => b.name.localeCompare(a.name));
+      }
+      // Assign to this row and exit creation mode
+      entry.category = trimmed;
+      entries = entries; // trigger reactivity
+      creatingCategoryFor = null;
+      newCatName = "";
+    } catch (e) {
+      newCatError = (e as Error).message;
+    }
   }
 
   function allCategory(val: string) {
@@ -143,7 +198,22 @@
             <tr class="border-b border-gray-700/30 hover:bg-surface-700/30 transition-colors">
               <td class="px-3 py-1.5 text-gray-500">{i + 1}</td>
               <td class="px-3 py-1.5 text-gray-200 truncate max-w-xs" title={entry.name}>
-                {entry.name}
+                <span class="flex items-center gap-1">
+                  {#if entry.files && entry.files.length > 1}
+                    <button
+                      type="button"
+                      class="text-gray-500 hover:text-gray-300 transition w-4 text-center shrink-0"
+                      title="Show files"
+                      onclick={() => toggleExpand(entry.id)}
+                    >
+                      <i class="fa-solid fa-chevron-{expandedId === entry.id ? 'down' : 'right'} text-[10px]"></i>
+                    </button>
+                  {/if}
+                  <span class="truncate">{entry.name}</span>
+                  {#if entry.skippedFiles && entry.skippedFiles.size > 0}
+                    <span class="text-[10px] text-amber-400 shrink-0">({entry.skippedFiles.size} skipped)</span>
+                  {/if}
+                </span>
               </td>
               <td class="px-3 py-1.5 text-gray-400 whitespace-nowrap">
                 {entry.totalSize ? formatSize(entry.totalSize) : "—"}
@@ -160,12 +230,60 @@
                 </span>
               </td>
               <td class="px-3 py-1.5">
-                <select class={selectClass} bind:value={entry.category}>
-                  <option value="">None</option>
-                  {#each cats as cat}
-                    <option value={cat.name}>{cat.name}</option>
-                  {/each}
-                </select>
+                {#if creatingCategoryFor === entry.id}
+                  <div class="flex flex-col gap-0.5">
+                    <div class="flex items-center gap-1">
+                      <input
+                        type="text"
+                        class={inputClass}
+                        placeholder="New category name"
+                        bind:value={newCatName}
+                        autofocus
+                        onkeydown={(e) => {
+                          if (e.key === "Enter") createCategory(entry, newCatName);
+                          if (e.key === "Escape") { creatingCategoryFor = null; newCatName = ""; newCatError = ""; }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        class="text-green-400 hover:text-green-300 transition px-1 disabled:opacity-40"
+                        title="Confirm"
+                        disabled={!newCatName.trim()}
+                        onclick={() => createCategory(entry, newCatName)}
+                      >
+                        <i class="fa-solid fa-check text-xs"></i>
+                      </button>
+                      <button
+                        type="button"
+                        class="text-gray-500 hover:text-gray-300 transition px-1"
+                        title="Cancel"
+                        onclick={() => { creatingCategoryFor = null; newCatName = ""; newCatError = ""; }}
+                      >
+                        <i class="fa-solid fa-xmark text-xs"></i>
+                      </button>
+                    </div>
+                    {#if newCatError}
+                      <span class="text-[10px] text-red-400">{newCatError}</span>
+                    {/if}
+                  </div>
+                {:else}
+                  <div class="flex items-center gap-1">
+                    <select class="{selectClass} flex-1" bind:value={entry.category}>
+                      <option value="">None</option>
+                      {#each cats as cat}
+                        <option value={cat.name}>{cat.name}</option>
+                      {/each}
+                    </select>
+                    <button
+                      type="button"
+                      class="text-gray-500 hover:text-blue-400 transition shrink-0 px-1"
+                      title="Create new category"
+                      onclick={() => { creatingCategoryFor = entry.id; newCatName = ""; newCatError = ""; }}
+                    >
+                      <i class="fa-solid fa-plus text-xs"></i>
+                    </button>
+                  </div>
+                {/if}
               </td>
               <td class="px-3 py-1.5">
                 <input
@@ -194,6 +312,30 @@
                 </button>
               </td>
             </tr>
+            {#if expandedId === entry.id && entry.files && entry.files.length > 1}
+              <tr class="bg-surface-900/50">
+                <td colspan="8" class="px-6 py-2">
+                  <div class="max-h-32 overflow-auto">
+                    {#each entry.files as file, fi}
+                      <label
+                        class="flex items-center gap-2 py-0.5 text-[11px] cursor-pointer hover:bg-surface-700/30 px-1 rounded"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={!entry.skippedFiles?.has(fi)}
+                          class="accent-blue-500 w-3 h-3"
+                          onchange={() => toggleFileSkip(entry, fi)}
+                        />
+                        <span class="flex-1 truncate {entry.skippedFiles?.has(fi) ? 'text-gray-600 line-through' : 'text-gray-300'}">
+                          {file.path}
+                        </span>
+                        <span class="text-gray-500 whitespace-nowrap">{formatSize(file.size)}</span>
+                      </label>
+                    {/each}
+                  </div>
+                </td>
+              </tr>
+            {/if}
           {/each}
         </tbody>
       </table>
