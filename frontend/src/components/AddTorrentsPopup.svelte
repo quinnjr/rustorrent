@@ -40,7 +40,7 @@
     fetch("/api/categories")
       .then((r) => r.json())
       .then((data: CategoryEntry[]) => {
-        cats = data.sort((a, b) => b.name.localeCompare(a.name));
+        cats = data.sort((a, b) => a.name.localeCompare(b.name));
       })
       .catch(() => {});
   });
@@ -129,11 +129,11 @@
       }
       // Add to local list if not already present
       if (!cats.some((c) => c.name === trimmed)) {
-        cats = [...cats, { name: trimmed, save_path: "" }].sort((a, b) => b.name.localeCompare(a.name));
+        cats = [...cats, { name: trimmed, save_path: "" }].sort((a, b) => a.name.localeCompare(b.name));
       }
       // Assign to this row and exit creation mode
       entry.category = trimmed;
-      entries = entries; // trigger reactivity
+      // Don't reassign entries array - it causes other dropdowns to reset
       creatingCategoryFor = null;
       newCatName = "";
     } catch (e) {
