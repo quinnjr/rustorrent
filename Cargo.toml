@@ -65,7 +65,7 @@ hex = "0.4"
 base64 = "0.22"
 
 # JWT authentication
-jsonwebtoken = "9"
+jsonwebtoken = "10"
 
 # Peer communication
 rand = "0.8"
