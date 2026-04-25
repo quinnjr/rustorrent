@@ -159,6 +159,10 @@ pub struct TorrentInfo {
     pub source: String,
     /// Share ratio (uploaded / downloaded)
     pub ratio: f64,
+    /// Populated when the engine has set an error on the torrent —
+    /// explains why downloading stopped so the user can act on it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
 }
 
 impl From<&ManagedTorrent> for TorrentInfo {
@@ -183,6 +187,7 @@ impl From<&ManagedTorrent> for TorrentInfo {
             tags: t.tags.clone(),
             source: t.source.clone(),
             ratio: t.ratio(),
+            error_message: t.error_message.clone(),
         }
     }
 }

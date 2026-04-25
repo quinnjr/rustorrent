@@ -25,6 +25,8 @@ export interface TorrentInfo {
   tags: string[];
   source: string;
   ratio: number;
+  /** Populated when status === "Error"; explains why the engine stopped. */
+  error_message?: string;
 }
 
 export interface TorrentDetailInfo extends TorrentInfo {
