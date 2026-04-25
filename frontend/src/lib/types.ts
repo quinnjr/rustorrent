@@ -1,3 +1,10 @@
+export interface FileInfoResponse {
+  index: number;
+  path: string;
+  size: number;
+  priority: string;
+}
+
 export interface TorrentInfo {
   info_hash: string;
   name: string;
@@ -18,6 +25,10 @@ export interface TorrentInfo {
   tags: string[];
   source: string;
   ratio: number;
+}
+
+export interface TorrentDetailInfo extends TorrentInfo {
+  files: FileInfoResponse[];
 }
 
 export type TorrentStatus =
@@ -111,6 +122,7 @@ export interface FilterCounts {
   Seeding: number;
   Completed: number;
   Paused: number;
+  Queued: number;
   Error: number;
 }
 
@@ -138,6 +150,11 @@ export interface BulkAddResult {
   errors: string[];
 }
 
+export interface TorrentFileEntry {
+  path: string;
+  size: number;
+}
+
 export interface TorrentEntry {
   id: string;
   name: string;
@@ -145,11 +162,18 @@ export interface TorrentEntry {
   category: string;
   savePath: string;
   tags: string;
-  file?: File;
   base64?: string;
   magnetUri?: string;
   serverPath?: string;
   totalSize?: number;
+  files?: TorrentFileEntry[];
+  /** Indices of files that are deselected (priority=Skip). */
+  skippedFiles?: Set<number>;
+}
+
+export interface FilePriorityEntry {
+  index: number;
+  priority: string;
 }
 
 export interface BulkV2TorrentItem {
@@ -159,6 +183,7 @@ export interface BulkV2TorrentItem {
   category?: string;
   save_path?: string;
   tags?: string[];
+  file_priorities?: FilePriorityEntry[];
 }
 
 export interface BulkV2Request {

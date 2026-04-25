@@ -12,7 +12,7 @@
   let webPort = 8080;
   let defaultSavePath = "";
   let incompletePath = "";
-  let maxDownloads = 5;
+  let maxDownloads = 100;
   let maxPeersPerTorrent = 50;
   let downloadLimit = 0;
   let uploadLimit = 0;
@@ -38,7 +38,7 @@
         ? $config.default_save_path
         : String($config.default_save_path ?? "");
     incompletePath = $config.incomplete_path ?? "";
-    maxDownloads = $config.download?.max_downloads ?? 5;
+    maxDownloads = $config.download?.max_downloads ?? 100;
     maxPeersPerTorrent = $config.download?.max_peers_per_torrent ?? 50;
     downloadLimit = $config.download?.download_limit ?? 0;
     uploadLimit = $config.download?.upload_limit ?? 0;

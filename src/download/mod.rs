@@ -52,7 +52,7 @@ pub struct DownloadConfig {
 impl Default for DownloadConfig {
     fn default() -> Self {
         Self {
-            max_downloads: 5,
+            max_downloads: 100,
             max_peers_per_torrent: 50,
             max_total_connections: 200,
             download_limit: 0,

@@ -38,6 +38,7 @@ RUN mkdir -p src \
     rm -rf src crates/rustorrent-mdns/src crates/rustorrent-rss/src
 
 # Build frontend (Svelte + Vite + TailwindCSS)
+ENV CI=true
 COPY frontend/ frontend/
 RUN cd frontend && pnpm install --frozen-lockfile && pnpm build
 

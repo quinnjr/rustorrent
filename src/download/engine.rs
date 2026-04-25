@@ -82,6 +82,8 @@ pub struct SeedingEngine {
     event_tx: broadcast::Sender<DownloadEvent>,
     /// Addresses we've already connected/attempted so we don't spam.
     connected_addrs: Arc<RwLock<HashSet<(String, SocketAddr)>>>,
+    /// Shared HTTP client for tracker announces.
+    http_client: reqwest::Client,
     /// Background handles.
     _handles: Vec<JoinHandle<()>>,
     /// DHT node (None if disabled).
@@ -95,6 +97,7 @@ impl SeedingEngine {
         config: Arc<RwLock<DownloadConfig>>,
         event_tx: broadcast::Sender<DownloadEvent>,
         dht: Option<Arc<DhtNode>>,
+        http_client: reqwest::Client,
     ) -> Self {
         Self {
             entries: Arc::new(RwLock::new(HashMap::new())),
@@ -103,6 +106,7 @@ impl SeedingEngine {
             config,
             event_tx,
             connected_addrs: Arc::new(RwLock::new(HashSet::new())),
+            http_client,
             _handles: Vec::new(),
             dht,
         }
@@ -141,8 +145,9 @@ impl SeedingEngine {
         let listen_port = self.listen_port.clone();
         let event_tx2 = self.event_tx.clone();
         let connected2 = self.connected_addrs.clone();
+        let http_client = self.http_client.clone();
         let h2 = tokio::spawn(async move {
-            Self::announce_loop(entries2, peer_id2, listen_port, event_tx2, connected2, dht_port, enable_pex).await;
+            Self::announce_loop(entries2, peer_id2, listen_port, event_tx2, connected2, dht_port, enable_pex, http_client).await;
         });
 
         self._handles.push(h1);
@@ -542,7 +547,16 @@ impl SeedingEngine {
         }
 
         let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf).await?;
+        // Protect the body read with the same 120 s ceiling as the
+        // length prefix — without it, a peer that delivers 4 bytes and
+        // then stalls wedges this task indefinitely.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            stream.read_exact(&mut buf),
+        )
+        .await
+        .context("Read timeout (body)")?
+        .context("Read message body")?;
         let msg = Message::deserialize(&buf)?;
 
         // Log non-trivial messages for diagnostics
@@ -563,6 +577,7 @@ impl SeedingEngine {
 
     /// Periodically announce to trackers for all seeding torrents and
     /// connect out to peers returned by the tracker.
+    #[allow(clippy::too_many_arguments)]
     async fn announce_loop(
         entries: Arc<RwLock<HashMap<String, SeedEntry>>>,
         our_peer_id: [u8; 20],
@@ -571,9 +586,11 @@ impl SeedingEngine {
         connected_addrs: Arc<RwLock<HashSet<(String, SocketAddr)>>>,
         dht_port: Option<u16>,
         enable_pex: bool,
+        http_client: reqwest::Client,
     ) {
-        // Wait a moment for the listener to be ready.
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // Wait for the listener to be ready and the system to settle
+        // after restoring potentially thousands of torrents.
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
 
         // Global limit on concurrent outbound peer connections to avoid
         // overwhelming the system (especially with hundreds of seeding
@@ -612,95 +629,111 @@ impl SeedingEngine {
                 port,
             );
 
-            // Announce up to 10 torrents concurrently.
+            // Process in batches to avoid overwhelming the system on
+            // startup with thousands of seeding torrents.
+            const BATCH_SIZE: usize = 50;
+            const BATCH_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
             let announce_sem = Arc::new(tokio::sync::Semaphore::new(10));
-            let mut announce_handles = Vec::new();
 
-            for entry in snapshot {
-                let sem = announce_sem.clone();
-                let event_tx_c = event_tx.clone();
-                let connected_c = connected_addrs.clone();
-                let peer_id = our_peer_id;
-                let osem = outbound_sem.clone();
+            for (batch_idx, batch) in snapshot.chunks(BATCH_SIZE).enumerate() {
+                if batch_idx > 0 {
+                    tokio::time::sleep(BATCH_DELAY).await;
+                }
 
-                let handle = tokio::spawn(async move {
-                    let _permit = sem.acquire().await;
-                    let mut client =
-                        TrackerClient::new(entry.info_hash.clone(), entry.trackers.clone());
-                    client.set_port(port);
-                    let uploaded = *entry.uploaded.read().await;
-                    client.set_stats(uploaded, entry.total_size, 0);
+                let mut announce_handles = Vec::new();
 
-                    match client.announce(event).await {
-                        Ok(resp) => {
-                            if !resp.peers.is_empty() {
-                                tracing::info!(
-                                    "Tracker OK for {}: {} seeds, {} leeches, {} peers, interval {}s",
+                for entry in batch {
+                    let sem = announce_sem.clone();
+                    let event_tx_c = event_tx.clone();
+                    let connected_c = connected_addrs.clone();
+                    let peer_id = our_peer_id;
+                    let osem = outbound_sem.clone();
+                    let entry = entry.clone();
+                    let hc = http_client.clone();
+
+                    let handle = tokio::spawn(async move {
+                        let _permit = sem.acquire().await;
+                        let mut client =
+                            TrackerClient::with_client(entry.info_hash.clone(), entry.trackers.clone(), Some(hc));
+                        client.set_port(port);
+                        let uploaded = *entry.uploaded.read().await;
+                        client.set_stats(uploaded, entry.total_size, 0);
+
+                        match client.announce(event).await {
+                            Ok(resp) => {
+                                if !resp.peers.is_empty() {
+                                    tracing::info!(
+                                        "Tracker OK for {}: {} seeds, {} leeches, {} peers, interval {}s",
+                                        &entry.metadata.name,
+                                        resp.complete,
+                                        resp.incomplete,
+                                        resp.peers.len(),
+                                        resp.interval,
+                                    );
+                                }
+                                let _ = event_tx_c.send(DownloadEvent::TrackerResponse {
+                                    info_hash: entry.info_hash.clone(),
+                                    peers: resp.peers.len(),
+                                });
+
+                                const MAX_OUTBOUND_PER_TORRENT: usize = 3;
+                                let mut outbound_count = 0;
+
+                                for peer_addr in &resp.peers {
+                                    if outbound_count >= MAX_OUTBOUND_PER_TORRENT {
+                                        break;
+                                    }
+                                    let key = (entry.info_hash.clone(), *peer_addr);
+                                    let already = {
+                                        let set = connected_c.read().await;
+                                        set.contains(&key)
+                                    };
+                                    if already {
+                                        continue;
+                                    }
+                                    connected_c.write().await.insert(key);
+                                    outbound_count += 1;
+
+                                    let entry_c2 = entry.clone();
+                                    let addr = *peer_addr;
+                                    let etx = event_tx_c.clone();
+                                    let cc = connected_c.clone();
+                                    let osem_c = osem.clone();
+                                    tokio::spawn(async move {
+                                        let _permit = osem_c.acquire().await;
+                                        if let Err(e) = Self::connect_to_peer(
+                                            addr, &entry_c2, peer_id, etx, dht_port, enable_pex,
+                                        ).await {
+                                            tracing::debug!(
+                                                "Outbound peer {} for {} failed: {:#}",
+                                                addr, entry_c2.metadata.name, e,
+                                            );
+                                        }
+                                        cc.write().await.remove(&(entry_c2.info_hash.clone(), addr));
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Tracker announce failed for {}: {:#}",
                                     &entry.metadata.name,
-                                    resp.complete,
-                                    resp.incomplete,
-                                    resp.peers.len(),
-                                    resp.interval,
+                                    e
                                 );
                             }
-                            let _ = event_tx_c.send(DownloadEvent::TrackerResponse {
-                                info_hash: entry.info_hash.clone(),
-                                peers: resp.peers.len(),
-                            });
-
-                            // For seeding, only connect to a few leechers;
-                            // most data transfer happens via incoming connections.
-                            const MAX_OUTBOUND_PER_TORRENT: usize = 3;
-                            let mut outbound_count = 0;
-
-                            for peer_addr in &resp.peers {
-                                if outbound_count >= MAX_OUTBOUND_PER_TORRENT {
-                                    break;
-                                }
-                                let key = (entry.info_hash.clone(), *peer_addr);
-                                let already = {
-                                    let set = connected_c.read().await;
-                                    set.contains(&key)
-                                };
-                                if already {
-                                    continue;
-                                }
-                                connected_c.write().await.insert(key);
-                                outbound_count += 1;
-
-                                let entry_c2 = entry.clone();
-                                let addr = *peer_addr;
-                                let etx = event_tx_c.clone();
-                                let cc = connected_c.clone();
-                                let osem_c = osem.clone();
-                                tokio::spawn(async move {
-                                    let _permit = osem_c.acquire().await;
-                                    if let Err(e) = Self::connect_to_peer(
-                                        addr, &entry_c2, peer_id, etx, dht_port, enable_pex,
-                                    ).await {
-                                        tracing::debug!(
-                                            "Outbound peer {} for {} failed: {:#}",
-                                            addr, entry_c2.metadata.name, e,
-                                        );
-                                    }
-                                    cc.write().await.remove(&(entry_c2.info_hash.clone(), addr));
-                                });
-                            }
                         }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Tracker announce failed for {}: {:#}",
-                                &entry.metadata.name,
-                                e
-                            );
-                        }
-                    }
-                });
-                announce_handles.push(handle);
-            }
+                    });
+                    announce_handles.push(handle);
+                }
 
-            for h in announce_handles {
-                let _ = h.await;
+                for h in announce_handles {
+                    let _ = h.await;
+                }
+
+                tracing::info!(
+                    "Announce batch {}/{} complete",
+                    batch_idx + 1,
+                    snapshot.len().div_ceil(BATCH_SIZE),
+                );
             }
 
             tracing::info!("Announce cycle complete");

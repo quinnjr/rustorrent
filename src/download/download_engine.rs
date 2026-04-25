@@ -21,14 +21,18 @@ use tokio::net::TcpStream;
 use tokio::sync::{broadcast, RwLock};
 use tokio::task::JoinHandle;
 
-use crate::torrent::{TorrentMetadata, TorrentStatus};
+use crate::db::AppDatabase;
+use crate::torrent::{TorrentMetadata, TorrentStatus, FilePriority};
+use crate::torrent::parser::TorrentParser;
 use super::dht::DhtNode;
 use super::engine::{SeedEntry, SeedingEngine};
 use super::manager::{DownloadManager, DownloadState, DownloadTask};
 use super::protocol::{
     Handshake, Message,
     build_extension_handshake, parse_extension_handshake, parse_pex_message,
-    build_pex_message, UT_PEX_ID,
+    parse_metadata_message, build_metadata_request,
+    build_pex_message, UT_PEX_ID, UT_METADATA_ID,
+    METADATA_REQUEST, METADATA_DATA, METADATA_REJECT, METADATA_PIECE_SIZE,
 };
 use super::tracker::{AnnounceEvent, TrackerClient};
 use super::{DownloadConfig, DownloadEvent, resolve_file_path, info_hash_to_bytes};
@@ -41,6 +45,12 @@ const MAX_PEERS_PER_TORRENT: usize = 50;
 const ORCHESTRATE_INTERVAL: Duration = Duration::from_secs(3);
 const TRACKER_INITIAL_DELAY: Duration = Duration::from_secs(2);
 const TRACKER_REANNOUNCE: Duration = Duration::from_secs(120);
+/// Max new download sessions to start per orchestration tick, preventing
+/// a thundering herd when many queued torrents are promoted at once.
+/// Each session does initial piece verification (reading from disk),
+/// tracker announces, and peer connections — keep this low to avoid
+/// overwhelming a NAS with limited memory/disk I/O.
+const MAX_NEW_SESSIONS_PER_TICK: usize = 5;
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PEER_MSG_TIMEOUT: Duration = Duration::from_secs(120);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
@@ -61,6 +71,8 @@ struct SessionStats {
     verified_bytes: u64,
     progress: f64,
     is_complete: bool,
+    /// Total bytes of selected (non-skipped) pieces.
+    selected_bytes: u64,
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -75,6 +87,7 @@ struct SessionStats {
 pub struct DownloadEngine {
     download_manager: Arc<DownloadManager>,
     seeding_engine: Arc<SeedingEngine>,
+    db: Arc<AppDatabase>,
     peer_id: [u8; 20],
     config: Arc<RwLock<DownloadConfig>>,
     event_tx: broadcast::Sender<DownloadEvent>,
@@ -87,20 +100,18 @@ impl DownloadEngine {
     pub fn new(
         download_manager: Arc<DownloadManager>,
         seeding_engine: Arc<SeedingEngine>,
+        db: Arc<AppDatabase>,
         peer_id: [u8; 20],
         config: Arc<RwLock<DownloadConfig>>,
         event_tx: broadcast::Sender<DownloadEvent>,
         dht: Option<Arc<DhtNode>>,
     ) -> Self {
-        let http_client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .pool_max_idle_per_host(5)
-            .build()
-            .unwrap_or_default();
+        let http_client = download_manager.http_client();
 
         Self {
             download_manager,
             seeding_engine,
+            db,
             peer_id,
             config,
             event_tx,
@@ -120,32 +131,215 @@ impl DownloadEngine {
 
     async fn run(&self) {
         let mut active_sessions: HashMap<String, Arc<TorrentSession>> = HashMap::new();
+        let mut active_metadata_fetchers: HashMap<String, Arc<MetadataFetcher>> = HashMap::new();
         let mut last_bytes: HashMap<String, (u64, Instant)> = HashMap::new();
         let mut interval = tokio::time::interval(ORCHESTRATE_INTERVAL);
 
         loop {
             interval.tick().await;
 
+            // 0a. Magnet metadata promotion: move Queued (num_pieces==0)
+            //     → FetchingMetadata, then start a MetadataFetcher.
+            {
+                let arc = self.download_manager.tasks_arc();
+                let mut tasks = arc.write().await;
+
+                let magnets: Vec<String> = tasks.iter()
+                    .filter(|(_, t)| t.state == DownloadState::Queued)
+                    .filter(|(_, t)| t.torrent.metadata.num_pieces == 0)
+                    .filter(|(h, _)| !active_metadata_fetchers.contains_key(*h))
+                    .map(|(h, _)| h.clone())
+                    .take(3) // limit concurrent metadata fetches
+                    .collect();
+
+                for hash in &magnets {
+                    if let Some(task) = tasks.get_mut(hash) {
+                        task.state = DownloadState::FetchingMetadata;
+                        task.torrent.status = TorrentStatus::FetchingMetadata;
+                    }
+                }
+
+                drop(tasks);
+
+                let listen_port = self.seeding_engine.port().await;
+                let port = if listen_port > 0 { listen_port } else { 6881 };
+
+                for hash in magnets {
+                    let info_hash_bytes = match info_hash_to_bytes(&hash) {
+                        Some(b) => b,
+                        None => continue,
+                    };
+
+                    let trackers = {
+                        let arc2 = self.download_manager.tasks_arc();
+                        let tasks2 = arc2.read().await;
+                        tasks2.get(&hash)
+                            .map(|t| t.torrent.metadata.all_trackers())
+                            .unwrap_or_default()
+                    };
+
+                    let fetcher = Arc::new(MetadataFetcher::new(
+                        hash.clone(),
+                        info_hash_bytes,
+                        trackers,
+                        self.peer_id,
+                        port,
+                        self.http_client.clone(),
+                        self.dht.clone(),
+                    ));
+
+                    let f = fetcher.clone();
+                    let dm = self.download_manager.clone();
+                    let db = self.db.clone();
+                    let event_tx = self.event_tx.clone();
+                    let hash2 = hash.clone();
+
+                    tokio::spawn(async move {
+                        let result = f.fetch().await;
+
+                        let arc = dm.tasks_arc();
+                        let mut tasks = arc.write().await;
+
+                        if let Some(new_meta) = result {
+                            tracing::info!(
+                                "Metadata fetched for {} — {} pieces, {} bytes",
+                                new_meta.name, new_meta.num_pieces, new_meta.total_size,
+                            );
+
+                            if let Some(task) = tasks.get_mut(&hash2) {
+                                // Preserve identity fields from the original magnet task.
+                                let mut enriched = new_meta;
+                                enriched.info_hash = task.torrent.metadata.info_hash.clone();
+                                if !task.torrent.metadata.name.is_empty()
+                                    && task.torrent.metadata.name != task.torrent.metadata.info_hash
+                                {
+                                    enriched.name = task.torrent.metadata.name.clone();
+                                }
+                                // Merge trackers from the magnet.
+                                let existing_trackers = task.torrent.metadata.all_trackers();
+                                for tr in existing_trackers {
+                                    if !enriched.all_trackers().contains(&tr) {
+                                        enriched.announce_list.push(vec![tr]);
+                                    }
+                                }
+
+                                task.torrent.metadata = enriched.clone();
+                                task.torrent.name = enriched.name.clone();
+                                task.state = DownloadState::Queued;
+                                task.torrent.status = TorrentStatus::Queued;
+
+                                // Persist the enriched metadata to DB.
+                                let ts = crate::config::TorrentState {
+                                    info_hash: task.torrent.info_hash.clone(),
+                                    name: task.torrent.name.clone(),
+                                    save_path: task.torrent.save_path.clone(),
+                                    torrent_file: task.torrent.torrent_file.clone(),
+                                    added_at: task.torrent.added_at.timestamp(),
+                                    completed: false,
+                                    downloaded: task.torrent.downloaded,
+                                    uploaded: task.torrent.uploaded,
+                                    category: task.torrent.category.clone(),
+                                    tags: task.torrent.tags.clone(),
+                                    metadata: Some(enriched),
+                                    trackers: task.torrent.trackers.clone(),
+                                    status: Some("Queued".to_string()),
+                                    progress: Some(0.0),
+                                };
+                                if let Err(e) = db.save_torrent_state(&ts) {
+                                    tracing::warn!(
+                                        "Failed to persist enriched metadata for {}: {}",
+                                        hash2, e,
+                                    );
+                                }
+                            }
+                        } else {
+                            // Metadata fetch failed — return to Queued for retry.
+                            if let Some(task) = tasks.get_mut(&hash2) {
+                                task.state = DownloadState::Queued;
+                                task.torrent.status = TorrentStatus::Queued;
+                            }
+                            let _ = event_tx.send(DownloadEvent::Error {
+                                info_hash: hash2.clone(),
+                                message: "Failed to fetch metadata from peers".into(),
+                            });
+                        }
+                    });
+
+                    active_metadata_fetchers.insert(hash, fetcher);
+                }
+            }
+
+            // 0b. Clean up completed metadata fetchers.
+            active_metadata_fetchers.retain(|hash, fetcher| {
+                let tasks_arc = self.download_manager.tasks_arc();
+                let still_fetching = {
+                    // Check without awaiting by trying a blocking read —
+                    // we know the lock is available because we're the only
+                    // writer between await points.
+                    if let Ok(tasks) = tasks_arc.try_read() {
+                        tasks.get(hash)
+                            .map(|t| t.state == DownloadState::FetchingMetadata)
+                            .unwrap_or(false)
+                    } else {
+                        true // Conservatively keep if lock unavailable.
+                    }
+                };
+                if !still_fetching {
+                    fetcher.stop();
+                }
+                still_fetching
+            });
+
+            // 0c. Queue promotion: move Queued → Downloading up to max_downloads
+            //     (only for torrents WITH piece metadata).
+            {
+                let max_dl = self.config.read().await.max_downloads;
+                let arc = self.download_manager.tasks_arc();
+                let mut tasks = arc.write().await;
+
+                let active = tasks.values()
+                    .filter(|t| t.state == DownloadState::Downloading)
+                    .count();
+
+                if active < max_dl {
+                    let slots = max_dl - active;
+                    let queued: Vec<String> = tasks.iter()
+                        .filter(|(_, t)| t.state == DownloadState::Queued)
+                        .filter(|(_, t)| t.torrent.metadata.num_pieces > 0)
+                        .map(|(h, _)| h.clone())
+                        .take(slots)
+                        .collect();
+
+                    for hash in queued {
+                        if let Some(task) = tasks.get_mut(&hash) {
+                            task.state = DownloadState::Downloading;
+                            task.torrent.status = TorrentStatus::Downloading;
+                            let _ = self.event_tx.send(
+                                DownloadEvent::DownloadStarted(hash),
+                            );
+                        }
+                    }
+                }
+            }
+
             // 1. Snapshot downloading tasks (brief read lock).
+            //    Also collect any tasks whose metadata was never populated
+            //    (num_pieces == 0) — they cannot be downloaded without
+            //    the original .torrent file and need to be surfaced as
+            //    Error rather than silently looping forever.
+            let mut missing_metadata: Vec<(String, String)> = Vec::new();
             let downloading: HashMap<String, DownloadSnapshot> = {
                 let arc = self.download_manager.tasks_arc();
                 let tasks = arc.read().await;
                 tasks
                     .iter()
                     .filter(|(_, t)| t.state == DownloadState::Downloading)
-                    .filter(|(_, t)| {
+                    .filter_map(|(h, t)| {
                         if t.torrent.metadata.num_pieces == 0 {
-                            tracing::warn!(
-                                "Skipping {} ({}): no piece metadata available",
-                                t.torrent.name, t.torrent.info_hash,
-                            );
-                            false
-                        } else {
-                            true
+                            missing_metadata.push((h.clone(), t.torrent.name.clone()));
+                            return None;
                         }
-                    })
-                    .map(|(h, t)| {
-                        (
+                        Some((
                             h.clone(),
                             DownloadSnapshot {
                                 info_hash: h.clone(),
@@ -154,20 +348,42 @@ impl DownloadEngine {
                                 trackers: t.torrent.trackers.clone(),
                                 downloaded: t.torrent.downloaded,
                             },
-                        )
+                        ))
                     })
                     .collect()
             };
 
+            if !missing_metadata.is_empty() {
+                let arc = self.download_manager.tasks_arc();
+                let mut tasks = arc.write().await;
+                for (hash, name) in &missing_metadata {
+                    if let Some(task) = tasks.get_mut(hash) {
+                        tracing::warn!(
+                            "Download engine: moving {} ({}) to Error — no piece metadata available",
+                            name, hash,
+                        );
+                        task.state = DownloadState::Error;
+                        task.torrent.set_error(
+                            "No piece metadata — re-add the .torrent file or magnet link to recover",
+                        );
+                    }
+                }
+            }
+
             let downloading_hashes: HashSet<&String> = downloading.keys().collect();
 
-            // 2. Start sessions for newly-downloading torrents.
+            // 2. Start sessions for newly-downloading torrents, capped
+            //    per tick to avoid a resource spike on startup.
             let listen_port = self.seeding_engine.port().await;
             let port = if listen_port > 0 { listen_port } else { 6881 };
+            let mut new_sessions_this_tick = 0usize;
 
             for (hash, snap) in &downloading {
                 if active_sessions.contains_key(hash) {
                     continue;
+                }
+                if new_sessions_this_tick >= MAX_NEW_SESSIONS_PER_TICK {
+                    break;
                 }
 
                 let info_hash_bytes = match info_hash_to_bytes(hash) {
@@ -180,6 +396,76 @@ impl DownloadEngine {
                         continue;
                     }
                 };
+
+                // Lazily reload full metadata from the database when
+                // piece_hashes / files were stripped during bulk restore.
+                // Only the few torrents actively starting sessions
+                // (~10/tick) ever carry the heavy metadata in memory.
+                let mut metadata = snap.metadata.clone();
+                if metadata.piece_hashes.is_empty() && metadata.num_pieces > 0 {
+                    match self.db.load_torrent_state(hash) {
+                        Ok(Some(full_state)) => {
+                            if let Some(full_meta) = full_state.metadata {
+                                if !full_meta.piece_hashes.is_empty() {
+                                    metadata.piece_hashes = full_meta.piece_hashes;
+                                }
+                                if !full_meta.files.is_empty() {
+                                    metadata.files = full_meta.files;
+                                    metadata.is_single_file = full_meta.is_single_file;
+                                }
+                                // Update the task so future snapshots carry
+                                // the full metadata (avoids re-reading the
+                                // DB every tick for the same torrent).
+                                let arc = self.download_manager.tasks_arc();
+                                let mut tasks = arc.write().await;
+                                if let Some(task) = tasks.get_mut(hash) {
+                                    task.torrent.metadata.piece_hashes =
+                                        metadata.piece_hashes.clone();
+                                    task.torrent.metadata.files =
+                                        metadata.files.clone();
+                                    task.torrent.metadata.is_single_file =
+                                        metadata.is_single_file;
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            tracing::warn!(
+                                "Download engine: no DB record for {} — cannot load metadata",
+                                hash,
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "Download engine: failed to reload metadata for {}: {:#}",
+                                hash, e,
+                            );
+                        }
+                    }
+                }
+
+                if metadata.piece_hashes.is_empty() && metadata.num_pieces > 0 {
+                    // Persistent metadata is missing piece hashes despite
+                    // num_pieces claiming there are pieces.  Without the
+                    // hashes we can neither verify existing data nor
+                    // request new blocks — re-download must start from
+                    // the original .torrent (or magnet).  Move the task
+                    // to Error so the user sees it, persist the state,
+                    // and stop retrying on every tick (used to spam the
+                    // log every 3 s).
+                    tracing::warn!(
+                        "Download engine: moving {} ({}) to Error — piece hashes missing from DB; re-add the torrent to recover",
+                        snap.metadata.name, hash,
+                    );
+                    let arc = self.download_manager.tasks_arc();
+                    let mut tasks = arc.write().await;
+                    if let Some(task) = tasks.get_mut(hash) {
+                        task.state = DownloadState::Error;
+                        task.torrent.set_error(
+                            "Piece hashes missing from database — re-add the .torrent file to recover",
+                        );
+                    }
+                    continue;
+                }
 
                 tracing::info!(
                     "Download engine: starting session for {} ({})",
@@ -194,7 +480,7 @@ impl DownloadEngine {
                 let session = Arc::new(TorrentSession::new(
                     hash.clone(),
                     info_hash_bytes,
-                    snap.metadata.clone(),
+                    metadata.clone(),
                     snap.save_path.clone(),
                     snap.trackers.clone(),
                     self.peer_id,
@@ -205,10 +491,9 @@ impl DownloadEngine {
                     enable_pex,
                 ));
 
-                // If there's existing progress, verify pieces first.
                 let s = session.clone();
                 let has_progress = snap.downloaded > 0;
-                let meta = snap.metadata.clone();
+                let meta = metadata;
                 let sp = snap.save_path.clone();
                 tokio::spawn(async move {
                     if has_progress {
@@ -219,6 +504,7 @@ impl DownloadEngine {
 
                 active_sessions.insert(hash.clone(), session);
                 last_bytes.insert(hash.clone(), (snap.downloaded, Instant::now()));
+                new_sessions_this_tick += 1;
             }
 
             // 3. Stop sessions for torrents no longer downloading.
@@ -254,6 +540,7 @@ impl DownloadEngine {
                         verified_bytes: tracker.verified_bytes,
                         progress: tracker.progress(),
                         is_complete: tracker.is_complete(),
+                        selected_bytes: tracker.selected_bytes,
                     }
                 };
                 let pc = session.peer_count.load(Ordering::Relaxed);
@@ -262,7 +549,7 @@ impl DownloadEngine {
             }
 
             // 5. Sync progress to the download manager (brief write lock).
-            let mut completed_hashes: Vec<String> = Vec::new();
+            let mut completed_hashes: Vec<(String, u64)> = Vec::new();
             {
                 let arc = self.download_manager.tasks_arc();
                 let mut tasks = arc.write().await;
@@ -309,19 +596,19 @@ impl DownloadEngine {
                         });
 
                         if ss.is_complete {
-                            completed_hashes.push(hash.clone());
+                            completed_hashes.push((hash.clone(), ss.selected_bytes));
                         }
                     }
                 }
             }
 
             // 6. Handle completed downloads.
-            for hash in completed_hashes {
+            for (hash, selected_bytes) in completed_hashes {
                 if let Some(session) = active_sessions.remove(&hash) {
                     session.stop();
                 }
                 last_bytes.remove(&hash);
-                self.handle_completion(&hash).await;
+                self.handle_completion(&hash, selected_bytes).await;
             }
 
             // 7. Sync seeding stats back to the download manager so the UI shows them.
@@ -370,20 +657,27 @@ impl DownloadEngine {
     }
 
     /// Transition a completed download to Seeding.
-    async fn handle_completion(&self, info_hash: &str) {
+    async fn handle_completion(&self, info_hash: &str, selected_bytes: u64) {
         // Phase 1 — update task state (brief write lock).
         let seed_entry = {
             let arc = self.download_manager.tasks_arc();
             let mut tasks = arc.write().await;
             if let Some(task) = tasks.get_mut(info_hash) {
-                task.torrent.mark_completed();
+                task.torrent.mark_completed_selective(selected_bytes);
                 task.torrent.status = TorrentStatus::Seeding;
                 task.state = DownloadState::Seeding;
                 task.torrent.download_speed = 0;
                 task.torrent.upload_speed = 0;
                 task.download_speed = 0;
                 DownloadManager::maybe_move_completed(task);
-                Self::create_seed_entry(task)
+                let entry = Self::create_seed_entry(task);
+                // Free heavy metadata now that downloading is done —
+                // piece_hashes and files aren't needed for the task's
+                // in-memory representation while seeding.
+                task.torrent.metadata.piece_hashes =
+                    std::sync::Arc::new(Vec::new());
+                task.torrent.metadata.files = Vec::new();
+                entry
             } else {
                 None
             }
@@ -427,6 +721,305 @@ impl DownloadEngine {
             uploaded: Arc::new(RwLock::new(task.torrent.uploaded)),
             peer_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+//  Metadata Fetcher  (BEP 9 — magnet link metadata exchange)
+// ═══════════════════════════════════════════════════════════════════
+
+/// Fetches torrent metadata from peers for magnet links using BEP 9.
+///
+/// Connects to peers discovered via trackers and DHT, performs the
+/// BEP 10 extension handshake, then requests all metadata pieces
+/// via the `ut_metadata` extension.
+struct MetadataFetcher {
+    info_hash: String,
+    info_hash_bytes: [u8; 20],
+    trackers: Vec<String>,
+    peer_id: [u8; 20],
+    listen_port: u16,
+    http_client: reqwest::Client,
+    dht: Option<Arc<DhtNode>>,
+    running: Arc<AtomicBool>,
+    known_peers: Arc<StdMutex<HashSet<SocketAddr>>>,
+}
+
+impl MetadataFetcher {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        info_hash: String,
+        info_hash_bytes: [u8; 20],
+        trackers: Vec<String>,
+        peer_id: [u8; 20],
+        listen_port: u16,
+        http_client: reqwest::Client,
+        dht: Option<Arc<DhtNode>>,
+    ) -> Self {
+        Self {
+            info_hash,
+            info_hash_bytes,
+            trackers,
+            peer_id,
+            listen_port,
+            http_client,
+            dht,
+            running: Arc::new(AtomicBool::new(true)),
+            known_peers: Arc::new(StdMutex::new(HashSet::new())),
+        }
+    }
+
+    fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+
+    /// Attempt to fetch the metadata. Returns the parsed `TorrentMetadata`
+    /// on success, or `None` if the fetcher was stopped or no peer
+    /// provided valid metadata within the timeout.
+    async fn fetch(&self) -> Option<TorrentMetadata> {
+        // Discover peers from trackers and DHT concurrently.
+        let tracker_handle = {
+            let info_hash = self.info_hash.clone();
+            let trackers = self.trackers.clone();
+            let peer_id = self.peer_id;
+            let listen_port = self.listen_port;
+            let http_client = self.http_client.clone();
+            let known_peers = self.known_peers.clone();
+            let running = self.running.clone();
+            tokio::spawn(async move {
+                let mut client = TrackerClient::with_client(
+                    info_hash, trackers, Some(http_client),
+                );
+                client.set_peer_id(peer_id);
+                client.set_port(listen_port);
+                client.set_stats(0, 0, u64::MAX);
+
+                for attempt in 0..3 {
+                    if !running.load(Ordering::Relaxed) { break; }
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    match client.announce(AnnounceEvent::Started).await {
+                        Ok(resp) => {
+                            let mut kp = known_peers.lock().unwrap();
+                            for peer in resp.peers {
+                                kp.insert(peer);
+                            }
+                            if !kp.is_empty() { break; }
+                        }
+                        Err(e) => {
+                            tracing::debug!("Metadata fetch tracker error: {:#}", e);
+                        }
+                    }
+                }
+            })
+        };
+
+        let dht_handle = if let Some(ref dht) = self.dht {
+            let dht = dht.clone();
+            let info_hash_bytes = self.info_hash_bytes;
+            let known_peers = self.known_peers.clone();
+            Some(tokio::spawn(async move {
+                let peers = dht.get_peers_async(info_hash_bytes, Duration::from_secs(15)).await;
+                let mut kp = known_peers.lock().unwrap();
+                for peer in peers {
+                    kp.insert(peer);
+                }
+            }))
+        } else {
+            None
+        };
+
+        // Wait for peer discovery (with timeout).
+        let _ = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if !self.running.load(Ordering::Relaxed) { break; }
+                let count = self.known_peers.lock().unwrap().len();
+                if count > 0 { break; }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }).await;
+
+        if !self.running.load(Ordering::Relaxed) {
+            return None;
+        }
+
+        let peers: Vec<SocketAddr> = {
+            let kp = self.known_peers.lock().unwrap();
+            kp.iter().copied().take(30).collect()
+        };
+
+        if peers.is_empty() {
+            tracing::warn!(
+                "No peers found for metadata fetch of {}",
+                self.info_hash,
+            );
+            return None;
+        }
+
+        tracing::info!(
+            "Fetching metadata for {} from {} peer(s)",
+            self.info_hash,
+            peers.len(),
+        );
+
+        // Try peers one at a time until we get valid metadata.
+        for addr in &peers {
+            if !self.running.load(Ordering::Relaxed) {
+                return None;
+            }
+            match self.try_fetch_from_peer(*addr).await {
+                Ok(meta) => {
+                    tracker_handle.abort();
+                    if let Some(h) = dht_handle { h.abort(); }
+                    return Some(meta);
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        "Metadata fetch from {} failed for {}: {:#}",
+                        addr, self.info_hash, e,
+                    );
+                }
+            }
+        }
+
+        tracing::warn!(
+            "Failed to fetch metadata from any peer for {}",
+            self.info_hash,
+        );
+        None
+    }
+
+    async fn try_fetch_from_peer(&self, addr: SocketAddr) -> Result<TorrentMetadata> {
+        let mut stream = tokio::time::timeout(
+            PEER_CONNECT_TIMEOUT,
+            TcpStream::connect(addr),
+        ).await
+        .context("Connection timeout")?
+        .context("Connect failed")?;
+        stream.set_nodelay(true)?;
+
+        // BT handshake.
+        let our_hs = Handshake::new(self.info_hash_bytes, self.peer_id);
+        stream.write_all(&our_hs.serialize()).await?;
+        stream.flush().await?;
+
+        let mut hs_buf = [0u8; 68];
+        tokio::time::timeout(PEER_CONNECT_TIMEOUT, stream.read_exact(&mut hs_buf))
+            .await
+            .context("Handshake timeout")?
+            .context("Read handshake")?;
+
+        let peer_hs = Handshake::deserialize(&hs_buf)?;
+        if peer_hs.info_hash != self.info_hash_bytes {
+            anyhow::bail!("Info hash mismatch");
+        }
+        if !peer_hs.supports_extensions() {
+            anyhow::bail!("Peer does not support BEP 10 extensions");
+        }
+
+        // Send our extension handshake.
+        let ext_payload = build_extension_handshake(None, false);
+        send_msg_raw(&mut stream, &Message::Extended {
+            id: 0,
+            data: ext_payload,
+        }).await?;
+
+        let mut buf_stream = BufReader::new(stream);
+
+        // Read messages until we get the extension handshake from peer.
+        let (peer_ut_metadata_id, metadata_size) = tokio::time::timeout(
+            Duration::from_secs(30),
+            self.wait_for_ext_handshake(&mut buf_stream),
+        ).await
+        .context("Timeout waiting for extension handshake")?
+        .context("Extension handshake")?;
+
+        let num_pieces = metadata_size.div_ceil(METADATA_PIECE_SIZE);
+        let mut metadata_buf = vec![0u8; metadata_size];
+        let mut have_pieces = vec![false; num_pieces];
+
+        // Request all metadata pieces.
+        for piece in 0..num_pieces {
+            let req = build_metadata_request(piece);
+            send_msg(
+                &mut buf_stream,
+                &Message::Extended {
+                    id: peer_ut_metadata_id,
+                    data: req,
+                },
+            ).await?;
+        }
+
+        // Receive metadata pieces.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while have_pieces.iter().any(|&h| !h) {
+            if tokio::time::Instant::now() > deadline {
+                anyhow::bail!("Timeout collecting metadata pieces");
+            }
+            if !self.running.load(Ordering::Relaxed) {
+                anyhow::bail!("Stopped");
+            }
+
+            let msg = tokio::time::timeout(Duration::from_secs(30), recv_msg(&mut buf_stream))
+                .await
+                .context("Recv timeout")?
+                .context("Recv message")?;
+
+            match msg {
+                Message::Extended { id, data } if id == UT_METADATA_ID => {
+                    let (msg_type, piece, _total, payload) =
+                        parse_metadata_message(&data)?;
+                    match msg_type {
+                        METADATA_DATA => {
+                            if piece >= num_pieces {
+                                continue;
+                            }
+                            let offset = piece * METADATA_PIECE_SIZE;
+                            let end = (offset + payload.len()).min(metadata_size);
+                            let copy_len = end - offset;
+                            metadata_buf[offset..offset + copy_len]
+                                .copy_from_slice(&payload[..copy_len]);
+                            have_pieces[piece] = true;
+                        }
+                        METADATA_REJECT => {
+                            anyhow::bail!("Peer rejected metadata request for piece {}", piece);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {
+                    // Ignore non-metadata messages during fetch.
+                }
+            }
+        }
+
+        // Validate and parse the info dict.
+        TorrentParser::parse_info_dict(&metadata_buf, &self.info_hash)
+    }
+
+    /// Wait for the peer's extension handshake and extract ut_metadata
+    /// ID and metadata_size.
+    async fn wait_for_ext_handshake(
+        &self,
+        stream: &mut BufReader<TcpStream>,
+    ) -> Result<(u8, usize)> {
+        for _ in 0..50 {
+            let msg = recv_msg(stream).await?;
+            if let Message::Extended { id: 0, data } = msg {
+                let hs = parse_extension_handshake(&data)?;
+                let ut_meta_id = hs.m.get("ut_metadata")
+                    .copied()
+                    .context("Peer does not support ut_metadata")?;
+                let meta_size = hs.metadata_size
+                    .context("Peer did not provide metadata_size")?;
+                if meta_size == 0 || meta_size > 10 * 1024 * 1024 {
+                    anyhow::bail!("Invalid metadata_size: {}", meta_size);
+                }
+                return Ok((ut_meta_id, meta_size));
+            }
+        }
+        anyhow::bail!("Never received extension handshake")
     }
 }
 
@@ -517,65 +1110,76 @@ impl TorrentSession {
     }
 
     /// Hash-verify pieces already on disk (for resumed downloads).
+    ///
+    /// Processes pieces in small batches to avoid spawning thousands of
+    /// tasks upfront (each would capture cloned metadata and a future
+    /// state, consuming megabytes per session with 100+ sessions).
     async fn initial_verify(&self, metadata: &TorrentMetadata, save_path: &Path) {
         tracing::info!(
             "Verifying existing pieces for {} …",
             self.metadata.name
         );
 
-        let concurrency = 16usize;
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
         let verified_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut handles = Vec::with_capacity(metadata.num_pieces);
 
-        for piece_idx in 0..metadata.num_pieces {
+        let files = Arc::new(metadata.files.clone());
+        let name = Arc::new(metadata.name.clone());
+        let save_path = Arc::new(save_path.to_path_buf());
+
+        const BATCH: usize = 64;
+        for chunk_start in (0..metadata.num_pieces).step_by(BATCH) {
             if !self.running.load(Ordering::Relaxed) {
                 break;
             }
-            let sem = semaphore.clone();
-            let piece_tracker = self.piece_tracker.clone();
-            let running = self.running.clone();
-            let verified_cnt = verified_count.clone();
 
-            let piece_length = metadata.piece_length;
-            let total_size = metadata.total_size;
-            let num_pieces = metadata.num_pieces;
-            let files = metadata.files.clone();
-            let name = metadata.name.clone();
-            let is_single = metadata.is_single_file;
-            let save_path = save_path.to_path_buf();
-            let expected_hash = metadata.piece_hashes.get(piece_idx).copied();
+            let chunk_end = (chunk_start + BATCH).min(metadata.num_pieces);
+            let mut handles = Vec::with_capacity(chunk_end - chunk_start);
 
-            handles.push(tokio::spawn(async move {
-                let _permit = sem.acquire().await.unwrap();
-                if !running.load(Ordering::Relaxed) {
-                    return;
-                }
+            for piece_idx in chunk_start..chunk_end {
+                let piece_tracker = self.piece_tracker.clone();
+                let running = self.running.clone();
+                let verified_cnt = verified_count.clone();
+                let files = files.clone();
+                let name = name.clone();
+                let save_path = save_path.clone();
 
-                let expected = match expected_hash {
-                    Some(h) => h,
-                    None => return,
-                };
+                let piece_length = metadata.piece_length;
+                let total_size = metadata.total_size;
+                let num_pieces = metadata.num_pieces;
+                let is_single = metadata.is_single_file;
+                let expected_hash = metadata.piece_hashes.get(piece_idx).copied();
 
-                let data = match read_piece_from_disk_inner(
-                    piece_idx, piece_length, total_size, num_pieces,
-                    &files, &name, is_single, &save_path,
-                ).await {
-                    Ok(d) => d,
-                    Err(_) => return,
-                };
+                handles.push(tokio::spawn(async move {
+                    if !running.load(Ordering::Relaxed) {
+                        return;
+                    }
 
-                let hash: [u8; 20] = Sha1::digest(&data).into();
-                if hash == expected {
-                    let mut tracker = piece_tracker.lock().unwrap();
-                    tracker.mark_verified(piece_idx);
-                    verified_cnt.fetch_add(1, Ordering::Relaxed);
-                }
-            }));
-        }
+                    let expected = match expected_hash {
+                        Some(h) => h,
+                        None => return,
+                    };
 
-        for h in handles {
-            let _ = h.await;
+                    let data = match read_piece_from_disk_inner(
+                        piece_idx, piece_length, total_size, num_pieces,
+                        &files, &name, is_single, &save_path,
+                    ).await {
+                        Ok(d) => d,
+                        Err(_) => return,
+                    };
+
+                    let hash: [u8; 20] = Sha1::digest(&data).into();
+                    if hash == expected {
+                        let mut tracker = piece_tracker.lock().unwrap();
+                        tracker.mark_verified(piece_idx);
+                        verified_cnt.fetch_add(1, Ordering::Relaxed);
+                    }
+                }));
+            }
+
+            for h in handles {
+                let _ = h.await;
+            }
+            tokio::task::yield_now().await;
         }
 
         let verified = verified_count.load(Ordering::Relaxed);
@@ -830,8 +1434,9 @@ impl TorrentSession {
         let pending: Arc<StdMutex<Vec<BlockRequest>>> = Arc::new(StdMutex::new(Vec::new()));
         let mut last_keepalive = tokio::time::Instant::now();
 
-        // BEP 10 / PeX per-peer state
+        // BEP 10 / PeX / BEP 9 per-peer state
         let mut peer_pex_id: Option<u8> = None;
+        let mut peer_ut_metadata_id: Option<u8> = None;
         let mut pex_peers_sent: HashSet<SocketAddr> = HashSet::new();
         let mut last_pex_send = Instant::now();
 
@@ -1125,12 +1730,38 @@ impl TorrentSession {
                                     addr, id, hs.v,
                                 );
                             }
+                            if let Some(&id) = hs.m.get("ut_metadata") {
+                                peer_ut_metadata_id = Some(id);
+                            }
                         }
                         Err(e) => {
                             tracing::debug!(
                                 "Failed to parse extension handshake from {}: {:#}",
                                 addr, e,
                             );
+                        }
+                    }
+                }
+                Message::Extended { id, data } if id == UT_METADATA_ID => {
+                    // BEP 9: Incoming ut_metadata message (our local ID is 2).
+                    if let Ok((msg_type, piece, _total, _payload)) =
+                        parse_metadata_message(&data)
+                    {
+                        if msg_type == METADATA_REQUEST {
+                            // We could serve metadata here, but for now reject.
+                            let mut reject = Vec::with_capacity(32);
+                            reject.push(b'd');
+                            reject.extend_from_slice(b"8:msg_typei2e");
+                            reject.extend_from_slice(b"5:piecei");
+                            reject.extend_from_slice(piece.to_string().as_bytes());
+                            reject.push(b'e');
+                            reject.push(b'e');
+                            if let Some(peer_id) = peer_ut_metadata_id {
+                                let _ = send_msg(
+                                    stream,
+                                    &Message::Extended { id: peer_id, data: reject },
+                                ).await;
+                            }
                         }
                     }
                 }
@@ -1246,7 +1877,7 @@ struct PieceTracker {
     num_pieces: usize,
     piece_length: u64,
     total_size: u64,
-    piece_hashes: Vec<[u8; 20]>,
+    piece_hashes: Arc<Vec<[u8; 20]>>,
 
     states: Vec<PieceDlState>,
     active_pieces: HashMap<usize, ActivePiece>,
@@ -1254,11 +1885,22 @@ struct PieceTracker {
 
     verified_count: usize,
     verified_bytes: u64,
+
+    /// Whether each piece is needed (any overlapping file has priority != Skip).
+    selected: Vec<bool>,
+    /// Number of selected pieces.
+    selected_count: usize,
+    /// Total bytes across all selected pieces.
+    selected_bytes: u64,
+    /// Verified pieces that are also selected.
+    verified_selected: usize,
+    /// Verified bytes among selected pieces.
+    verified_selected_bytes: u64,
 }
 
 impl PieceTracker {
     fn new(metadata: &TorrentMetadata) -> Self {
-        Self {
+        let mut tracker = Self {
             num_pieces: metadata.num_pieces,
             piece_length: metadata.piece_length,
             total_size: metadata.total_size,
@@ -1268,6 +1910,49 @@ impl PieceTracker {
             availability: vec![0; metadata.num_pieces],
             verified_count: 0,
             verified_bytes: 0,
+            selected: vec![true; metadata.num_pieces],
+            selected_count: metadata.num_pieces,
+            selected_bytes: metadata.total_size,
+            verified_selected: 0,
+            verified_selected_bytes: 0,
+        };
+        tracker.compute_selection(&metadata.files);
+        tracker
+    }
+
+    /// Recompute which pieces are selected based on file priorities.
+    ///
+    /// A piece is selected if ANY file overlapping it has priority != Skip.
+    /// When no files have Skip priority, all pieces are selected (the common case).
+    fn compute_selection(&mut self, files: &[crate::torrent::FileInfo]) {
+        // If there are no files (magnet-only), select everything.
+        if files.is_empty() {
+            self.selected = vec![true; self.num_pieces];
+        } else {
+            self.selected = vec![false; self.num_pieces];
+            for file in files {
+                if file.priority != FilePriority::Skip {
+                    for idx in file.start_piece..=file.end_piece.min(self.num_pieces.saturating_sub(1)) {
+                        self.selected[idx] = true;
+                    }
+                }
+            }
+        }
+
+        self.selected_count = 0;
+        self.selected_bytes = 0;
+        self.verified_selected = 0;
+        self.verified_selected_bytes = 0;
+
+        for idx in 0..self.num_pieces {
+            if self.selected[idx] {
+                self.selected_count += 1;
+                self.selected_bytes += self.actual_piece_length(idx);
+                if self.states[idx] == PieceDlState::Verified {
+                    self.verified_selected += 1;
+                    self.verified_selected_bytes += self.actual_piece_length(idx);
+                }
+            }
         }
     }
 
@@ -1290,6 +1975,10 @@ impl PieceTracker {
             self.states[idx] = PieceDlState::Verified;
             self.verified_count += 1;
             self.verified_bytes += self.actual_piece_length(idx);
+            if self.selected[idx] {
+                self.verified_selected += 1;
+                self.verified_selected_bytes += self.actual_piece_length(idx);
+            }
         }
     }
 
@@ -1308,9 +1997,9 @@ impl PieceTracker {
         }
     }
 
-    /// Returns `true` if the peer has at least one piece we still need.
+    /// Returns `true` if the peer has at least one selected piece we still need.
     fn peer_has_needed_pieces(&self, peer_has: impl Fn(usize) -> bool) -> bool {
-        (0..self.num_pieces).any(|i| self.states[i] != PieceDlState::Verified && peer_has(i))
+        (0..self.num_pieces).any(|i| self.selected[i] && self.states[i] != PieceDlState::Verified && peer_has(i))
     }
 
     /// Build our bitfield (for sending to peers).
@@ -1333,7 +2022,7 @@ impl PieceTracker {
         // 1. Blocks from in-progress pieces.
         let active_indices: Vec<usize> = self.active_pieces.keys().copied().collect();
         for idx in active_indices {
-            if !peer_has(idx) {
+            if !self.selected[idx] || !peer_has(idx) {
                 continue;
             }
             if let Some(ap) = self.active_pieces.get(&idx) {
@@ -1358,7 +2047,7 @@ impl PieceTracker {
 
         // 2. Pick a new missing piece — rarest first (O(n) scan, no sort).
         let idx = (0..self.num_pieces)
-            .filter(|&i| self.states[i] == PieceDlState::Missing && peer_has(i))
+            .filter(|&i| self.selected[i] && self.states[i] == PieceDlState::Missing && peer_has(i))
             .min_by_key(|&i| self.availability[i])?;
         let pl = self.actual_piece_length(idx);
         let num_blocks = pl.div_ceil(BLOCK_SIZE as u64) as usize;
@@ -1425,6 +2114,10 @@ impl PieceTracker {
             self.active_pieces.remove(&piece_idx);
             self.verified_count += 1;
             self.verified_bytes += self.actual_piece_length(piece_idx);
+            if self.selected[piece_idx] {
+                self.verified_selected += 1;
+                self.verified_selected_bytes += self.actual_piece_length(piece_idx);
+            }
             true
         } else {
             self.states[piece_idx] = PieceDlState::Missing;
@@ -1434,14 +2127,14 @@ impl PieceTracker {
     }
 
     fn is_complete(&self) -> bool {
-        self.num_pieces > 0 && self.verified_count == self.num_pieces
+        self.selected_count > 0 && self.verified_selected == self.selected_count
     }
 
     fn progress(&self) -> f64 {
-        if self.num_pieces == 0 {
+        if self.selected_count == 0 {
             return 0.0;
         }
-        self.verified_count as f64 / self.num_pieces as f64
+        self.verified_selected as f64 / self.selected_count as f64
     }
 }
 
@@ -1514,7 +2207,15 @@ async fn recv_msg(stream: &mut BufReader<TcpStream>) -> Result<Message> {
     }
 
     let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf).await?;
+    // A peer that sent a valid 4-byte length prefix can still stall
+    // before delivering the body, leaving our task blocked in
+    // read_exact forever and the socket wedged in CLOSE_WAIT with
+    // kernel bytes never drained.  Apply the same timeout we use for
+    // the length prefix.
+    tokio::time::timeout(PEER_MSG_TIMEOUT, stream.read_exact(&mut buf))
+        .await
+        .context("Read timeout (body)")?
+        .context("Read message body")?;
     Message::deserialize(&buf)
 }
 

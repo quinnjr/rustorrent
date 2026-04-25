@@ -125,7 +125,11 @@ impl Piece {
     }
 }
 
-/// Manages pieces for a torrent
+/// Manages pieces for a torrent.
+///
+/// For completed/seeding torrents, only stores counts (no per-piece `Piece`
+/// structs) to avoid allocating megabytes of memory for thousands of idle
+/// torrents.
 #[derive(Debug)]
 pub struct PieceManager {
     pub pieces: Vec<Piece>,
@@ -134,12 +138,13 @@ pub struct PieceManager {
 }
 
 impl PieceManager {
-    /// Create from torrent metadata
-    pub fn new(piece_length: u64, total_size: u64, piece_hashes: Vec<[u8; 20]>) -> Self {
+    /// Create from torrent metadata.  Allocates per-piece tracking data;
+    /// prefer [`PieceManager::completed`] for torrents already at 100%.
+    pub fn new(piece_length: u64, total_size: u64, piece_hashes: &[[u8; 20]]) -> Self {
         let total_pieces = piece_hashes.len();
         let mut pieces = Vec::with_capacity(total_pieces);
         
-        for (i, hash) in piece_hashes.into_iter().enumerate() {
+        for (i, &hash) in piece_hashes.iter().enumerate() {
             let is_last = i == total_pieces - 1;
             let length = if is_last {
                 let remainder = total_size % piece_length;
@@ -155,6 +160,16 @@ impl PieceManager {
             pieces,
             total_pieces,
             verified_pieces: 0,
+        }
+    }
+
+    /// Lightweight constructor for torrents that are already complete.
+    /// No per-piece allocations.
+    pub fn completed(num_pieces: usize) -> Self {
+        Self {
+            pieces: Vec::new(),
+            total_pieces: num_pieces,
+            verified_pieces: num_pieces,
         }
     }
     

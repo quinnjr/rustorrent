@@ -906,7 +906,7 @@ mod tests {
                 "bind_address": "0.0.0.0",
                 "web_port": 8080,
                 "download": {
-                    "max_downloads": 5,
+                    "max_downloads": 100,
                     "max_peers_per_torrent": 50,
                     "max_total_connections": 200,
                     "download_limit": 0,
@@ -974,7 +974,7 @@ mod tests {
                 "bind_address": "0.0.0.0",
                 "web_port": 8080,
                 "download": {
-                    "max_downloads": 5,
+                    "max_downloads": 100,
                     "max_peers_per_torrent": 50,
                     "max_total_connections": 200,
                     "download_limit": 0,

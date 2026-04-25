@@ -1,0 +1,26 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(ssh nas:*)",
+      "Bash(ssh:*)",
+      "Bash(adb devices:*)",
+      "Bash(python3:*)",
+      "Bash(scp:*)",
+      "Bash(cargo check:*)",
+      "Bash(git:*)",
+      "Bash(cargo test:*)",
+      "Bash(rustfmt:*)",
+      "Bash(cargo build:*)",
+      "Bash(cargo clippy:*)",
+      "Bash(pnpm build:*)",
+      "Bash(tar czf:*)",
+      "Bash(grep:*)",
+      "Bash(rsync:*)",
+      "Bash(curl:*)",
+      "Bash(wc:*)",
+      "Bash(pnpm check:*)",
+      "Bash(ls:*)",
+      "WebFetch(domain:nyaa.si)"
+    ]
+  }
+}

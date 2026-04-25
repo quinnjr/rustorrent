@@ -205,7 +205,7 @@ pub async fn require_auth(
     let path = req.uri().path();
 
     // Always allow login endpoints.
-    if path == "/login" || path == "/api/login" {
+    if path == "/login" || path == "/api/login" || path.starts_with("/assets/") {
         return next.run(req).await;
     }
 

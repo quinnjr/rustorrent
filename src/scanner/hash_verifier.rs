@@ -1,6 +1,7 @@
 //! Piece hash verification for torrents
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use anyhow::{Result, Context};
@@ -24,7 +25,7 @@ pub enum PieceVerification {
 /// Hash verifier for torrent pieces
 pub struct HashVerifier {
     piece_length: u64,
-    piece_hashes: Vec<[u8; 20]>,
+    piece_hashes: Arc<Vec<[u8; 20]>>,
     files: Vec<FileInfo>,
     base_path: PathBuf,
     torrent_name: String,
@@ -235,7 +236,7 @@ mod tests {
             total_size,
             piece_length,
             num_pieces,
-            piece_hashes,
+            piece_hashes: Arc::new(piece_hashes),
             files: vec![FileInfo {
                 path: PathBuf::from("testfile.dat"),
                 size: total_size,
@@ -331,7 +332,7 @@ mod tests {
                 total_size: piece_length,
                 piece_length,
                 num_pieces: 1,
-                piece_hashes: vec![expected_hash],
+                piece_hashes: Arc::new(vec![expected_hash]),
                 files: vec![FileInfo {
                     path: PathBuf::from("testfile.dat"),
                     size: piece_length,
@@ -372,7 +373,7 @@ mod tests {
                 total_size: piece_length,
                 piece_length,
                 num_pieces: 1,
-                piece_hashes: vec![[0u8; 20]],
+                piece_hashes: Arc::new(vec![[0u8; 20]]),
                 files: vec![FileInfo {
                     path: PathBuf::from("testfile.dat"),
                     size: piece_length,
@@ -404,7 +405,7 @@ mod tests {
                 total_size: 0,
                 piece_length: 16384,
                 num_pieces: 0,
-                piece_hashes: vec![],
+                piece_hashes: Arc::new(vec![]),
                 files: vec![],
                 is_single_file: true,
                 announce: None,
@@ -617,7 +618,7 @@ mod tests {
                 total_size: 0,
                 piece_length: 16384,
                 num_pieces: 0,
-                piece_hashes: vec![],
+                piece_hashes: Arc::new(vec![]),
                 files: vec![],
                 is_single_file: true,
                 announce: None,
