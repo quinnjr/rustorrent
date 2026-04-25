@@ -323,25 +323,23 @@ impl DownloadEngine {
             }
 
             // 1. Snapshot downloading tasks (brief read lock).
+            //    Also collect any tasks whose metadata was never populated
+            //    (num_pieces == 0) — they cannot be downloaded without
+            //    the original .torrent file and need to be surfaced as
+            //    Error rather than silently looping forever.
+            let mut missing_metadata: Vec<(String, String)> = Vec::new();
             let downloading: HashMap<String, DownloadSnapshot> = {
                 let arc = self.download_manager.tasks_arc();
                 let tasks = arc.read().await;
                 tasks
                     .iter()
                     .filter(|(_, t)| t.state == DownloadState::Downloading)
-                    .filter(|(_, t)| {
+                    .filter_map(|(h, t)| {
                         if t.torrent.metadata.num_pieces == 0 {
-                            tracing::warn!(
-                                "Skipping {} ({}): no piece metadata available",
-                                t.torrent.name, t.torrent.info_hash,
-                            );
-                            false
-                        } else {
-                            true
+                            missing_metadata.push((h.clone(), t.torrent.name.clone()));
+                            return None;
                         }
-                    })
-                    .map(|(h, t)| {
-                        (
+                        Some((
                             h.clone(),
                             DownloadSnapshot {
                                 info_hash: h.clone(),
@@ -350,10 +348,27 @@ impl DownloadEngine {
                                 trackers: t.torrent.trackers.clone(),
                                 downloaded: t.torrent.downloaded,
                             },
-                        )
+                        ))
                     })
                     .collect()
             };
+
+            if !missing_metadata.is_empty() {
+                let arc = self.download_manager.tasks_arc();
+                let mut tasks = arc.write().await;
+                for (hash, name) in &missing_metadata {
+                    if let Some(task) = tasks.get_mut(hash) {
+                        tracing::warn!(
+                            "Download engine: moving {} ({}) to Error — no piece metadata available",
+                            name, hash,
+                        );
+                        task.state = DownloadState::Error;
+                        task.torrent.set_error(
+                            "No piece metadata — re-add the .torrent file or magnet link to recover",
+                        );
+                    }
+                }
+            }
 
             let downloading_hashes: HashSet<&String> = downloading.keys().collect();
 
@@ -429,10 +444,26 @@ impl DownloadEngine {
                 }
 
                 if metadata.piece_hashes.is_empty() && metadata.num_pieces > 0 {
+                    // Persistent metadata is missing piece hashes despite
+                    // num_pieces claiming there are pieces.  Without the
+                    // hashes we can neither verify existing data nor
+                    // request new blocks — re-download must start from
+                    // the original .torrent (or magnet).  Move the task
+                    // to Error so the user sees it, persist the state,
+                    // and stop retrying on every tick (used to spam the
+                    // log every 3 s).
                     tracing::warn!(
-                        "Download engine: skipping {} ({}) — piece hashes unavailable",
+                        "Download engine: moving {} ({}) to Error — piece hashes missing from DB; re-add the torrent to recover",
                         snap.metadata.name, hash,
                     );
+                    let arc = self.download_manager.tasks_arc();
+                    let mut tasks = arc.write().await;
+                    if let Some(task) = tasks.get_mut(hash) {
+                        task.state = DownloadState::Error;
+                        task.torrent.set_error(
+                            "Piece hashes missing from database — re-add the .torrent file to recover",
+                        );
+                    }
                     continue;
                 }
 
