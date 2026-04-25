@@ -65,7 +65,7 @@ hex = "0.4"
 base64 = "0.22"
 
 # JWT authentication
-jsonwebtoken = "10"
+jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 
 # Peer communication
 rand = "0.8"
