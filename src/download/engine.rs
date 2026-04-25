@@ -547,7 +547,16 @@ impl SeedingEngine {
         }
 
         let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf).await?;
+        // Protect the body read with the same 120 s ceiling as the
+        // length prefix — without it, a peer that delivers 4 bytes and
+        // then stalls wedges this task indefinitely.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            stream.read_exact(&mut buf),
+        )
+        .await
+        .context("Read timeout (body)")?
+        .context("Read message body")?;
         let msg = Message::deserialize(&buf)?;
 
         // Log non-trivial messages for diagnostics

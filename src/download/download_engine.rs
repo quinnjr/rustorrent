@@ -2207,7 +2207,15 @@ async fn recv_msg(stream: &mut BufReader<TcpStream>) -> Result<Message> {
     }
 
     let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf).await?;
+    // A peer that sent a valid 4-byte length prefix can still stall
+    // before delivering the body, leaving our task blocked in
+    // read_exact forever and the socket wedged in CLOSE_WAIT with
+    // kernel bytes never drained.  Apply the same timeout we use for
+    // the length prefix.
+    tokio::time::timeout(PEER_MSG_TIMEOUT, stream.read_exact(&mut buf))
+        .await
+        .context("Read timeout (body)")?
+        .context("Read message body")?;
     Message::deserialize(&buf)
 }
 
