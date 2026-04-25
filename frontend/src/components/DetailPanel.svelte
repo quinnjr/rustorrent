@@ -181,6 +181,13 @@
               {torrent.tags?.length ? torrent.tags.join(", ") : "—"}
             </div>
 
+            {#if torrent.status === "Error" && torrent.error_message}
+              <div class="col-span-3 mt-2 rounded border border-red-900/60 bg-red-950/40 px-3 py-2 text-[11px] text-red-200">
+                <div class="font-medium text-red-300 mb-0.5">Error</div>
+                <div class="break-words">{torrent.error_message}</div>
+              </div>
+            {/if}
+
             <div class="col-span-3 mt-3 flex gap-2">
               <button
                 type="button"

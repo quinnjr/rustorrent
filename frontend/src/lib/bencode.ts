@@ -61,7 +61,13 @@ function findInfoSpan(buf: Uint8Array): [number, number] | null {
 }
 
 async function sha1Hex(data: Uint8Array): Promise<string> {
-  const hashBuf = await crypto.subtle.digest("SHA-1", data);
+  // crypto.subtle.digest requires BufferSource backed by ArrayBuffer,
+  // not the wider ArrayBufferLike (which includes SharedArrayBuffer).
+  // Pass the underlying buffer slice explicitly.
+  const hashBuf = await crypto.subtle.digest(
+    "SHA-1",
+    data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer,
+  );
   return Array.from(new Uint8Array(hashBuf))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
