@@ -1439,6 +1439,48 @@ pub async fn edit_torrent(
     })))
 }
 
+/// Request body for `POST /api/torrents/{hash}/trackers`
+#[derive(Deserialize)]
+pub struct AddTrackersRequest {
+    /// Tracker URLs to merge into the torrent's announce list.
+    pub trackers: Vec<String>,
+}
+
+/// Merge a list of tracker URLs into a torrent's announce list.
+///
+/// Returns `{ added, total }` — the number of newly inserted URLs and
+/// the resulting tracker count. Existing trackers are preserved and
+/// duplicates (by exact-string match) are skipped.
+///
+/// Persists the updated tracker list to redb and re-registers the
+/// seeding entry (if applicable) so the new trackers are announced
+/// to on the next cycle without a restart.
+pub async fn add_torrent_trackers(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+    Json(req): Json<AddTrackersRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let added = state.download_manager
+        .merge_tracker_urls(&hash, &req.trackers)
+        .await
+        .ok_or((StatusCode::NOT_FOUND, "Torrent not found".to_string()))?;
+
+    let total = state.download_manager
+        .get_torrent(&hash).await
+        .map(|t| t.trackers.len())
+        .unwrap_or(0);
+
+    if added > 0 {
+        persist_torrent_state(&state, &hash).await;
+        maybe_register_seeding(&state, &hash).await;
+    }
+
+    Ok(Json(serde_json::json!({
+        "added": added,
+        "total": total,
+    })))
+}
+
 // ── RSS Feed Management ───────────────────────────────────────────
 
 use crate::config::RssFeedConfig;
