@@ -117,18 +117,10 @@ fi
 
 # ── Compare checksums and push only changed files ────────────────────
 
-echo "==> Scanning for changed files"
-CHANGED=()
+echo "==> Collecting local file list"
+LOCAL_FILES=()
 while IFS= read -r -d '' local_file; do
-    rel="${local_file#"$REPO_ROOT/"}"
-
-    local_md5="$(md5_of "$local_file")"
-    # `|| echo ''` keeps the pipe alive when the remote file is missing.
-    remote_md5="$(remote "[ -f \"$REMOTE_DIR/$rel\" ] && md5sum \"$REMOTE_DIR/$rel\" | awk '{print \$1}' || echo ''" 2>/dev/null)"
-
-    if [[ "$local_md5" != "$remote_md5" ]]; then
-        CHANGED+=("$rel")
-    fi
+    LOCAL_FILES+=("$local_file")
 done < <(
     # Build the find command covering the SYNC_INCLUDES whitelist.
     for p in "${SYNC_INCLUDES[@]}"; do
@@ -145,6 +137,43 @@ done < <(
         fi
     done
 )
+
+echo "==> Computing local checksums (${#LOCAL_FILES[@]} files)"
+declare -A LOCAL_MD5
+for local_file in "${LOCAL_FILES[@]}"; do
+    LOCAL_MD5["$local_file"]="$(md5_of "$local_file")"
+done
+
+echo "==> Fetching remote checksums in one round-trip"
+# Build the list of remote paths to md5, then run a single remote md5sum
+# call.  Much faster than one SSH invocation per file.
+REMOTE_PATHS=()
+for local_file in "${LOCAL_FILES[@]}"; do
+    rel="${local_file#"$REPO_ROOT/"}"
+    REMOTE_PATHS+=("$REMOTE_DIR/$rel")
+done
+
+declare -A REMOTE_MD5
+# `md5sum -- file1 file2 ...` handles missing files gracefully if we add
+# 2>/dev/null.  The output format is "<hash>  <path>".
+remote_output="$(remote "md5sum -- $(printf '%q ' "${REMOTE_PATHS[@]}") 2>/dev/null" || true)"
+while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    hash="${line%% *}"
+    # Path starts after the hash and 2 spaces.
+    path="${line#*  }"
+    REMOTE_MD5["$path"]="$hash"
+done <<< "$remote_output"
+
+echo "==> Diffing"
+CHANGED=()
+for local_file in "${LOCAL_FILES[@]}"; do
+    rel="${local_file#"$REPO_ROOT/"}"
+    remote_path="$REMOTE_DIR/$rel"
+    if [[ "${LOCAL_MD5[$local_file]}" != "${REMOTE_MD5[$remote_path]:-}" ]]; then
+        CHANGED+=("$rel")
+    fi
+done
 
 if [[ ${#CHANGED[@]} -eq 0 ]]; then
     echo "==> No file changes — skipping upload"
