@@ -128,11 +128,15 @@ done < <(
             printf '%s\0' "$REPO_ROOT/$p"
         elif [[ -d "$REPO_ROOT/$p" ]]; then
             # Skip build artefacts inside the included trees.
+            # Anchor the .worktrees exclusion to $REPO_ROOT so it only
+            # filters secondary worktrees nested inside the main
+            # checkout — not the script's own ancestor directories
+            # when deploy is run from inside a worktree.
             find "$REPO_ROOT/$p" -type f \
                 -not -path '*/target/*' \
                 -not -path '*/node_modules/*' \
                 -not -path '*/dist/*' \
-                -not -path '*/.worktrees/*' \
+                -not -path "$REPO_ROOT/.worktrees/*" \
                 -print0
         fi
     done

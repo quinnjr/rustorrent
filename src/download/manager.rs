@@ -1215,6 +1215,51 @@ impl DownloadManager {
         }
     }
 
+    /// Merge a raw list of tracker URLs into an existing torrent.
+    ///
+    /// Returns `Some(added)` with the count of newly inserted tracker
+    /// URLs (de-duplicated against the torrent's existing list), or
+    /// `None` if no torrent with `info_hash` is registered.
+    ///
+    /// Empty / blank URLs in `urls` are silently ignored.
+    pub async fn merge_tracker_urls(
+        &self,
+        info_hash: &str,
+        urls: &[String],
+    ) -> Option<usize> {
+        let mut tasks = self.tasks.write().await;
+        let task = tasks.get_mut(info_hash)?;
+
+        let mut added = 0usize;
+        for url in urls {
+            let url = url.trim();
+            if url.is_empty() || task.torrent.trackers.iter().any(|t| t == url) {
+                continue;
+            }
+            task.torrent.trackers.push(url.to_string());
+            added += 1;
+        }
+
+        if added > 0 {
+            for url in urls {
+                let url = url.trim();
+                if url.is_empty() {
+                    continue;
+                }
+                if task.torrent.metadata.announce.is_none() {
+                    task.torrent.metadata.announce = Some(url.to_string());
+                }
+                let dominated = task.torrent.metadata.announce_list.iter()
+                    .any(|tier| tier.iter().any(|t| t == url));
+                if !dominated {
+                    task.torrent.metadata.announce_list.push(vec![url.to_string()]);
+                }
+            }
+        }
+
+        Some(added)
+    }
+
     /// Enrich metadata for a torrent from a parsed `.torrent` file.
     ///
     /// Returns `true` if the metadata was actually updated (i.e. the
