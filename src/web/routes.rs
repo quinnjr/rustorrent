@@ -898,6 +898,7 @@ async fn persist_torrent_state(state: &AppState, info_hash: &str) {
             trackers: torrent.trackers.clone(),
             status: Some(torrent.status.to_string()),
             progress: Some(torrent.progress),
+            completed_at: torrent.completed_at.map(|dt| dt.timestamp()),
         };
         if let Err(e) = state.db.save_torrent_state(&torrent_state) {
             tracing::warn!("Failed to persist torrent state for {}: {}", info_hash, e);

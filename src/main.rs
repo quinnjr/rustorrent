@@ -157,6 +157,7 @@ async fn main() -> anyhow::Result<()> {
                         trackers: torrent.trackers.clone(),
                         status: Some(torrent.status.to_string()),
                         progress: Some(torrent.progress),
+                        completed_at: torrent.completed_at.map(|dt| dt.timestamp()),
                     };
                     let _ = database.save_torrent_state(&ts);
                 }
@@ -212,6 +213,7 @@ async fn main() -> anyhow::Result<()> {
                                     trackers: t.trackers.clone(),
                                     status: Some(t.status.to_string()),
                                     progress: Some(t.progress),
+                                    completed_at: t.completed_at.map(|dt| dt.timestamp()),
                                 };
                                 let _ = database.save_torrent_state(&ts);
                             }
@@ -445,6 +447,7 @@ async fn main() -> anyhow::Result<()> {
                                 trackers: torrent.trackers.clone(),
                                 status: Some(torrent.status.to_string()),
                                 progress: Some(torrent.progress),
+                                completed_at: torrent.completed_at.map(|dt| dt.timestamp()),
                             };
                             if let Err(e) = db.save_torrent_state(&ts) {
                                 tracing::warn!(
@@ -492,6 +495,7 @@ async fn main() -> anyhow::Result<()> {
                         trackers: torrent.trackers.clone(),
                         status: Some(torrent.status.to_string()),
                         progress: Some(torrent.progress),
+                        completed_at: torrent.completed_at.map(|dt| dt.timestamp()),
                     };
                     let _ = db_ratio.save_torrent_state(&ts);
                 }

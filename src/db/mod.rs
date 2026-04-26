@@ -289,6 +289,8 @@ struct BulkTorrentState {
     pub status: Option<String>,
     #[serde(default)]
     pub progress: Option<f64>,
+    #[serde(default)]
+    pub completed_at: Option<i64>,
 }
 
 impl BulkTorrentState {
@@ -308,6 +310,7 @@ impl BulkTorrentState {
             trackers: self.trackers,
             status: self.status,
             progress: self.progress,
+            completed_at: self.completed_at,
         }
     }
 }
@@ -386,6 +389,7 @@ mod tests {
             trackers: vec![],
             status: None,
             progress: None,
+            completed_at: None,
         };
 
         db.save_torrent_state(&state).unwrap();
@@ -396,6 +400,42 @@ mod tests {
         let loaded = loaded.unwrap();
         assert_eq!(loaded.name, "Test Torrent");
         assert_eq!(loaded.downloaded, 1024);
+    }
+
+    #[test]
+    fn test_torrent_state_preserves_completed_at_across_roundtrip() {
+        // Regression test for the bug where TorrentState had no completed_at
+        // field, causing the field to be reset to Utc::now() on every restart
+        // in restore_torrent (manager.rs).  Both the single-record getter and
+        // the bulk-load path must round-trip the timestamp.
+        let (_dir, db) = create_test_db();
+
+        let state = TorrentState {
+            info_hash: "deadbeef".to_string(),
+            name: "Persisted Seeder".to_string(),
+            save_path: PathBuf::from("/downloads/Movies"),
+            torrent_file: None,
+            added_at: 1_700_000_000,
+            completed: true,
+            downloaded: 4096,
+            uploaded: 2048,
+            category: Some("Movies".to_string()),
+            tags: vec![],
+            metadata: None,
+            trackers: vec![],
+            status: Some("Seeding".to_string()),
+            progress: Some(1.0),
+            completed_at: Some(1_700_500_000),
+        };
+
+        db.save_torrent_state(&state).unwrap();
+
+        let single = db.get_torrent_state("deadbeef").unwrap().unwrap();
+        assert_eq!(single.completed_at, Some(1_700_500_000));
+
+        let bulk = db.load_torrent_states().unwrap();
+        assert_eq!(bulk.len(), 1);
+        assert_eq!(bulk[0].completed_at, Some(1_700_500_000));
     }
 
     #[test]
@@ -418,6 +458,7 @@ mod tests {
                 trackers: vec![],
                 status: None,
                 progress: None,
+                completed_at: None,
             };
             db.save_torrent_state(&state).unwrap();
         }
@@ -445,6 +486,7 @@ mod tests {
             trackers: vec![],
             status: None,
             progress: None,
+            completed_at: None,
         };
 
         db.save_torrent_state(&state).unwrap();
@@ -474,6 +516,7 @@ mod tests {
                 trackers: vec![],
                 status: None,
                 progress: None,
+                completed_at: None,
             })
             .collect();
 

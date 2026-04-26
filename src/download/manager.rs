@@ -458,6 +458,8 @@ impl DownloadManager {
         torrent.uploaded = state.uploaded;
         torrent.added_at = chrono::DateTime::from_timestamp(state.added_at, 0)
             .unwrap_or_else(Utc::now);
+        torrent.completed_at = state.completed_at
+            .and_then(|t| chrono::DateTime::from_timestamp(t, 0));
         torrent.tags = state.tags.clone();
         torrent.trackers = state.trackers.clone();
         torrent.torrent_file = state.torrent_file.clone();
