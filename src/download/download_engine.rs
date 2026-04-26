@@ -244,6 +244,7 @@ impl DownloadEngine {
                                     trackers: task.torrent.trackers.clone(),
                                     status: Some("Queued".to_string()),
                                     progress: Some(0.0),
+                                    completed_at: task.torrent.completed_at.map(|dt| dt.timestamp()),
                                 };
                                 if let Err(e) = db.save_torrent_state(&ts) {
                                     tracing::warn!(

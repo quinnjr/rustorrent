@@ -430,6 +430,11 @@ pub struct TorrentState {
     /// Progress (0.0 - 1.0)
     #[serde(default)]
     pub progress: Option<f64>,
+    /// Unix timestamp of completion. Persisted so it survives a restart;
+    /// without this, `restore_torrent` would re-stamp every recovered
+    /// Seeding torrent with the current time on every boot.
+    #[serde(default)]
+    pub completed_at: Option<i64>,
 }
 
 #[cfg(test)]
@@ -692,6 +697,7 @@ mod tests {
                 trackers: vec![],
                 status: None,
                 progress: None,
+                completed_at: None,
             }
         }
 
@@ -734,6 +740,7 @@ mod tests {
                 trackers: vec![],
                 status: None,
                 progress: None,
+                completed_at: None,
             };
 
             let json = serde_json::to_string(&state).unwrap();
