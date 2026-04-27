@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::config::TorrentState;
+use crate::db::AppDatabase;
 use crate::torrent::{ManagedTorrent, TorrentMetadata, TorrentStatus, FilePriority};
 use crate::torrent::piece::PieceManager;
 use crate::scanner::{FileChecker, ScanOptions, CompletionStatus, HashVerifier};
@@ -1079,13 +1080,65 @@ impl DownloadManager {
         Ok(())
     }
 
-    /// Full SHA1 piece-by-piece hash verification.
+    /// Reload full metadata (`piece_hashes`, `files`) from the database
+    /// when the in-memory copy was stripped during bulk restore.
     ///
-    /// Reads every piece from disk and verifies its SHA1 hash against the
-    /// torrent metadata. If all pieces are valid, transitions the torrent
-    /// to `Seeding` status. Returns the verification result.
+    /// At startup the manager bulk-loads torrent records with
+    /// `piece_hashes`/`files` deliberately stripped to keep memory low.
+    /// Operations that need those fields (verification, piece-tracked
+    /// downloads) must hydrate first or they'll see empty hashes and
+    /// silently skip work.
+    pub async fn hydrate_metadata(
+        &self,
+        db: &AppDatabase,
+        info_hash: &str,
+    ) -> Result<()> {
+        // Fast path: nothing to do.
+        {
+            let tasks = self.tasks.read().await;
+            let task = tasks.get(info_hash)
+                .context("Torrent not found")?;
+            let m = &task.torrent.metadata;
+            if !m.piece_hashes.is_empty() || m.num_pieces == 0 {
+                return Ok(());
+            }
+        }
+
+        let full_state = db.load_torrent_state(info_hash)
+            .with_context(|| format!("Failed to read DB record for {info_hash}"))?
+            .with_context(|| format!("Torrent {info_hash} has no DB record"))?;
+
+        let full_meta = full_state.metadata
+            .with_context(|| format!("DB record for {info_hash} has no metadata"))?;
+
+        if full_meta.piece_hashes.is_empty() {
+            anyhow::bail!(
+                "DB record for {info_hash} is missing piece hashes — re-add the .torrent to recover"
+            );
+        }
+
+        let mut tasks = self.tasks.write().await;
+        if let Some(task) = tasks.get_mut(info_hash) {
+            task.torrent.metadata.piece_hashes = full_meta.piece_hashes;
+            if !full_meta.files.is_empty() {
+                task.torrent.metadata.files = full_meta.files;
+                task.torrent.metadata.is_single_file = full_meta.is_single_file;
+            }
+        }
+        Ok(())
+    }
+
+    /// Full SHA1 piece-by-piece hash verification — read-only.
+    ///
+    /// Reads every piece from disk, computes its SHA1, and compares
+    /// against the expected hash. Returns counts plus the indices of
+    /// pieces that failed verification or could not be read. Does not
+    /// modify any in-memory torrent state and does not persist.
+    ///
+    /// Callers must invoke [`hydrate_metadata`](Self::hydrate_metadata)
+    /// first when the torrent may have been bulk-restored — otherwise
+    /// `piece_hashes` is empty and verification is a no-op.
     pub async fn verify(&self, info_hash: &str) -> Result<VerifyResult> {
-        // Extract what we need under a short lock
         let (metadata, save_path) = {
             let tasks = self.tasks.read().await;
             let task = tasks.get(info_hash)
@@ -1093,23 +1146,23 @@ impl DownloadManager {
             (task.torrent.metadata.clone(), task.torrent.save_path.clone())
         };
 
-        // Mark as Checking
-        {
-            let mut tasks = self.tasks.write().await;
-            if let Some(task) = tasks.get_mut(info_hash) {
-                task.state = DownloadState::Checking;
-                task.torrent.status = TorrentStatus::Checking;
-            }
-        }
-
-        // Run the CPU-heavy hash verification off the async runtime
         let hash = info_hash.to_string();
         let verify_result = tokio::task::spawn_blocking(move || {
             let verifier = HashVerifier::new(&metadata, &save_path);
             let piece_results = verifier.verify_all();
-            let valid_pieces = piece_results.iter()
-                .filter(|r| **r == PieceVerification::Valid)
-                .count();
+
+            let mut invalid_pieces = Vec::new();
+            let mut read_error_pieces = Vec::new();
+            let mut valid_pieces = 0usize;
+            for (idx, r) in piece_results.iter().enumerate() {
+                match r {
+                    PieceVerification::Valid => valid_pieces += 1,
+                    PieceVerification::Invalid => invalid_pieces.push(idx),
+                    PieceVerification::ReadError | PieceVerification::Incomplete => {
+                        read_error_pieces.push(idx)
+                    }
+                }
+            }
             let total_pieces = piece_results.len();
             let all_valid = total_pieces > 0 && valid_pieces == total_pieces;
             let progress = if total_pieces > 0 {
@@ -1127,40 +1180,20 @@ impl DownloadManager {
                 progress,
                 verified_bytes,
                 total_bytes: metadata.total_size,
+                invalid_pieces,
+                read_error_pieces,
             }
         }).await?;
 
-        // Update torrent state based on results
-        {
-            let mut tasks = self.tasks.write().await;
-            if let Some(task) = tasks.get_mut(&verify_result.info_hash) {
-                if verify_result.all_valid {
-                    task.torrent.mark_completed();
-                    task.torrent.status = TorrentStatus::Seeding;
-                    task.state = DownloadState::Seeding;
-                    tracing::info!(
-                        "Torrent {} verified: all {}/{} pieces valid → Seeding",
-                        verify_result.info_hash,
-                        verify_result.valid_pieces,
-                        verify_result.total_pieces,
-                    );
-                    // Move from incomplete dir to final path if needed
-                    Self::maybe_move_completed(task);
-                } else {
-                    task.torrent.progress = verify_result.progress;
-                    task.torrent.downloaded = verify_result.verified_bytes;
-                    task.state = DownloadState::Queued;
-                    task.torrent.status = TorrentStatus::Queued;
-                    tracing::info!(
-                        "Torrent {} verified: {}/{} pieces valid ({:.1}%)",
-                        verify_result.info_hash,
-                        verify_result.valid_pieces,
-                        verify_result.total_pieces,
-                        verify_result.progress * 100.0,
-                    );
-                }
-            }
-        }
+        tracing::info!(
+            "Torrent {} verified: {}/{} pieces valid ({:.1}%), {} invalid, {} read errors",
+            verify_result.info_hash,
+            verify_result.valid_pieces,
+            verify_result.total_pieces,
+            verify_result.progress * 100.0,
+            verify_result.invalid_pieces.len(),
+            verify_result.read_error_pieces.len(),
+        );
 
         let _ = self.event_tx.send(DownloadEvent::HashCheckCompleted {
             info_hash: verify_result.info_hash.clone(),
@@ -1471,4 +1504,9 @@ pub struct VerifyResult {
     pub progress: f64,
     pub verified_bytes: u64,
     pub total_bytes: u64,
+    /// Indices of pieces whose SHA1 didn't match the expected hash.
+    pub invalid_pieces: Vec<usize>,
+    /// Indices of pieces that couldn't be read (missing file, I/O error,
+    /// or the piece spans a missing file).
+    pub read_error_pieces: Vec<usize>,
 }

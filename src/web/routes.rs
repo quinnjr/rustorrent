@@ -844,31 +844,33 @@ pub async fn recheck_torrent(
     Ok(Json(serde_json::json!({"message": "Recheck completed"})))
 }
 
-/// Full SHA1 hash verification of all pieces.
+/// Full SHA1 hash verification of all pieces — read-only.
 ///
-/// Reads every piece from disk and checks its SHA1 hash against the
-/// torrent metadata. If all pieces are valid the torrent transitions
-/// to Seeding status.
+/// Reads every piece from disk, hashes it, and compares against the
+/// torrent metadata. The torrent's status, progress, and on-disk
+/// location are never modified by this endpoint; callers can use
+/// `recheck` afterwards if they want to apply the result.
 pub async fn verify_torrent(
     State(state): State<AppState>,
     Path(hash): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state.download_manager.hydrate_metadata(&state.db, &hash).await
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
+
     let result = state.download_manager.verify(&hash).await
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
 
-    // Persist state after verification
-    persist_torrent_state(&state, &hash).await;
-    // Register with seeding engine if now seeding
-    maybe_register_seeding(&state, &hash).await;
-
     Ok(Json(serde_json::json!({
-        "message": if result.all_valid { "Torrent verified – seeding" } else { "Torrent incomplete" },
+        "message": if result.all_valid { "All pieces valid" } else { "Pieces failed verification" },
+        "info_hash": result.info_hash,
         "valid_pieces": result.valid_pieces,
         "total_pieces": result.total_pieces,
         "all_valid": result.all_valid,
         "progress": result.progress,
         "verified_bytes": result.verified_bytes,
         "total_bytes": result.total_bytes,
+        "invalid_pieces": result.invalid_pieces,
+        "read_error_pieces": result.read_error_pieces,
     })))
 }
 

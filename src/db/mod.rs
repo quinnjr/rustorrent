@@ -137,14 +137,23 @@ impl AppDatabase {
         }
     }
 
-    /// Save a single torrent state
+    /// Save a single torrent state.
+    ///
+    /// Bulk-restored torrents carry an empty `piece_hashes`/`files` in
+    /// memory by design (see [`load_torrent_states`]).  A naive write
+    /// would clobber the heavy fields that were preserved on disk —
+    /// which is exactly how torrents have been progressively losing
+    /// their hash data on every state change.  Merge them back from
+    /// the existing record when the incoming copy is empty.
     pub fn save_torrent_state(&self, state: &TorrentState) -> Result<()> {
-        let bytes = serde_json::to_vec(state)
-            .context("Failed to serialize torrent state")?;
-
         let write_txn = self.db.begin_write()?;
         {
             let mut table = write_txn.open_table(TORRENT_TABLE)?;
+            let existing = table.get(state.info_hash.as_str())?;
+            let merged = merge_with_existing(state, existing.as_ref().map(|v| v.value()));
+            let bytes = serde_json::to_vec(&merged)
+                .context("Failed to serialize torrent state")?;
+            drop(existing);
             table.insert(state.info_hash.as_str(), bytes.as_slice())?;
         }
         write_txn.commit()?;
@@ -164,14 +173,20 @@ impl AppDatabase {
         Ok(())
     }
 
-    /// Save multiple torrent states in a single transaction
+    /// Save multiple torrent states in a single transaction.
+    ///
+    /// Like [`save_torrent_state`], merges `piece_hashes`/`files` from
+    /// the existing record when the incoming copy has them stripped.
     pub fn save_torrent_states(&self, states: &[TorrentState]) -> Result<()> {
         let write_txn = self.db.begin_write()?;
         {
             let mut table = write_txn.open_table(TORRENT_TABLE)?;
             for state in states {
-                let bytes = serde_json::to_vec(state)
+                let existing = table.get(state.info_hash.as_str())?;
+                let merged = merge_with_existing(state, existing.as_ref().map(|v| v.value()));
+                let bytes = serde_json::to_vec(&merged)
                     .context("Failed to serialize torrent state")?;
+                drop(existing);
                 table.insert(state.info_hash.as_str(), bytes.as_slice())?;
             }
         }
@@ -206,6 +221,46 @@ impl AppDatabase {
 /// Create a shared database handle
 pub fn open_shared(path: impl AsRef<Path>) -> Result<Arc<AppDatabase>> {
     Ok(Arc::new(AppDatabase::open(path)?))
+}
+
+/// Returns a `TorrentState` to write to the DB, restoring `piece_hashes`
+/// / `files` from the existing record when the incoming copy was
+/// stripped during bulk restore.
+///
+/// Bulk-loading at startup deliberately drops the heavy metadata
+/// fields to keep memory bounded; without this merge any subsequent
+/// `save_torrent_state` clobbers the persisted hashes with empty
+/// vectors and the torrent permanently loses its piece hashes.
+fn merge_with_existing(incoming: &TorrentState, existing_bytes: Option<&[u8]>) -> TorrentState {
+    let Some(incoming_meta) = incoming.metadata.as_ref() else {
+        return incoming.clone();
+    };
+    let needs_piece_hashes = incoming_meta.piece_hashes.is_empty();
+    let needs_files = incoming_meta.files.is_empty();
+    if !needs_piece_hashes && !needs_files {
+        return incoming.clone();
+    }
+    let Some(bytes) = existing_bytes else {
+        return incoming.clone();
+    };
+    let Ok(existing) = serde_json::from_slice::<TorrentState>(bytes) else {
+        return incoming.clone();
+    };
+    let Some(existing_meta) = existing.metadata else {
+        return incoming.clone();
+    };
+
+    let mut merged = incoming.clone();
+    if let Some(meta) = merged.metadata.as_mut() {
+        if needs_piece_hashes && !existing_meta.piece_hashes.is_empty() {
+            meta.piece_hashes = existing_meta.piece_hashes;
+        }
+        if needs_files && !existing_meta.files.is_empty() {
+            meta.files = existing_meta.files;
+            meta.is_single_file = existing_meta.is_single_file;
+        }
+    }
+    merged
 }
 
 // ── Lightweight bulk-loading structs ───────────────────────────────
@@ -531,5 +586,151 @@ mod tests {
         let (_dir, db) = create_test_db();
         let result = db.get_torrent_state("nonexistent").unwrap();
         assert!(result.is_none());
+    }
+
+    /// Regression: persisting a bulk-restored state (with stripped
+    /// piece_hashes/files) must not clobber the heavy fields that
+    /// were preserved on disk.  Without merge-on-write, every
+    /// state-changing route call permanently destroyed the torrent's
+    /// piece hashes.
+    #[test]
+    fn test_save_preserves_existing_metadata_when_incoming_is_stripped() {
+        use crate::torrent::{TorrentMetadata, FileInfo, FilePriority};
+        let (_dir, db) = create_test_db();
+
+        let full_meta = TorrentMetadata {
+            info_hash: "deadbeef".into(),
+            name: "Big Torrent".into(),
+            total_size: 8192,
+            piece_length: 4096,
+            num_pieces: 2,
+            piece_hashes: Arc::new(vec![[1u8; 20], [2u8; 20]]),
+            files: vec![FileInfo {
+                path: PathBuf::from("video.mkv"),
+                size: 8192,
+                start_piece: 0,
+                end_piece: 1,
+                start_offset: 0,
+                priority: FilePriority::Normal,
+            }],
+            is_single_file: true,
+            announce: None,
+            announce_list: vec![],
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            is_private: false,
+        };
+
+        let initial = TorrentState {
+            info_hash: "deadbeef".into(),
+            name: "Big Torrent".into(),
+            save_path: PathBuf::from("/downloads"),
+            torrent_file: None,
+            added_at: 0,
+            completed: true,
+            downloaded: 8192,
+            uploaded: 0,
+            category: None,
+            tags: vec![],
+            metadata: Some(full_meta.clone()),
+            trackers: vec![],
+            status: Some("Seeding".into()),
+            progress: Some(1.0),
+            completed_at: Some(1_700_500_000),
+        };
+        db.save_torrent_state(&initial).unwrap();
+
+        // Simulate the bulk-load + persist round-trip: in-memory copy
+        // has piece_hashes and files stripped, but num_pieces and other
+        // lightweight fields preserved.
+        let stripped_meta = TorrentMetadata {
+            piece_hashes: Arc::new(Vec::new()),
+            files: Vec::new(),
+            ..full_meta
+        };
+        let stripped = TorrentState {
+            metadata: Some(stripped_meta),
+            uploaded: 1024,
+            ..initial.clone()
+        };
+        db.save_torrent_state(&stripped).unwrap();
+
+        let loaded = db.get_torrent_state("deadbeef").unwrap().unwrap();
+        let meta = loaded.metadata.expect("metadata round-tripped");
+        assert_eq!(meta.piece_hashes.len(), 2, "piece_hashes preserved");
+        assert_eq!(meta.piece_hashes[0], [1u8; 20]);
+        assert_eq!(meta.files.len(), 1, "files preserved");
+        assert_eq!(meta.files[0].path, PathBuf::from("video.mkv"));
+        assert_eq!(loaded.uploaded, 1024, "lightweight fields still update");
+    }
+
+    #[test]
+    fn test_save_overwrites_metadata_when_incoming_has_full_data() {
+        use crate::torrent::{TorrentMetadata, FileInfo, FilePriority};
+        let (_dir, db) = create_test_db();
+
+        let v1 = TorrentMetadata {
+            info_hash: "abcd".into(),
+            name: "v1".into(),
+            total_size: 4096,
+            piece_length: 4096,
+            num_pieces: 1,
+            piece_hashes: Arc::new(vec![[0xaa; 20]]),
+            files: vec![FileInfo {
+                path: PathBuf::from("a.bin"),
+                size: 4096,
+                start_piece: 0,
+                end_piece: 0,
+                start_offset: 0,
+                priority: FilePriority::Normal,
+            }],
+            is_single_file: true,
+            announce: None,
+            announce_list: vec![],
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            is_private: false,
+        };
+        let v2 = TorrentMetadata {
+            piece_hashes: Arc::new(vec![[0xbb; 20]]),
+            files: vec![FileInfo {
+                path: PathBuf::from("b.bin"),
+                size: 4096,
+                start_piece: 0,
+                end_piece: 0,
+                start_offset: 0,
+                priority: FilePriority::Normal,
+            }],
+            name: "v2".into(),
+            ..v1.clone()
+        };
+
+        let state = |meta: TorrentMetadata| TorrentState {
+            info_hash: "abcd".into(),
+            name: meta.name.clone(),
+            save_path: PathBuf::from("/d"),
+            torrent_file: None,
+            added_at: 0,
+            completed: false,
+            downloaded: 0,
+            uploaded: 0,
+            category: None,
+            tags: vec![],
+            metadata: Some(meta),
+            trackers: vec![],
+            status: None,
+            progress: None,
+            completed_at: None,
+        };
+
+        db.save_torrent_state(&state(v1)).unwrap();
+        db.save_torrent_state(&state(v2)).unwrap();
+
+        let loaded = db.get_torrent_state("abcd").unwrap().unwrap();
+        let meta = loaded.metadata.unwrap();
+        assert_eq!(meta.piece_hashes[0], [0xbb; 20], "non-empty incoming wins");
+        assert_eq!(meta.files[0].path, PathBuf::from("b.bin"));
     }
 }
