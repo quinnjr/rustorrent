@@ -734,7 +734,11 @@ impl DownloadEngine {
 /// Connects to peers discovered via trackers and DHT, performs the
 /// BEP 10 extension handshake, then requests all metadata pieces
 /// via the `ut_metadata` extension.
-struct MetadataFetcher {
+///
+/// Used both by the engine's magnet-promotion loop and by the
+/// `/api/torrents/{hash}/refresh-metadata` route to recover piece
+/// hashes for torrents whose DB record has been stripped.
+pub struct MetadataFetcher {
     info_hash: String,
     info_hash_bytes: [u8; 20],
     trackers: Vec<String>,
@@ -748,7 +752,7 @@ struct MetadataFetcher {
 
 impl MetadataFetcher {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub fn new(
         info_hash: String,
         info_hash_bytes: [u8; 20],
         trackers: Vec<String>,
@@ -770,14 +774,14 @@ impl MetadataFetcher {
         }
     }
 
-    fn stop(&self) {
+    pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
     }
 
     /// Attempt to fetch the metadata. Returns the parsed `TorrentMetadata`
     /// on success, or `None` if the fetcher was stopped or no peer
     /// provided valid metadata within the timeout.
-    async fn fetch(&self) -> Option<TorrentMetadata> {
+    pub async fn fetch(&self) -> Option<TorrentMetadata> {
         // Discover peers from trackers and DHT concurrently.
         let tracker_handle = {
             let info_hash = self.info_hash.clone();

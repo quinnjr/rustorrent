@@ -14,7 +14,7 @@ pub use peer::Peer;
 pub use tracker::TrackerClient;
 pub use engine::{SeedingEngine, SeedEntry};
 pub use dht::DhtNode;
-pub use download_engine::DownloadEngine;
+pub use download_engine::{DownloadEngine, MetadataFetcher};
 use serde::{Deserialize, Serialize};
 
 /// Configuration for downloads

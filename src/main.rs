@@ -510,6 +510,7 @@ async fn main() -> anyhow::Result<()> {
         config: Arc::new(RwLock::new(app_config)),
         event_tx,
         seeding_engine: seeding_engine.clone(),
+        dht: dht_node.clone(),
         auth: auth_state,
     };
 

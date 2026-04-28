@@ -17,7 +17,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::config::AppConfig;
 use crate::db::AppDatabase;
-use crate::download::{DownloadEvent, DownloadManager, SeedingEngine};
+use crate::download::{DhtNode, DownloadEvent, DownloadManager, SeedingEngine};
 
 pub use auth::AuthState;
 
@@ -29,6 +29,9 @@ pub struct AppState {
     pub config: Arc<RwLock<AppConfig>>,
     pub event_tx: broadcast::Sender<DownloadEvent>,
     pub seeding_engine: Arc<SeedingEngine>,
+    /// Shared DHT node — needed by routes that discover peers
+    /// outside the engine's tick loop (e.g. metadata refresh).
+    pub dht: Option<Arc<DhtNode>>,
     pub auth: AuthState,
 }
 
@@ -56,6 +59,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/torrents/{hash}/pause", post(routes::pause_torrent))
         .route("/api/torrents/{hash}/recheck", post(routes::recheck_torrent))
         .route("/api/torrents/{hash}/verify", post(routes::verify_torrent))
+        .route("/api/torrents/{hash}/refresh-metadata", post(routes::refresh_torrent_metadata))
+        .route("/api/admin/scan-missing-metadata", get(routes::scan_missing_metadata))
         .route("/api/torrents/{hash}/category", put(routes::set_torrent_category))
         .route("/api/torrents/{hash}/edit", put(routes::edit_torrent))
         .route("/api/torrents/{hash}/files", post(routes::set_file_priorities))

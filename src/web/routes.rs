@@ -17,7 +17,7 @@ use super::auth::SESSION_COOKIE;
 use crate::config::{AppConfig, CategoryConfig, TorrentState};
 use crate::torrent::{ManagedTorrent, TorrentParser, TorrentStatus, FilePriority};
 use crate::qbittorrent::QBittorrentDatabase;
-use crate::download::{DownloadStats, SeedEntry, AddTorrentResult, info_hash_to_bytes};
+use crate::download::{DownloadStats, MetadataFetcher, SeedEntry, AddTorrentResult, info_hash_to_bytes};
 
 // ── Embedded Frontend Assets ─────────────────────────────────────
 
@@ -871,6 +871,183 @@ pub async fn verify_torrent(
         "total_bytes": result.total_bytes,
         "invalid_pieces": result.invalid_pieces,
         "read_error_pieces": result.read_error_pieces,
+    })))
+}
+
+/// Refresh a torrent's metadata (piece_hashes, files, trackers) by
+/// asking peers via BEP 9 ut_metadata.
+///
+/// Intended for torrents whose DB record has had its piece_hashes
+/// stripped by the old persist bug: the heavy fields can't be
+/// reconstructed from existing state, but peers still seeding the
+/// torrent can serve the original info dictionary.  Peer discovery
+/// uses the torrent's existing trackers plus DHT; if both sets are
+/// empty we can't do anything but return 422.
+///
+/// Status/progress/path are left untouched.  Callers typically follow
+/// up with a POST /verify to check the restored metadata against the
+/// on-disk files.
+pub async fn refresh_torrent_metadata(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (info_hash_bytes, trackers, in_memory_has_hashes) = {
+        let torrent = state.download_manager.get_torrent(&hash).await
+            .ok_or((StatusCode::NOT_FOUND, "Torrent not found".to_string()))?;
+        let bytes = info_hash_to_bytes(&torrent.metadata.info_hash)
+            .ok_or((StatusCode::BAD_REQUEST, "Invalid info_hash".to_string()))?;
+        let trackers = torrent.metadata.all_trackers();
+        let has = !torrent.metadata.piece_hashes.is_empty();
+        (bytes, trackers, has)
+    };
+
+    // Bulk-restore strips piece_hashes from the in-memory copy, so
+    // absence there doesn't mean the DB record is actually broken.
+    // Check the DB before spending ~30s on peer discovery.  If either
+    // side has full metadata, hydrate from the DB and we're done.
+    if !in_memory_has_hashes {
+        if let Ok(Some(st)) = state.db.load_torrent_state(&hash) {
+            if st.metadata.as_ref()
+                .map(|m| !m.piece_hashes.is_empty())
+                .unwrap_or(false)
+            {
+                state.download_manager
+                    .hydrate_metadata(&state.db, &hash).await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                return Ok(Json(serde_json::json!({
+                    "message": "Metadata restored from local database; no peer fetch needed",
+                    "refreshed": false,
+                })));
+            }
+        }
+    } else {
+        return Ok(Json(serde_json::json!({
+            "message": "Metadata already present; no refresh needed",
+            "refreshed": false,
+        })));
+    }
+
+    if trackers.is_empty() && state.dht.is_none() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "No trackers and no DHT available — cannot discover peers".to_string(),
+        ));
+    }
+
+    let fetcher = Arc::new(MetadataFetcher::new(
+        hash.clone(),
+        info_hash_bytes,
+        trackers,
+        state.download_manager.peer_id(),
+        state.seeding_engine.port().await,
+        state.download_manager.http_client(),
+        state.dht.clone(),
+    ));
+
+    let new_meta = fetcher.fetch().await
+        .ok_or((
+            StatusCode::GATEWAY_TIMEOUT,
+            "No peer provided valid metadata within the timeout".to_string(),
+        ))?;
+
+    let num_pieces = new_meta.num_pieces;
+    let total_size = new_meta.total_size;
+    let piece_length = new_meta.piece_length;
+    let files_count = new_meta.files.len();
+
+    state.download_manager
+        .apply_refreshed_metadata(&hash, new_meta).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    // Persist the refreshed metadata.  The merge-on-save logic in
+    // db::save_torrent_state is harmless here (incoming piece_hashes
+    // is non-empty, so it wins) and protects us if some race were to
+    // strip them before this write lands.
+    persist_torrent_state(&state, &hash).await;
+
+    tracing::info!(
+        "Refreshed metadata for {}: {} pieces, {} bytes, piece_length={}, files={}",
+        hash, num_pieces, total_size, piece_length, files_count,
+    );
+
+    Ok(Json(serde_json::json!({
+        "message": "Metadata refreshed from peers",
+        "refreshed": true,
+        "num_pieces": num_pieces,
+        "total_size": total_size,
+        "piece_length": piece_length,
+        "files": files_count,
+    })))
+}
+
+/// Scan the DB for torrents with stripped piece_hashes.
+///
+/// Returns three buckets: `broken_recoverable` (empty piece_hashes +
+/// has trackers or DHT is available), `broken_unrecoverable` (empty
+/// piece_hashes + no trackers + no DHT), and `healthy_count` (total
+/// torrents with piece_hashes intact).  Intended as the pre-check for
+/// a fleet-wide refresh-metadata backfill.
+pub async fn scan_missing_metadata(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let states = state.db.load_torrent_states()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let total = states.len();
+    let dht_available = state.dht.is_some();
+
+    // load_torrent_states uses the bulk deserializer which strips
+    // piece_hashes to save memory — re-read each record individually
+    // to inspect real state.  Trackers live on the bulk struct so
+    // they survive, but piece_hashes require the full load.
+    let mut broken_recoverable = Vec::new();
+    let mut broken_unrecoverable = Vec::new();
+    let mut healthy = 0usize;
+    let mut unreadable = Vec::new();
+
+    for st in &states {
+        match state.db.load_torrent_state(&st.info_hash) {
+            Ok(Some(full)) => {
+                let has_hashes = full.metadata
+                    .as_ref()
+                    .map(|m| !m.piece_hashes.is_empty())
+                    .unwrap_or(false);
+                if has_hashes {
+                    healthy += 1;
+                } else {
+                    let has_trackers = !st.trackers.is_empty()
+                        || full.metadata
+                            .as_ref()
+                            .map(|m| !m.all_trackers().is_empty())
+                            .unwrap_or(false);
+                    let entry = serde_json::json!({
+                        "info_hash": st.info_hash,
+                        "name": st.name,
+                        "trackers": st.trackers.len(),
+                    });
+                    if has_trackers || dht_available {
+                        broken_recoverable.push(entry);
+                    } else {
+                        broken_unrecoverable.push(entry);
+                    }
+                }
+            }
+            Ok(None) => unreadable.push(st.info_hash.clone()),
+            Err(e) => {
+                tracing::warn!("scan: failed to load {}: {}", st.info_hash, e);
+                unreadable.push(st.info_hash.clone());
+            }
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "total": total,
+        "healthy_count": healthy,
+        "broken_recoverable_count": broken_recoverable.len(),
+        "broken_unrecoverable_count": broken_unrecoverable.len(),
+        "dht_available": dht_available,
+        "broken_recoverable": broken_recoverable,
+        "broken_unrecoverable": broken_unrecoverable,
+        "unreadable": unreadable,
     })))
 }
 

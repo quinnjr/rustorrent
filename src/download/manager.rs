@@ -1203,6 +1203,50 @@ impl DownloadManager {
         Ok(verify_result)
     }
 
+    /// Splice newly-fetched metadata into an existing in-memory task.
+    ///
+    /// Used by the refresh-metadata route after `MetadataFetcher` returns.
+    /// Preserves the torrent's identity (info_hash) and any user-set name,
+    /// merges trackers from both sides, and replaces the heavy fields
+    /// (`piece_hashes`, `files`, `piece_length`, `num_pieces`,
+    /// `total_size`).  Status, progress, and disk path are untouched.
+    pub async fn apply_refreshed_metadata(
+        &self,
+        info_hash: &str,
+        mut new_meta: TorrentMetadata,
+    ) -> Result<()> {
+        let mut tasks = self.tasks.write().await;
+        let task = tasks.get_mut(info_hash)
+            .context("Torrent not found")?;
+
+        // Identity must come from the torrent we already have, not the
+        // fetched copy (peer-supplied data could be lying).
+        new_meta.info_hash = task.torrent.metadata.info_hash.clone();
+
+        // Preserve a user-set name when one exists; otherwise take the
+        // peer-supplied name (often more useful than an info_hash placeholder).
+        if !task.torrent.metadata.name.is_empty()
+            && task.torrent.metadata.name != task.torrent.metadata.info_hash
+        {
+            new_meta.name = task.torrent.metadata.name.clone();
+        }
+
+        // Merge trackers from the existing metadata into the fetched
+        // metadata so refresh isn't a one-way overwrite.
+        let existing_trackers = task.torrent.metadata.all_trackers();
+        for tr in existing_trackers {
+            if !new_meta.all_trackers().contains(&tr) {
+                new_meta.announce_list.push(vec![tr]);
+            }
+        }
+
+        task.torrent.metadata = new_meta;
+        // Refresh the flat trackers list on the torrent so persisted
+        // state.trackers picks up the merged set.
+        task.torrent.trackers = task.torrent.metadata.all_trackers();
+        Ok(())
+    }
+
     /// Merge new tracker URLs into an existing task. Returns the number
     /// of trackers that were actually new.
     fn merge_trackers_inner(
