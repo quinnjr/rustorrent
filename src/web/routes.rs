@@ -1051,6 +1051,51 @@ pub async fn scan_missing_metadata(
     })))
 }
 
+/// Walk every completed torrent and re-place it under its category's
+/// expected directory, persisting any changes made.
+///
+/// Defaults to a dry-run (no I/O, no DB writes); pass
+/// `?dry_run=false` to actually move files and persist the new
+/// save_paths.  Useful after a category restructure, after manual
+/// disk moves, or for fleet hygiene when categories drift from
+/// configured defaults.
+pub async fn reconcile_save_paths(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<crate::download::ReconcileReport>, (StatusCode, String)> {
+    use crate::download::ReconcileStatus;
+    let dry_run = params.get("dry_run")
+        .map(|v| !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+
+    let app_config = state.config.read().await.clone();
+    let report = state.download_manager
+        .reconcile_save_paths(&app_config, dry_run).await;
+
+    if !dry_run {
+        // Persist any torrents that were actually touched so the new
+        // save_paths survive a restart.  Dry-run mode never mutates
+        // anything, so there's nothing to persist.
+        for action in &report.actions {
+            if matches!(action.status, ReconcileStatus::Moved | ReconcileStatus::MetadataCorrected) {
+                persist_torrent_state(&state, &action.info_hash).await;
+            }
+        }
+    }
+
+    tracing::info!(
+        "Reconcile sweep ({}): completed={} already_correct={} moved={} would_move={} \
+         metadata_corrected={} would_correct={} missing={} errors={}",
+        if dry_run { "dry-run" } else { "live" },
+        report.total_completed, report.already_correct,
+        report.moved, report.would_move,
+        report.metadata_corrected, report.would_correct_metadata,
+        report.missing, report.errors,
+    );
+
+    Ok(Json(report))
+}
+
 /// Helper: persist a torrent's current state into the database.
 ///
 /// We always persist the **final** save path (not the intermediate

@@ -23,6 +23,59 @@
 
   let saving = false;
 
+  // ── Save-path reconcile sweep ──────────────────────────────────
+  type ReconcileAction = {
+    info_hash: string;
+    name: string;
+    category: string | null;
+    current: string;
+    expected: string;
+    status:
+      | "already_correct"
+      | "moved"
+      | "would_move"
+      | "metadata_corrected"
+      | "would_correct_metadata"
+      | "missing"
+      | "error";
+    error: string | null;
+  };
+  type ReconcileReport = {
+    dry_run: boolean;
+    total_completed: number;
+    already_correct: number;
+    moved: number;
+    would_move: number;
+    metadata_corrected: number;
+    would_correct_metadata: number;
+    missing: number;
+    errors: number;
+    actions: ReconcileAction[];
+  };
+
+  let reconcileReport: ReconcileReport | null = null;
+  let reconcileError = "";
+  let reconcileBusy = false;
+
+  async function runReconcile(dryRun: boolean) {
+    reconcileBusy = true;
+    reconcileError = "";
+    try {
+      reconcileReport = await api<ReconcileReport>(
+        `/api/admin/reconcile-save-paths?dry_run=${dryRun}`,
+        { method: "POST" },
+      );
+    } catch (e) {
+      reconcileError = e instanceof Error ? e.message : String(e);
+    } finally {
+      reconcileBusy = false;
+    }
+  }
+
+  function reconcilePending(r: ReconcileReport): number {
+    return r.would_move + r.would_correct_metadata;
+  }
+
   const legendClass =
     "text-[10px] font-semibold uppercase tracking-wider text-gray-500 mb-3";
   const inputClass =
@@ -278,6 +331,101 @@
               reaches this value. For example, 2.0 means stop after uploading
               2x the download size.
             </p>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend class={legendClass}>
+            <i class="fa-solid fa-folder-tree mr-1"></i>Maintenance
+          </legend>
+          <div class="space-y-2">
+            <p class="text-[10px] text-gray-500">
+              Walk every completed torrent and verify it lives under
+              its category's expected directory. Dry-run first; review
+              the preview before applying.
+            </p>
+            <div class="flex gap-2">
+              <button
+                type="button"
+                class="px-3 py-1.5 text-xs text-gray-200 rounded-md border border-gray-600/50 hover:bg-surface-700 transition disabled:opacity-50"
+                onclick={() => runReconcile(true)}
+                disabled={reconcileBusy}
+              >
+                <i class="fa-solid fa-magnifying-glass mr-1.5"></i>
+                {reconcileBusy && reconcileReport === null
+                  ? "Scanning..."
+                  : "Preview (dry run)"}
+              </button>
+              {#if reconcileReport && reconcileReport.dry_run && reconcilePending(reconcileReport) > 0}
+                <button
+                  type="button"
+                  class="px-3 py-1.5 text-xs text-white bg-amber-600 hover:bg-amber-500 rounded-md font-medium transition disabled:opacity-50"
+                  onclick={() => runReconcile(false)}
+                  disabled={reconcileBusy}
+                >
+                  <i class="fa-solid fa-play mr-1.5"></i>
+                  Apply {reconcilePending(reconcileReport)} change{reconcilePending(reconcileReport) === 1 ? "" : "s"}
+                </button>
+              {/if}
+            </div>
+
+            {#if reconcileError}
+              <div class="text-[11px] text-red-400 bg-red-900/20 border border-red-700/40 rounded-md px-3 py-2">
+                {reconcileError}
+              </div>
+            {/if}
+
+            {#if reconcileReport}
+              <div class="text-[11px] text-gray-300 bg-surface-700/50 border border-gray-700/40 rounded-md p-3 space-y-1">
+                <div class="font-semibold text-gray-200">
+                  {reconcileReport.dry_run ? "Preview" : "Result"}: {reconcileReport.total_completed} completed torrent{reconcileReport.total_completed === 1 ? "" : "s"}
+                </div>
+                <ul class="ml-1 space-y-0.5 text-gray-400">
+                  <li><span class="text-emerald-400">●</span> already correct: {reconcileReport.already_correct}</li>
+                  {#if reconcileReport.dry_run}
+                    {#if reconcileReport.would_move > 0}
+                      <li><span class="text-amber-400">●</span> would move: {reconcileReport.would_move}</li>
+                    {/if}
+                    {#if reconcileReport.would_correct_metadata > 0}
+                      <li><span class="text-blue-400">●</span> would correct metadata only: {reconcileReport.would_correct_metadata}</li>
+                    {/if}
+                  {:else}
+                    {#if reconcileReport.moved > 0}
+                      <li><span class="text-amber-400">●</span> moved: {reconcileReport.moved}</li>
+                    {/if}
+                    {#if reconcileReport.metadata_corrected > 0}
+                      <li><span class="text-blue-400">●</span> metadata corrected: {reconcileReport.metadata_corrected}</li>
+                    {/if}
+                  {/if}
+                  {#if reconcileReport.missing > 0}
+                    <li><span class="text-gray-500">●</span> files missing: {reconcileReport.missing}</li>
+                  {/if}
+                  {#if reconcileReport.errors > 0}
+                    <li><span class="text-red-400">●</span> errors: {reconcileReport.errors}</li>
+                  {/if}
+                </ul>
+                {#if reconcileReport.actions.some((a) => a.status !== "already_correct")}
+                  <details class="pt-1">
+                    <summary class="cursor-pointer text-gray-400 hover:text-gray-200">Affected torrents</summary>
+                    <div class="max-h-48 overflow-y-auto mt-2 space-y-1 font-mono text-[10px]">
+                      {#each reconcileReport.actions.filter((a) => a.status !== "already_correct") as a}
+                        <div class="border-l-2 border-gray-600 pl-2">
+                          <div class="text-gray-300">
+                            <span class="text-gray-500">[{a.status}]</span> {a.name}
+                          </div>
+                          <div class="text-gray-500 ml-2">
+                            {a.current} → {a.expected}
+                          </div>
+                          {#if a.error}
+                            <div class="text-red-400 ml-2">{a.error}</div>
+                          {/if}
+                        </div>
+                      {/each}
+                    </div>
+                  </details>
+                {/if}
+              </div>
+            {/if}
           </div>
         </fieldset>
 

@@ -1,14 +1,14 @@
 //! Download manager - coordinates torrents and downloads
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast};
 use anyhow::{Result, Context};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use crate::config::TorrentState;
+use crate::config::{AppConfig, TorrentState};
 use crate::db::AppDatabase;
 use crate::torrent::{ManagedTorrent, TorrentMetadata, TorrentStatus, FilePriority};
 use crate::torrent::piece::PieceManager;
@@ -1247,6 +1247,156 @@ impl DownloadManager {
         Ok(())
     }
 
+    /// Walk every completed torrent and ensure its files live at the
+    /// path implied by its category.  Returns one `ReconcileAction`
+    /// per completed torrent describing what the sweep observed (and,
+    /// in non-dry-run mode, did).
+    ///
+    /// "Completed" means status is Seeding / Completed / AlreadyComplete
+    /// AND `final_save_path` is `None` (torrents still in the
+    /// incomplete dir are owned by the engine's move-on-completion
+    /// path; we don't race with it).
+    ///
+    /// Behaviour per torrent:
+    ///
+    /// - Files at the expected path → `AlreadyCorrect`.
+    /// - Files at the current `save_path`, expected path is empty →
+    ///   `Moved` (or `WouldMove` in dry-run).
+    /// - Files at expected path AND `save_path` already points there
+    ///   but in-memory metadata says otherwise → `MetadataCorrected`
+    ///   (just updates the task's `save_path`, no I/O).
+    /// - Files at neither location → `Missing`.
+    /// - Move attempt failed → `Error`.
+    pub async fn reconcile_save_paths(
+        &self,
+        app_config: &AppConfig,
+        dry_run: bool,
+    ) -> ReconcileReport {
+        let mut report = ReconcileReport {
+            dry_run,
+            ..ReconcileReport::default()
+        };
+
+        let info_hashes: Vec<String> = {
+            let tasks = self.tasks.read().await;
+            tasks.keys().cloned().collect()
+        };
+
+        for info_hash in info_hashes {
+            // Snapshot under a short read lock so we can decide what
+            // to do without holding the write lock during disk I/O.
+            let snap = {
+                let tasks = self.tasks.read().await;
+                let Some(task) = tasks.get(&info_hash) else { continue };
+                if task.final_save_path.is_some() {
+                    // Engine owns the move; skip.
+                    continue;
+                }
+                let is_done = matches!(
+                    task.torrent.status,
+                    TorrentStatus::Seeding
+                        | TorrentStatus::Completed
+                        | TorrentStatus::AlreadyComplete,
+                );
+                if !is_done {
+                    continue;
+                }
+                ReconcileSnapshot {
+                    info_hash: info_hash.clone(),
+                    name: task.torrent.metadata.name.clone(),
+                    is_single_file: task.torrent.metadata.is_single_file,
+                    category: task.torrent.category.clone(),
+                    current_save_path: task.torrent.save_path.clone(),
+                }
+            };
+
+            let expected = app_config.effective_torrent_save_path(snap.category.as_deref());
+            let mut action = ReconcileAction {
+                info_hash: snap.info_hash.clone(),
+                name: snap.name.clone(),
+                category: snap.category.clone(),
+                current: snap.current_save_path.clone(),
+                expected: expected.clone(),
+                status: ReconcileStatus::AlreadyCorrect,
+                error: None,
+            };
+
+            let present_at_expected = files_present_at(
+                &expected, &snap.name, snap.is_single_file,
+            );
+            let present_at_current = files_present_at(
+                &snap.current_save_path, &snap.name, snap.is_single_file,
+            );
+
+            if snap.current_save_path == expected {
+                if present_at_current {
+                    action.status = ReconcileStatus::AlreadyCorrect;
+                } else {
+                    action.status = ReconcileStatus::Missing;
+                }
+            } else if present_at_expected && !present_at_current {
+                // Files already live at the right place; just heal metadata.
+                action.status = if dry_run {
+                    ReconcileStatus::WouldCorrectMetadata
+                } else {
+                    let mut tasks = self.tasks.write().await;
+                    if let Some(task) = tasks.get_mut(&snap.info_hash) {
+                        task.torrent.save_path = expected.clone();
+                    }
+                    ReconcileStatus::MetadataCorrected
+                };
+            } else if present_at_current {
+                // Files need to move from current → expected.
+                if dry_run {
+                    action.status = ReconcileStatus::WouldMove;
+                } else {
+                    let move_err = {
+                        let mut tasks = self.tasks.write().await;
+                        match tasks.get_mut(&snap.info_hash) {
+                            Some(task) => {
+                                let before = task.torrent.save_path.clone();
+                                Self::move_torrent_files(task, &expected);
+                                if task.torrent.save_path == expected {
+                                    None
+                                } else {
+                                    Some(format!(
+                                        "move did not update save_path (still {})",
+                                        before.display(),
+                                    ))
+                                }
+                            }
+                            None => Some("torrent disappeared mid-sweep".to_string()),
+                        }
+                    };
+                    match move_err {
+                        None => action.status = ReconcileStatus::Moved,
+                        Some(e) => {
+                            action.status = ReconcileStatus::Error;
+                            action.error = Some(e);
+                        }
+                    }
+                }
+            } else {
+                // No files at either path.
+                action.status = ReconcileStatus::Missing;
+            }
+
+            match action.status {
+                ReconcileStatus::AlreadyCorrect => report.already_correct += 1,
+                ReconcileStatus::Moved => report.moved += 1,
+                ReconcileStatus::WouldMove => report.would_move += 1,
+                ReconcileStatus::MetadataCorrected => report.metadata_corrected += 1,
+                ReconcileStatus::WouldCorrectMetadata => report.would_correct_metadata += 1,
+                ReconcileStatus::Missing => report.missing += 1,
+                ReconcileStatus::Error => report.errors += 1,
+            }
+            report.actions.push(action);
+        }
+
+        report.total_completed = report.actions.len();
+        report
+    }
+
     /// Merge new tracker URLs into an existing task. Returns the number
     /// of trackers that were actually new.
     fn merge_trackers_inner(
@@ -1536,6 +1686,76 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::
         }
     }
     Ok(())
+}
+
+/// One row in a save-path reconcile sweep.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReconcileAction {
+    pub info_hash: String,
+    pub name: String,
+    pub category: Option<String>,
+    pub current: PathBuf,
+    pub expected: PathBuf,
+    pub status: ReconcileStatus,
+    pub error: Option<String>,
+}
+
+/// Outcome of inspecting one completed torrent during a reconcile sweep.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconcileStatus {
+    /// Files are at the expected path; nothing to do.
+    AlreadyCorrect,
+    /// Files were moved from current → expected (non-dry-run).
+    Moved,
+    /// Files would be moved (dry-run preview).
+    WouldMove,
+    /// Files were already at expected path; just updated the task's
+    /// save_path metadata to match (non-dry-run).
+    MetadataCorrected,
+    /// Same as above, but reported by a dry-run.
+    WouldCorrectMetadata,
+    /// Files exist at neither path; no action possible.
+    Missing,
+    /// Move attempt failed; see `error`.
+    Error,
+}
+
+/// Aggregate result of a save-path reconcile sweep.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ReconcileReport {
+    pub dry_run: bool,
+    pub total_completed: usize,
+    pub already_correct: usize,
+    pub moved: usize,
+    pub would_move: usize,
+    pub metadata_corrected: usize,
+    pub would_correct_metadata: usize,
+    pub missing: usize,
+    pub errors: usize,
+    pub actions: Vec<ReconcileAction>,
+}
+
+#[derive(Debug, Clone)]
+struct ReconcileSnapshot {
+    info_hash: String,
+    name: String,
+    is_single_file: bool,
+    category: Option<String>,
+    current_save_path: PathBuf,
+}
+
+/// True iff the torrent's data is present at `save_path` — either as
+/// a `save_path/name` directory (multi-file) or as a `save_path/name`
+/// file (single-file).  Conservative: empty in-memory file lists
+/// (bulk-restored torrents) can't drive `FileChecker`, so we use the
+/// same name-based fallback that `recheck` uses for that case.
+fn files_present_at(save_path: &Path, name: &str, _is_single_file: bool) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let candidate = save_path.join(name);
+    candidate.is_dir() || candidate.is_file()
 }
 
 /// Result of a full piece-hash verification

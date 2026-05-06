@@ -61,6 +61,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/torrents/{hash}/verify", post(routes::verify_torrent))
         .route("/api/torrents/{hash}/refresh-metadata", post(routes::refresh_torrent_metadata))
         .route("/api/admin/scan-missing-metadata", get(routes::scan_missing_metadata))
+        .route("/api/admin/reconcile-save-paths", post(routes::reconcile_save_paths))
         .route("/api/torrents/{hash}/category", put(routes::set_torrent_category))
         .route("/api/torrents/{hash}/edit", put(routes::edit_torrent))
         .route("/api/torrents/{hash}/files", post(routes::set_file_priorities))

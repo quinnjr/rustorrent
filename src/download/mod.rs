@@ -8,7 +8,7 @@ pub mod dht;
 pub mod engine;
 pub mod download_engine;
 
-pub use manager::{DownloadManager, AddTorrentResult};
+pub use manager::{DownloadManager, AddTorrentResult, ReconcileReport, ReconcileStatus};
 pub(crate) use manager::normalize_info_hash;
 pub use peer::Peer;
 pub use tracker::TrackerClient;
