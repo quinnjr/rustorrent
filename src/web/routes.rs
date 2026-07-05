@@ -783,19 +783,17 @@ pub async fn scan_preview(
     Ok(Json(ScanPreviewResponse { torrents, errors }))
 }
 
-/// Request body for removing a torrent
-#[derive(Deserialize)]
-pub struct RemoveRequest {
-    pub delete_files: Option<bool>,
-}
-
-/// Remove a torrent
+/// Remove a torrent. Pass `?delete_files=true` to also delete its data on disk.
 pub async fn remove_torrent(
     State(state): State<AppState>,
     Path(hash): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    // Remove from download manager (don't delete files by default via API)
-    state.download_manager.remove(&hash, false).await
+    let delete_files = params.get("delete_files")
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    state.download_manager.remove(&hash, delete_files).await
         .map_err(|_| StatusCode::NOT_FOUND)?;
 
     // Remove from database
