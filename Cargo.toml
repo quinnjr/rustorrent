@@ -103,6 +103,11 @@ harness = false
 opt-level = 3
 lto = true
 strip = true
+# One codegen unit lets LTO optimize across the whole crate graph, producing a
+# smaller/faster binary (at the cost of slower release builds). `panic` is left
+# at the default "unwind" deliberately: this is a long-running daemon where a
+# single panicking peer/torrent task must not abort the whole process.
+codegen-units = 1
 
 [profile.test]
 opt-level = 1

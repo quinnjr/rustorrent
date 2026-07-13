@@ -36,12 +36,26 @@ pub struct SeenState {
 
 impl SeenState {
     /// Load from disk, or start fresh if the file doesn't exist.
+    ///
+    /// A corrupt or unparseable state file (e.g. truncated by a crash during
+    /// a previous save) is logged and treated as empty rather than aborting
+    /// the whole service — otherwise a single bad write would brick RSS
+    /// scanning until the file is manually deleted.
     pub fn load(path: &Path) -> Result<Self> {
         let items = if path.exists() {
             let data = std::fs::read_to_string(path)
                 .with_context(|| format!("Failed to read state file: {}", path.display()))?;
-            serde_json::from_str::<Vec<SeenItem>>(&data)
-                .with_context(|| format!("Failed to parse state file: {}", path.display()))?
+            match serde_json::from_str::<Vec<SeenItem>>(&data) {
+                Ok(items) => items,
+                Err(e) => {
+                    tracing::error!(
+                        "State file {} is corrupt ({}); starting with empty seen-set. \
+                         Previously-seen items may be re-submitted once.",
+                        path.display(), e
+                    );
+                    Vec::new()
+                }
+            }
         } else {
             Vec::new()
         };
@@ -60,13 +74,32 @@ impl SeenState {
         self.ids.contains(id)
     }
 
-    /// Mark an item as seen and persist to disk.
+    /// Mark an item as seen and persist to disk immediately.
+    ///
+    /// Test-only convenience wrapper that marks the item and flushes right
+    /// away. Production uses the deferred form and flushes once per cycle.
+    #[cfg(test)]
     pub fn mark_seen(&mut self, item: SeenItem) -> Result<()> {
-        if self.ids.insert(item.id.clone()) {
-            self.items.push(item);
-            self.save()?;
+        let was_new = !self.ids.contains(&item.id);
+        self.mark_seen_deferred(item);
+        if was_new {
+            self.flush()?;
         }
         Ok(())
+    }
+
+    /// Mark an item as seen in memory only. Call [`flush`](Self::flush) once
+    /// at the end of a poll cycle to persist — avoids rewriting the whole
+    /// state file once per accepted item (O(items²) I/O on a big first poll).
+    pub fn mark_seen_deferred(&mut self, item: SeenItem) {
+        if self.ids.insert(item.id.clone()) {
+            self.items.push(item);
+        }
+    }
+
+    /// Persist the current in-memory state to disk.
+    pub fn flush(&self) -> Result<()> {
+        self.save()
     }
 
     /// Number of tracked items.
@@ -103,8 +136,13 @@ impl SeenState {
         }
         let json = serde_json::to_string_pretty(&self.items)
             .context("Failed to serialize seen state")?;
-        std::fs::write(&self.path, json)
-            .with_context(|| format!("Failed to write state file: {}", self.path.display()))?;
+        // Write to a temp file and rename so a crash mid-write can never leave
+        // a truncated state file (rename is atomic on the same filesystem).
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)
+            .with_context(|| format!("Failed to write temp state file: {}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path)
+            .with_context(|| format!("Failed to replace state file: {}", self.path.display()))?;
         Ok(())
     }
 }
@@ -196,5 +234,36 @@ mod tests {
         let mut state = SeenState::load(&path).unwrap();
         state.mark_seen(test_item("a")).unwrap();
         assert!(path.exists());
+    }
+
+    #[test]
+    fn test_load_tolerates_corrupt_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("seen.json");
+        // Truncated/garbage JSON, as a crash mid-write could leave.
+        std::fs::write(&path, b"{ this is not valid json").unwrap();
+
+        // Must not error — starts with an empty seen-set instead of bricking.
+        let state = SeenState::load(&path).unwrap();
+        assert!(state.is_empty());
+    }
+
+    #[test]
+    fn test_deferred_mark_then_flush_persists_and_leaves_no_tmp() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("seen.json");
+
+        let mut state = SeenState::load(&path).unwrap();
+        state.mark_seen_deferred(test_item("a"));
+        state.mark_seen_deferred(test_item("b"));
+        // Not persisted until flush.
+        assert!(!path.exists());
+        state.flush().unwrap();
+
+        // No leftover temp file, and everything reloads.
+        assert!(!dir.path().join("seen.json.tmp").exists());
+        let reloaded = SeenState::load(&path).unwrap();
+        assert_eq!(reloaded.len(), 2);
+        assert!(reloaded.is_seen("a") && reloaded.is_seen("b"));
     }
 }

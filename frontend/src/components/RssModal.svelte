@@ -17,6 +17,9 @@
   let formSearch = "";
   let formEnabled = true;
   let formSearchDescription = false;
+  // Preserved across edits (defaults to true) so editing a feed doesn't reset
+  // the batch-skip setting; there is no UI control for it yet.
+  let formExcludeBatch = true;
   let formError = "";
   let savingSettings = false;
   let submittingForm = false;
@@ -77,6 +80,7 @@
     formSearch = "";
     formEnabled = true;
     formSearchDescription = false;
+    formExcludeBatch = true;
     formError = "";
     showForm = true;
   }
@@ -89,6 +93,7 @@
     formSearch = feed.search;
     formEnabled = feed.enabled;
     formSearchDescription = feed.search_description;
+    formExcludeBatch = feed.exclude_batch ?? true;
     formError = "";
     showForm = true;
   }
@@ -122,6 +127,7 @@
         category,
         enabled: formEnabled,
         search_description: formSearchDescription,
+        exclude_batch: formExcludeBatch,
       };
 
       if (editingLabel) {

@@ -134,34 +134,41 @@ async fn main() -> anyhow::Result<()> {
 
             if hashes_fixed > 0 {
                 tracing::info!("Fixing {} double-hex-encoded info hash(es) in database", hashes_fixed);
-                for old_hash in &bad_hashes {
-                    let _ = database.remove_torrent_state(old_hash);
-                }
+                // Write the corrected records FIRST, then remove the old keys.
+                // If the process dies mid-migration, the worst case is a
+                // duplicate record — never a lost torrent (which the old
+                // remove-then-save ordering risked).
                 let corrected = download_manager.get_torrents().await;
+                let mut batch = Vec::with_capacity(corrected.len());
                 for torrent in &corrected {
                     let save_path = download_manager
                         .get_final_save_path(&torrent.info_hash).await
                         .unwrap_or_else(|| torrent.save_path.clone());
-                    let ts = config::TorrentState {
-                        info_hash: torrent.info_hash.clone(),
-                        name: torrent.name.clone(),
-                        save_path,
-                        torrent_file: torrent.torrent_file.clone(),
-                        added_at: torrent.added_at.timestamp(),
-                        completed: torrent.progress >= 1.0,
-                        downloaded: torrent.downloaded,
-                        uploaded: torrent.uploaded,
-                        category: torrent.category.clone(),
-                        tags: torrent.tags.clone(),
-                        metadata: Some(torrent.metadata.clone()),
-                        trackers: torrent.trackers.clone(),
-                        status: Some(torrent.status.to_string()),
-                        progress: Some(torrent.progress),
-                        completed_at: torrent.completed_at.map(|dt| dt.timestamp()),
-                    };
-                    let _ = database.save_torrent_state(&ts);
+                    let completed = torrent.progress >= 1.0;
+                    batch.push(config::TorrentState::from_managed(torrent, save_path, completed));
                 }
-                tracing::info!("Database migration complete — {} hash(es) corrected", hashes_fixed);
+                // One committed transaction instead of N serial fsyncs.
+                let saved_ok = match database.save_torrent_states(&batch) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::error!("Migration: failed to save corrected records: {}", e);
+                        false
+                    }
+                };
+                // Only prune the old (bad) keys once the corrected records are
+                // safely persisted.
+                if saved_ok {
+                    for old_hash in &bad_hashes {
+                        if let Err(e) = database.remove_torrent_state(old_hash) {
+                            tracing::warn!("Migration: failed to remove stale hash {}: {}", old_hash, e);
+                        }
+                    }
+                    tracing::info!("Database migration complete — {} hash(es) corrected", hashes_fixed);
+                } else {
+                    tracing::warn!(
+                        "Migration incomplete — leaving old records in place to avoid data loss; will retry next start"
+                    );
+                }
             }
         }
     }
@@ -184,6 +191,9 @@ async fn main() -> anyhow::Result<()> {
             );
             let mut enriched = 0usize;
             let mut missing = 0usize;
+            // Accumulate the enriched records and flush them in a single
+            // transaction instead of one fsync-committed write per torrent.
+            let mut enriched_batch: Vec<config::TorrentState> = Vec::new();
             for t in &torrents {
                 if t.metadata.num_pieces > 0 {
                     continue; // already has piece info
@@ -198,24 +208,9 @@ async fn main() -> anyhow::Result<()> {
                                 let save_path = download_manager
                                     .get_final_save_path(&t.info_hash).await
                                     .unwrap_or_else(|| t.save_path.clone());
-                                let ts = config::TorrentState {
-                                    info_hash: t.info_hash.clone(),
-                                    name: t.name.clone(),
-                                    save_path,
-                                    torrent_file: t.torrent_file.clone(),
-                                    added_at: t.added_at.timestamp(),
-                                    completed: t.progress >= 1.0,
-                                    downloaded: t.downloaded,
-                                    uploaded: t.uploaded,
-                                    category: t.category.clone(),
-                                    tags: t.tags.clone(),
-                                    metadata: Some(tf.metadata),
-                                    trackers: t.trackers.clone(),
-                                    status: Some(t.status.to_string()),
-                                    progress: Some(t.progress),
-                                    completed_at: t.completed_at.map(|dt| dt.timestamp()),
-                                };
-                                let _ = database.save_torrent_state(&ts);
+                                let mut ts = config::TorrentState::from_managed(t, save_path, t.progress >= 1.0);
+                                ts.metadata = Some(tf.metadata);
+                                enriched_batch.push(ts);
                             }
                         }
                         Err(e) => {
@@ -227,6 +222,11 @@ async fn main() -> anyhow::Result<()> {
                     }
                 } else {
                     missing += 1;
+                }
+            }
+            if !enriched_batch.is_empty() {
+                if let Err(e) = database.save_torrent_states(&enriched_batch) {
+                    tracing::error!("Failed to persist enriched metadata batch: {}", e);
                 }
             }
             if enriched > 0 || missing > 0 {
@@ -410,6 +410,10 @@ async fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
+                // recv() returning None means the mDNS daemon's channel closed
+                // (e.g. its background thread died); surface it instead of
+                // letting LAN discovery go quiet with no explanation.
+                tracing::warn!("mDNS listener stopped; LAN peer discovery is now inactive");
             });
         }
         Err(e) => {
@@ -432,23 +436,7 @@ async fn main() -> anyhow::Result<()> {
                         if let Some(torrent) = dm.get_torrent(&info_hash).await {
                             let save_path = dm.get_final_save_path(&info_hash).await
                                 .unwrap_or_else(|| torrent.save_path.clone());
-                            let ts = crate::config::TorrentState {
-                                info_hash: torrent.info_hash.clone(),
-                                name: torrent.name.clone(),
-                                save_path,
-                                torrent_file: torrent.torrent_file.clone(),
-                                added_at: torrent.added_at.timestamp(),
-                                completed: true,
-                                downloaded: torrent.downloaded,
-                                uploaded: torrent.uploaded,
-                                category: torrent.category.clone(),
-                                tags: torrent.tags.clone(),
-                                metadata: Some(torrent.metadata.clone()),
-                                trackers: torrent.trackers.clone(),
-                                status: Some(torrent.status.to_string()),
-                                progress: Some(torrent.progress),
-                                completed_at: torrent.completed_at.map(|dt| dt.timestamp()),
-                            };
+                            let ts = crate::config::TorrentState::from_managed(&torrent, save_path, true);
                             if let Err(e) = db.save_torrent_state(&ts) {
                                 tracing::warn!(
                                     "Failed to persist completed state for {}: {}",
@@ -459,7 +447,24 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::debug!("Completion persister lagged by {} events", n);
+                        // A dropped DownloadCompleted would otherwise leave a
+                        // torrent pointing at the incomplete dir after restart.
+                        // Resync by persisting every completed/seeding torrent's
+                        // current (possibly post-move) save path.
+                        tracing::warn!(
+                            "Completion persister lagged by {} events — resyncing completed state",
+                            n
+                        );
+                        let completed: Vec<_> = dm.snapshot_all_states().await
+                            .into_iter()
+                            .filter(|ts| ts.completed)
+                            .collect();
+                        // One transaction, and surface failures — this path
+                        // exists precisely to protect durability, so a silent
+                        // write error would defeat it.
+                        if let Err(e) = db.save_torrent_states(&completed) {
+                            tracing::error!("Lagged-resync save failed: {}", e);
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -470,6 +475,7 @@ async fn main() -> anyhow::Result<()> {
     // ── Periodic seed ratio enforcement ──────────────────────────────
     let dm_ratio = download_manager.clone();
     let db_ratio = database.clone();
+    let se_ratio = seeding_engine.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
@@ -477,31 +483,22 @@ async fn main() -> anyhow::Result<()> {
             let stopped = dm_ratio.enforce_seed_ratio().await;
             // Persist stopped torrents so they stay Completed on restart
             for hash in &stopped {
+                // Deregister from the seeding engine so it stops uploading
+                // past the ratio cap and stops announcing the torrent.
+                se_ratio.remove(hash).await;
                 if let Some(torrent) = dm_ratio.get_torrent(hash).await {
                     let save_path = dm_ratio.get_final_save_path(hash).await
                         .unwrap_or_else(|| torrent.save_path.clone());
-                    let ts = crate::config::TorrentState {
-                        info_hash: torrent.info_hash.clone(),
-                        name: torrent.name.clone(),
-                        save_path,
-                        torrent_file: torrent.torrent_file.clone(),
-                        added_at: torrent.added_at.timestamp(),
-                        completed: true,
-                        downloaded: torrent.downloaded,
-                        uploaded: torrent.uploaded,
-                        category: torrent.category.clone(),
-                        tags: torrent.tags.clone(),
-                        metadata: Some(torrent.metadata.clone()),
-                        trackers: torrent.trackers.clone(),
-                        status: Some(torrent.status.to_string()),
-                        progress: Some(torrent.progress),
-                        completed_at: torrent.completed_at.map(|dt| dt.timestamp()),
-                    };
+                    let ts = crate::config::TorrentState::from_managed(&torrent, save_path, true);
                     let _ = db_ratio.save_torrent_state(&ts);
                 }
             }
         }
     });
+
+    // Single global producer for the periodic SSE stats snapshot, so many
+    // connected clients don't each clone+serialize the whole torrent list.
+    let stats_rx = web::sse::spawn_stats_producer(download_manager.clone());
 
     // Build application state
     let state = web::AppState {
@@ -509,6 +506,7 @@ async fn main() -> anyhow::Result<()> {
         download_manager: download_manager.clone(),
         config: Arc::new(RwLock::new(app_config)),
         event_tx,
+        stats_rx,
         seeding_engine: seeding_engine.clone(),
         dht: dht_node.clone(),
         auth: auth_state,
@@ -525,11 +523,51 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("Webhook notification listener started");
     }
 
-    // Start web server
+    // Start web server. It runs until a shutdown signal (SIGTERM/SIGINT)
+    // arrives, then drains in-flight requests and returns so we can flush
+    // torrent state — critical because Docker sends SIGTERM on every
+    // `docker stop`/redeploy and the default disposition is immediate death.
     tracing::info!("{} is ready", APP_NAME);
-    web::start_server(state).await?;
+    let flush_dm = download_manager.clone();
+    let flush_db = database.clone();
+    web::start_server(state, shutdown_signal()).await?;
+
+    tracing::info!("Shutdown signal received — flushing torrent state");
+    let states = flush_dm.snapshot_all_states().await;
+    match flush_db.save_torrent_states(&states) {
+        Ok(()) => tracing::info!("Persisted {} torrent state(s) on shutdown", states.len()),
+        Err(e) => tracing::error!("Failed to flush torrent state on shutdown: {}", e),
+    }
 
     Ok(())
+}
+
+/// Resolve when the process receives SIGINT (Ctrl-C) or SIGTERM.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!("Failed to install SIGTERM handler: {}", e);
+                // Never resolve so ctrl_c remains the shutdown trigger.
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 #[cfg(test)]

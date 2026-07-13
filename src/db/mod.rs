@@ -21,6 +21,10 @@ const TORRENT_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("torren
 /// The main configuration key
 const APP_CONFIG_KEY: &str = "app_config";
 
+/// Key under which a corrupt/unreadable config blob is preserved so it is
+/// not silently overwritten when the daemon falls back to defaults.
+const APP_CONFIG_BACKUP_KEY: &str = "app_config.corrupt_backup";
+
 /// Application database backed by redb
 pub struct AppDatabase {
     db: Database,
@@ -69,12 +73,39 @@ impl AppDatabase {
         match table.get(APP_CONFIG_KEY)? {
             Some(value) => {
                 let bytes = value.value();
-                let config: AppConfig = serde_json::from_slice(bytes)
-                    .context("Failed to deserialize configuration")?;
-                Ok(config)
+                match serde_json::from_slice::<AppConfig>(bytes) {
+                    Ok(config) => Ok(config),
+                    Err(e) => {
+                        // Rather than crash-loop on a corrupt/forward-incompatible
+                        // config blob, preserve the raw bytes under a backup key
+                        // and start from defaults so the service stays up.
+                        tracing::error!(
+                            "Config is unreadable ({}); backing it up and starting with defaults", e
+                        );
+                        let raw = bytes.to_vec();
+                        drop(value);
+                        drop(table);
+                        drop(read_txn);
+                        if let Err(be) = self.backup_raw_config(&raw) {
+                            tracing::warn!("Failed to back up corrupt config: {}", be);
+                        }
+                        Ok(AppConfig::default())
+                    }
+                }
             }
             None => Ok(AppConfig::default()),
         }
+    }
+
+    /// Preserve a corrupt config blob under a backup key for later recovery.
+    fn backup_raw_config(&self, raw: &[u8]) -> Result<()> {
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut table = write_txn.open_table(CONFIG_TABLE)?;
+            table.insert(APP_CONFIG_BACKUP_KEY, raw)?;
+        }
+        write_txn.commit()?;
+        Ok(())
     }
 
     /// Save application configuration
@@ -94,6 +125,23 @@ impl AppDatabase {
 
     // ── Torrent States ────────────────────────────────────────────
 
+    /// Report, for every stored torrent, whether its record has a non-empty
+    /// `piece_hashes` array — in a single read transaction, using a cheap raw
+    /// substring probe instead of fully deserializing each (multi-MB) record.
+    ///
+    /// Returns `(info_hash, has_piece_hashes)` pairs.
+    pub fn scan_piece_hash_presence(&self) -> Result<Vec<(String, bool)>> {
+        let read_txn = self.db.begin_read()?;
+        let table = read_txn.open_table(TORRENT_TABLE)?;
+
+        let mut out = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            out.push((key.value().to_string(), record_has_piece_hashes(value.value())));
+        }
+        Ok(out)
+    }
+
     /// Load all persisted torrent states with minimal memory footprint.
     ///
     /// Uses lightweight "bulk" deserialization structs that tell serde to
@@ -112,12 +160,26 @@ impl AppDatabase {
         let table = read_txn.open_table(TORRENT_TABLE)?;
 
         let mut states = Vec::new();
+        let mut skipped = 0usize;
         let iter = table.iter()?;
         for entry in iter {
-            let (_, value) = entry?;
-            let bulk: BulkTorrentState = serde_json::from_slice(value.value())
-                .context("Failed to deserialize torrent state")?;
-            states.push(bulk.into_torrent_state());
+            let (key, value) = entry?;
+            match serde_json::from_slice::<BulkTorrentState>(value.value()) {
+                Ok(bulk) => states.push(bulk.into_torrent_state()),
+                Err(e) => {
+                    // A single corrupt/incompatible record must not prevent the
+                    // whole daemon from starting — log it and carry on so the
+                    // remaining thousands of torrents stay available.
+                    skipped += 1;
+                    tracing::error!(
+                        "Skipping unreadable torrent record {}: {}",
+                        key.value(), e
+                    );
+                }
+            }
+        }
+        if skipped > 0 {
+            tracing::warn!("Skipped {} unreadable torrent record(s) during load", skipped);
         }
 
         Ok(states)
@@ -210,7 +272,12 @@ impl AppDatabase {
         }
     }
 
-    /// Compact the database (reclaim space)
+    /// Compact the database (reclaim space).
+    ///
+    /// redb is copy-on-write, so the file only ever grows as records are
+    /// rewritten; compaction reclaims the garbage pages. Requires exclusive
+    /// (`&mut`) access, so it can only run before the handle is shared —
+    /// see [`open_shared`], which invokes it at startup when requested.
     pub fn compact(&mut self) -> Result<()> {
         self.db.compact()
             .context("Failed to compact database")?;
@@ -218,9 +285,43 @@ impl AppDatabase {
     }
 }
 
-/// Create a shared database handle
+/// Create a shared database handle.
+///
+/// When `RUSTORRENT_COMPACT_ON_START` is set, the database is compacted first
+/// (while we still hold exclusive access) to reclaim space accumulated by the
+/// copy-on-write record rewrites. Compaction can be slow on a large file, so
+/// it is opt-in rather than run on every boot.
 pub fn open_shared(path: impl AsRef<Path>) -> Result<Arc<AppDatabase>> {
-    Ok(Arc::new(AppDatabase::open(path)?))
+    let mut db = AppDatabase::open(path)?;
+    if std::env::var_os("RUSTORRENT_COMPACT_ON_START").is_some() {
+        match db.compact() {
+            Ok(()) => tracing::info!("Database compacted on startup"),
+            Err(e) => tracing::warn!("Startup compaction failed: {}", e),
+        }
+    }
+    Ok(Arc::new(db))
+}
+
+/// Return the index of the first occurrence of `needle` in `haystack`.
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Cheap check for a non-empty `piece_hashes` array in a raw serialized
+/// record, without deserializing. `serde_json` emits no whitespace, so a
+/// populated array is `"piece_hashes":[` followed by a non-`]` byte, while an
+/// empty one is `"piece_hashes":[]`. This is format-agnostic: it matches both
+/// the current byte-array serialization (`[[...`) and the legacy hex-string
+/// form (`["...`) that `deserialize_piece_hashes` still supports.
+fn record_has_piece_hashes(bytes: &[u8]) -> bool {
+    const KEY: &[u8] = b"\"piece_hashes\":[";
+    match find_subslice(bytes, KEY) {
+        Some(idx) => bytes.get(idx + KEY.len()) != Some(&b']'),
+        None => false,
+    }
 }
 
 /// Returns a `TorrentState` to write to the DB, restoring `piece_hashes`
@@ -414,9 +515,11 @@ mod tests {
     fn test_config_roundtrip() {
         let (_dir, db) = create_test_db();
 
-        let mut config = AppConfig::default();
-        config.web_port = 9090;
-        config.auto_start = false;
+        let config = AppConfig {
+            web_port: 9090,
+            auto_start: false,
+            ..Default::default()
+        };
 
         db.save_config(&config).unwrap();
 
@@ -732,5 +835,75 @@ mod tests {
         let meta = loaded.metadata.unwrap();
         assert_eq!(meta.piece_hashes[0], [0xbb; 20], "non-empty incoming wins");
         assert_eq!(meta.files[0].path, PathBuf::from("b.bin"));
+    }
+
+    #[test]
+    fn test_find_subslice() {
+        assert_eq!(find_subslice(b"hello world", b"world"), Some(6));
+        assert_eq!(find_subslice(b"abcabc", b"abc"), Some(0));
+        assert_eq!(find_subslice(b"abc", b"c"), Some(2));
+        assert_eq!(find_subslice(b"abc", b"xyz"), None);
+        assert_eq!(find_subslice(b"ab", b"abcd"), None, "needle longer than haystack");
+        assert_eq!(find_subslice(b"abc", b""), None, "empty needle");
+    }
+
+    #[test]
+    fn test_record_has_piece_hashes_all_formats() {
+        // Current byte-array serialization, non-empty.
+        assert!(record_has_piece_hashes(br#"{"piece_hashes":[[1,2,3]]}"#));
+        // Empty array.
+        assert!(!record_has_piece_hashes(br#"{"piece_hashes":[]}"#));
+        // Legacy hex-string format (still supported by deserialize_piece_hashes).
+        assert!(record_has_piece_hashes(br#"{"piece_hashes":["aabbcc"]}"#));
+        // Field absent (e.g. metadata: null).
+        assert!(!record_has_piece_hashes(br#"{"metadata":null}"#));
+    }
+
+    #[test]
+    fn test_scan_piece_hash_presence_roundtrip() {
+        use crate::torrent::TorrentMetadata;
+        let (_dir, db) = create_test_db();
+
+        let with_hashes = TorrentMetadata {
+            info_hash: "aaaa".into(),
+            name: "has".into(),
+            total_size: 4096,
+            piece_length: 4096,
+            num_pieces: 1,
+            piece_hashes: Arc::new(vec![[7u8; 20]]),
+            files: vec![],
+            is_single_file: true,
+            announce: None,
+            announce_list: vec![],
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            is_private: false,
+        };
+        let mk = |hash: &str, meta: Option<TorrentMetadata>| TorrentState {
+            info_hash: hash.into(),
+            name: hash.into(),
+            save_path: PathBuf::from("/d"),
+            torrent_file: None,
+            added_at: 0,
+            completed: false,
+            downloaded: 0,
+            uploaded: 0,
+            category: None,
+            tags: vec![],
+            metadata: meta,
+            trackers: vec![],
+            status: None,
+            progress: None,
+            completed_at: None,
+        };
+
+        db.save_torrent_state(&mk("aaaa", Some(with_hashes))).unwrap();
+        db.save_torrent_state(&mk("bbbb", None)).unwrap(); // no metadata → no hashes
+
+        let presence: std::collections::HashMap<String, bool> =
+            db.scan_piece_hash_presence().unwrap().into_iter().collect();
+        assert_eq!(presence.get("aaaa"), Some(&true), "record with hashes");
+        assert_eq!(presence.get("bbbb"), Some(&false), "record without hashes");
     }
 }

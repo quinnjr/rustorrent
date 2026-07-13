@@ -137,6 +137,8 @@ export interface RssFeedConfig {
   category: string;
   enabled: boolean;
   search_description: boolean;
+  /** Skip batch/season releases, preferring individual episodes. */
+  exclude_batch?: boolean;
 }
 
 export interface RssConfigResponse {

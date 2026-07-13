@@ -14,7 +14,7 @@ use crate::torrent::{ManagedTorrent, TorrentMetadata, TorrentStatus, FilePriorit
 use crate::torrent::piece::PieceManager;
 use crate::scanner::{FileChecker, ScanOptions, CompletionStatus, HashVerifier};
 use crate::scanner::hash_verifier::PieceVerification;
-use super::{DownloadConfig, DownloadEvent, DownloadStats, TrackerClient, Peer};
+use super::{DownloadConfig, DownloadEvent, DownloadStats, TrackerClient};
 use super::engine::SeedEntry;
 
 /// Normalise an info hash string.
@@ -76,7 +76,6 @@ pub struct DownloadTask {
     pub torrent: ManagedTorrent,
     pub state: DownloadState,
     pub piece_manager: PieceManager,
-    pub peers: Vec<Arc<RwLock<Peer>>>,
     pub tracker_client: TrackerClient,
     pub download_speed: u64,
     pub upload_speed: u64,
@@ -118,7 +117,6 @@ impl DownloadTask {
             torrent,
             state: DownloadState::Queued,
             piece_manager,
-            peers: Vec::new(),
             tracker_client,
             download_speed: 0,
             upload_speed: 0,
@@ -409,9 +407,7 @@ impl DownloadManager {
         // components so they stay relative to save_path.
         let file_count = metadata.files.len();
         for (idx, file_info) in metadata.files.iter_mut().enumerate() {
-            let safe: std::path::PathBuf = file_info.path.components()
-                .filter(|c| matches!(c, std::path::Component::Normal(_)))
-                .collect();
+            let safe = super::sanitize_relative_path(&file_info.path);
             if safe.as_os_str().is_empty() {
                 if !file_info.path.as_os_str().is_empty() {
                     tracing::warn!(
@@ -601,26 +597,64 @@ impl DownloadManager {
     
     /// Remove a torrent
     pub async fn remove(&self, info_hash: &str, delete_files: bool) -> Result<()> {
-        let mut tasks = self.tasks.write().await;
-        
-        if let Some(task) = tasks.remove(info_hash) {
-            if delete_files {
-                let save_path = &task.torrent.save_path;
-                if task.torrent.metadata.is_single_file {
-                    if let Some(f) = task.torrent.metadata.files.first() {
-                        let file_path = save_path.join(&f.path);
-                        let _ = std::fs::remove_file(&file_path);
+        // Remove the task under the lock, but compute the deletion target and
+        // release the lock *before* touching the disk. `remove_dir_all` on a
+        // large or NAS-mounted directory can take seconds, and holding the
+        // global tasks lock across it would stall every other torrent and API
+        // request.
+        let delete_target: Option<(PathBuf, bool)> = {
+            let mut tasks = self.tasks.write().await;
+            match tasks.remove(info_hash) {
+                Some(task) if delete_files => {
+                    // Compute the deletion target with the SAME sanitization the
+                    // write path uses (`resolve_file_path` → `sanitize_relative_path`).
+                    // The torrent `name` is stored raw and is attacker-controlled;
+                    // joining it directly would let a name like `../../etc` make
+                    // `remove_dir_all` escape the save directory, and would target a
+                    // path the data was never actually written to.
+                    let save_path = &task.torrent.save_path;
+                    let name = &task.torrent.metadata.name;
+                    if task.torrent.metadata.is_single_file {
+                        let file = task.torrent.metadata.files.first()
+                            .map(|f| super::resolve_file_path(save_path, name, &f.path, true))
+                            .unwrap_or_else(|| {
+                                save_path.join(super::sanitize_relative_path(std::path::Path::new(name)))
+                            });
+                        Some((file, true))
                     } else {
-                        let file_path = save_path.join(&task.torrent.metadata.name);
-                        let _ = std::fs::remove_file(&file_path);
+                        // Multi-file content lives under `save_path/<sanitized name>/`.
+                        let safe_name = super::sanitize_relative_path(std::path::Path::new(name));
+                        let dir = if safe_name.as_os_str().is_empty() {
+                            save_path.join("_")
+                        } else {
+                            save_path.join(safe_name)
+                        };
+                        Some((dir, false))
                     }
-                } else {
-                    let content_path = save_path.join(&task.torrent.metadata.name);
-                    let _ = std::fs::remove_dir_all(&content_path);
                 }
+                _ => None,
+            }
+        };
+
+        if let Some((path, is_file)) = delete_target {
+            let result = tokio::task::spawn_blocking(move || {
+                if is_file {
+                    std::fs::remove_file(&path)
+                } else {
+                    std::fs::remove_dir_all(&path)
+                }
+            }).await;
+            match result {
+                Ok(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => {
+                    // Best-effort: a missing file/dir is fine, but surface real
+                    // I/O failures instead of silently swallowing them.
+                    tracing::warn!("Failed to delete files for {}: {}", info_hash, e);
+                }
+                Err(e) => tracing::warn!("Delete task for {} panicked: {}", info_hash, e),
+                _ => {}
             }
         }
-        
+
         Ok(())
     }
     
@@ -630,6 +664,18 @@ impl DownloadManager {
         tasks.values()
             .map(|t| t.torrent.clone())
             .collect()
+    }
+
+    /// Map each torrent to a lightweight value under a single read lock,
+    /// without cloning the whole `ManagedTorrent` (which carries the file
+    /// list, trackers, and tags). Used by the SSE stats producer and the
+    /// list endpoints, which only need a few scalar fields per torrent.
+    pub async fn map_torrents<T, F>(&self, f: F) -> Vec<T>
+    where
+        F: for<'a> Fn(&'a ManagedTorrent) -> T,
+    {
+        let tasks = self.tasks.read().await;
+        tasks.values().map(|t| f(&t.torrent)).collect()
     }
     
     /// Get a specific torrent
@@ -1010,21 +1056,47 @@ impl DownloadManager {
     ///
     /// Use `verify()` for full SHA1 piece-by-piece hash verification.
     pub async fn recheck(&self, info_hash: &str) -> Result<()> {
-        let mut tasks = self.tasks.write().await;
-        let task = tasks.get_mut(info_hash)
-            .context("Torrent not found")?;
-        
-        task.state = DownloadState::Checking;
-        task.torrent.status = TorrentStatus::Checking;
-        
-        // Quick file-presence + size scan.
+        // Mark the torrent as Checking and snapshot what the scan needs, then
+        // release the lock so the (blocking, potentially NAS-bound) disk scan
+        // doesn't stall every other torrent and API request. Mirrors the
+        // `spawn_blocking` offload that `add_torrent` already uses.
+        let (metadata, save_path) = {
+            let mut tasks = self.tasks.write().await;
+            let task = tasks.get_mut(info_hash)
+                .context("Torrent not found")?;
+            task.state = DownloadState::Checking;
+            task.torrent.status = TorrentStatus::Checking;
+            (task.torrent.metadata.clone(), task.torrent.save_path.clone())
+        };
+
+        // Quick file-presence + size scan off the runtime.
         //
         // When metadata.files is empty (magnet-only imports that never
         // fetched the file list from peers), the scanner can't check
         // individual files.  Fall back to checking whether a directory
         // named after the torrent exists at the save path and contains
         // any files at all — if so, assume complete.
-        let result = self.file_checker.scan(&task.torrent.metadata, &task.torrent.save_path);
+        let checker = self.file_checker.clone();
+        let scan = tokio::task::spawn_blocking(move || {
+            checker.scan(&metadata, &save_path)
+        }).await;
+
+        // If the scan task panicked, reset the torrent out of `Checking`
+        // instead of leaving it stuck there until restart, then propagate.
+        let result = match scan {
+            Ok(result) => result,
+            Err(e) => {
+                if let Some(task) = self.tasks.write().await.get_mut(info_hash) {
+                    task.state = DownloadState::Error;
+                    task.torrent.set_error(format!("recheck scan failed: {e}"));
+                }
+                return Err(anyhow::anyhow!("recheck scan task panicked: {e}"));
+            }
+        };
+
+        let mut tasks = self.tasks.write().await;
+        let task = tasks.get_mut(info_hash)
+            .context("Torrent not found")?;
 
         match &result.status {
             CompletionStatus::Complete | CompletionStatus::PresentUnverified => {
@@ -1041,13 +1113,20 @@ impl DownloadManager {
                 task.torrent.status = TorrentStatus::Queued;
             }
             CompletionStatus::Missing if task.torrent.metadata.files.is_empty() => {
-                // No file list in metadata — try directory-based detection
-                let dir = task.torrent.save_path.join(&task.torrent.metadata.name);
-                let single = task.torrent.save_path.join(&task.torrent.name);
-                if dir.is_dir() || single.is_file() {
+                // No file list in metadata — try directory-based detection.
+                // Sanitize the names so we look where the data was written.
+                let dir_name = super::sanitize_relative_path(Path::new(&task.torrent.metadata.name));
+                let single_name = super::sanitize_relative_path(Path::new(&task.torrent.name));
+                // Empty sanitized name would join to `save_path` itself (which
+                // exists) and wrongly report complete — treat as absent.
+                let dir = task.torrent.save_path.join(&dir_name);
+                let single = task.torrent.save_path.join(&single_name);
+                let dir_present = !dir_name.as_os_str().is_empty() && dir.is_dir();
+                let single_present = !single_name.as_os_str().is_empty() && single.is_file();
+                if dir_present || single_present {
                     tracing::info!(
                         "Recheck: no file list for {} but found on disk at {} — marking complete",
-                        task.torrent.name, if dir.is_dir() { &dir } else { &single }.display(),
+                        task.torrent.name, if dir_present { &dir } else { &single }.display(),
                     );
                     task.torrent.mark_already_complete();
                     task.state = DownloadState::Seeding;
@@ -1154,19 +1233,26 @@ impl DownloadManager {
             let mut invalid_pieces = Vec::new();
             let mut read_error_pieces = Vec::new();
             let mut valid_pieces = 0usize;
+            let mut skipped_pieces = 0usize;
             for (idx, r) in piece_results.iter().enumerate() {
                 match r {
                     PieceVerification::Valid => valid_pieces += 1,
                     PieceVerification::Invalid => invalid_pieces.push(idx),
-                    PieceVerification::ReadError | PieceVerification::Incomplete => {
-                        read_error_pieces.push(idx)
-                    }
+                    PieceVerification::ReadError => read_error_pieces.push(idx),
+                    // Pieces overlapping intentionally-skipped files are not
+                    // errors and don't count toward the verifiable total.
+                    PieceVerification::Incomplete => skipped_pieces += 1,
                 }
             }
             let total_pieces = piece_results.len();
-            let all_valid = total_pieces > 0 && valid_pieces == total_pieces;
-            let progress = if total_pieces > 0 {
-                valid_pieces as f64 / total_pieces as f64
+            // Only pieces we actually expect on disk count toward completion.
+            let verifiable = total_pieces.saturating_sub(skipped_pieces);
+            let all_valid = verifiable > 0
+                && valid_pieces == verifiable
+                && invalid_pieces.is_empty()
+                && read_error_pieces.is_empty();
+            let progress = if verifiable > 0 {
+                valid_pieces as f64 / verifiable as f64
             } else {
                 0.0
             };
@@ -1304,7 +1390,6 @@ impl DownloadManager {
                 ReconcileSnapshot {
                     info_hash: info_hash.clone(),
                     name: task.torrent.metadata.name.clone(),
-                    is_single_file: task.torrent.metadata.is_single_file,
                     category: task.torrent.category.clone(),
                     current_save_path: task.torrent.save_path.clone(),
                 }
@@ -1321,12 +1406,8 @@ impl DownloadManager {
                 error: None,
             };
 
-            let present_at_expected = files_present_at(
-                &expected, &snap.name, snap.is_single_file,
-            );
-            let present_at_current = files_present_at(
-                &snap.current_save_path, &snap.name, snap.is_single_file,
-            );
+            let present_at_expected = files_present_at(&expected, &snap.name);
+            let present_at_current = files_present_at(&snap.current_save_path, &snap.name);
 
             if snap.current_save_path == expected {
                 if present_at_current {
@@ -1429,21 +1510,6 @@ impl DownloadManager {
         added
     }
 
-    /// Merge trackers from an external metadata source into an existing
-    /// torrent.  Returns the number of newly added tracker URLs.
-    pub async fn merge_trackers(
-        &self,
-        info_hash: &str,
-        metadata: &TorrentMetadata,
-    ) -> usize {
-        let mut tasks = self.tasks.write().await;
-        if let Some(task) = tasks.get_mut(info_hash) {
-            self.merge_trackers_inner(task, metadata)
-        } else {
-            0
-        }
-    }
-
     /// Merge a raw list of tracker URLs into an existing torrent.
     ///
     /// Returns `Some(added)` with the count of newly inserted tracker
@@ -1528,7 +1594,7 @@ impl DownloadManager {
             out.push(SeedEntry {
                 info_hash: meta.info_hash.clone(),
                 info_hash_bytes: bytes,
-                metadata: meta.clone(),
+                metadata: Arc::new(meta.clone()),
                 save_path: task.torrent.save_path.clone(),
                 trackers: task.torrent.trackers.clone(),
                 total_size: meta.total_size,
@@ -1567,6 +1633,21 @@ impl DownloadManager {
     /// Get a reference to the tasks map (for the download engine).
     pub fn tasks_arc(&self) -> Arc<RwLock<HashMap<String, DownloadTask>>> {
         self.tasks.clone()
+    }
+
+    /// Snapshot every torrent's current state for persistence (e.g. on
+    /// graceful shutdown), using the resolved final save path for each.
+    pub async fn snapshot_all_states(&self) -> Vec<crate::config::TorrentState> {
+        let tasks = self.tasks.read().await;
+        tasks.values().map(|t| {
+            let save_path = t.final_save_path.clone()
+                .unwrap_or_else(|| t.torrent.save_path.clone());
+            let completed = matches!(
+                t.torrent.status,
+                TorrentStatus::Completed | TorrentStatus::Seeding | TorrentStatus::AlreadyComplete
+            );
+            crate::config::TorrentState::from_managed(&t.torrent, save_path, completed)
+        }).collect()
     }
 
     /// If a task has a `final_save_path` set (i.e. it was downloading
@@ -1740,7 +1821,6 @@ pub struct ReconcileReport {
 struct ReconcileSnapshot {
     info_hash: String,
     name: String,
-    is_single_file: bool,
     category: Option<String>,
     current_save_path: PathBuf,
 }
@@ -1750,11 +1830,17 @@ struct ReconcileSnapshot {
 /// file (single-file).  Conservative: empty in-memory file lists
 /// (bulk-restored torrents) can't drive `FileChecker`, so we use the
 /// same name-based fallback that `recheck` uses for that case.
-fn files_present_at(save_path: &Path, name: &str, _is_single_file: bool) -> bool {
+fn files_present_at(save_path: &Path, name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    let candidate = save_path.join(name);
+    // Sanitize the (attacker-controlled) name so this presence check looks in
+    // the same place the data was actually written, matching the write path.
+    let safe = super::sanitize_relative_path(Path::new(name));
+    if safe.as_os_str().is_empty() {
+        return false;
+    }
+    let candidate = save_path.join(safe);
     candidate.is_dir() || candidate.is_file()
 }
 

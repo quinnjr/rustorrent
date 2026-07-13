@@ -4,12 +4,11 @@
   import CategoryTree from "./components/CategoryTree.svelte";
   import TorrentTable from "./components/TorrentTable.svelte";
   import DetailPanel from "./components/DetailPanel.svelte";
-  import AddTorrentModal from "./components/AddTorrentModal.svelte";
   import AddTorrentsPopup from "./components/AddTorrentsPopup.svelte";
-  import ImportModal from "./components/ImportModal.svelte";
-  import SettingsModal from "./components/SettingsModal.svelte";
-  import EditTorrentModal from "./components/EditTorrentModal.svelte";
-  import RssModal from "./components/RssModal.svelte";
+  // The modals below are code-split: each is dynamically imported only when
+  // first opened (see the `{#await import(...)}` blocks in the template), so
+  // their JS — including the client-side torrent parser pulled in by
+  // AddTorrentModal — stays out of the initial bundle.
   import {
     currentFilter,
     currentCategory,
@@ -173,8 +172,33 @@
   {/if}
 </div>
 
-<AddTorrentModal bind:open={addModalOpen} presetCategory={addPresetCategory} on:close={() => { addModalOpen = false; addPresetCategory = ""; }} on:navigate={handleNavigate} />
-<ImportModal bind:open={importModalOpen} on:close={() => (importModalOpen = false)} />
-<SettingsModal bind:open={settingsModalOpen} on:close={() => (settingsModalOpen = false)} />
-<EditTorrentModal bind:open={editModalOpen} on:close={() => (editModalOpen = false)} />
-<RssModal bind:open={rssModalOpen} on:close={() => (rssModalOpen = false)} />
+{#if addModalOpen}
+  {#await import("./components/AddTorrentModal.svelte") then M}
+    {@const AddTorrentModal = M.default}
+    <AddTorrentModal bind:open={addModalOpen} presetCategory={addPresetCategory} on:close={() => { addModalOpen = false; addPresetCategory = ""; }} on:navigate={handleNavigate} />
+  {/await}
+{/if}
+{#if importModalOpen}
+  {#await import("./components/ImportModal.svelte") then M}
+    {@const ImportModal = M.default}
+    <ImportModal bind:open={importModalOpen} on:close={() => (importModalOpen = false)} />
+  {/await}
+{/if}
+{#if settingsModalOpen}
+  {#await import("./components/SettingsModal.svelte") then M}
+    {@const SettingsModal = M.default}
+    <SettingsModal bind:open={settingsModalOpen} on:close={() => (settingsModalOpen = false)} />
+  {/await}
+{/if}
+{#if editModalOpen}
+  {#await import("./components/EditTorrentModal.svelte") then M}
+    {@const EditTorrentModal = M.default}
+    <EditTorrentModal bind:open={editModalOpen} on:close={() => (editModalOpen = false)} />
+  {/await}
+{/if}
+{#if rssModalOpen}
+  {#await import("./components/RssModal.svelte") then M}
+    {@const RssModal = M.default}
+    <RssModal bind:open={rssModalOpen} on:close={() => (rssModalOpen = false)} />
+  {/await}
+{/if}

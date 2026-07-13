@@ -213,8 +213,7 @@ pub struct TorrentDetailInfo {
 pub async fn list_torrents(
     State(state): State<AppState>,
 ) -> Json<Vec<TorrentInfo>> {
-    let torrents = state.download_manager.get_torrents().await;
-    let info: Vec<TorrentInfo> = torrents.iter().map(TorrentInfo::from).collect();
+    let info = state.download_manager.map_torrents(|t| TorrentInfo::from(t)).await;
     Json(info)
 }
 
@@ -750,35 +749,38 @@ pub struct ScanPreviewResponse {
 pub async fn scan_preview(
     Json(req): Json<ScanPreviewRequest>,
 ) -> Result<Json<ScanPreviewResponse>, (StatusCode, String)> {
-    let dir = req.directory.trim();
+    let dir = req.directory.trim().to_string();
     if dir.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "Directory path is required".into()));
     }
 
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Cannot read directory: {}", e)))?;
+    // Directory listing + parsing every .torrent is blocking I/O (and the
+    // directory may live on a slow/hung NAS mount) — run it off the runtime.
+    let (torrents, errors) = tokio::task::spawn_blocking(move || {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("Cannot read directory: {}", e))?;
 
-    let mut torrents = Vec::new();
-    let mut errors = Vec::new();
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|e| e == "torrent") {
-            match TorrentParser::parse_file(&path) {
-                Ok(f) => {
-                    torrents.push(ScanPreviewItem {
+        let mut torrents = Vec::new();
+        let mut errors = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "torrent") {
+                match TorrentParser::parse_file(&path) {
+                    Ok(f) => torrents.push(ScanPreviewItem {
                         name: f.metadata.name.clone(),
                         info_hash: f.metadata.info_hash.clone(),
                         total_size: f.metadata.total_size,
                         path: path.to_string_lossy().into_owned(),
-                    });
-                }
-                Err(e) => {
-                    errors.push(format!("{}: {}", path.display(), e));
+                    }),
+                    Err(e) => errors.push(format!("{}: {}", path.display(), e)),
                 }
             }
         }
-    }
+        Ok::<_, String>((torrents, errors))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Scan task panicked: {}", e)))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     Ok(Json(ScanPreviewResponse { torrents, errors }))
 }
@@ -795,6 +797,10 @@ pub async fn remove_torrent(
 
     state.download_manager.remove(&hash, delete_files).await
         .map_err(|_| StatusCode::NOT_FOUND)?;
+
+    // Stop seeding it too — otherwise the SeedingEngine keeps announcing the
+    // (now-removed, possibly deleted) torrent to trackers and serving pieces.
+    state.seeding_engine.remove(&hash).await;
 
     // Remove from database
     let _ = state.db.remove_torrent_state(&hash);
@@ -1002,38 +1008,49 @@ pub async fn scan_missing_metadata(
     let mut healthy = 0usize;
     let mut unreadable = Vec::new();
 
+    // Cheap one-pass probe of piece-hash presence. Only the (typically few)
+    // records that lack hashes get a full deserialize below; the healthy
+    // majority never pays the multi-MB parse cost.
+    let presence: std::collections::HashMap<String, bool> = state.db
+        .scan_piece_hash_presence()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .into_iter()
+        .collect();
+
     for st in &states {
-        match state.db.load_torrent_state(&st.info_hash) {
-            Ok(Some(full)) => {
-                let has_hashes = full.metadata
-                    .as_ref()
-                    .map(|m| !m.piece_hashes.is_empty())
-                    .unwrap_or(false);
-                if has_hashes {
-                    healthy += 1;
-                } else {
-                    let has_trackers = !st.trackers.is_empty()
-                        || full.metadata
-                            .as_ref()
-                            .map(|m| !m.all_trackers().is_empty())
-                            .unwrap_or(false);
-                    let entry = serde_json::json!({
-                        "info_hash": st.info_hash,
-                        "name": st.name,
-                        "trackers": st.trackers.len(),
-                    });
-                    if has_trackers || dht_available {
-                        broken_recoverable.push(entry);
-                    } else {
-                        broken_unrecoverable.push(entry);
-                    }
-                }
+        if presence.get(&st.info_hash).copied().unwrap_or(false) {
+            healthy += 1;
+            continue;
+        }
+
+        // No piece hashes — load the full record only for these to inspect
+        // metadata trackers for the recoverable/unrecoverable classification.
+        let metadata_has_trackers = match state.db.load_torrent_state(&st.info_hash) {
+            Ok(Some(full)) => full.metadata
+                .as_ref()
+                .map(|m| !m.all_trackers().is_empty())
+                .unwrap_or(false),
+            Ok(None) => {
+                unreadable.push(st.info_hash.clone());
+                continue;
             }
-            Ok(None) => unreadable.push(st.info_hash.clone()),
             Err(e) => {
                 tracing::warn!("scan: failed to load {}: {}", st.info_hash, e);
                 unreadable.push(st.info_hash.clone());
+                continue;
             }
+        };
+
+        let has_trackers = !st.trackers.is_empty() || metadata_has_trackers;
+        let entry = serde_json::json!({
+            "info_hash": st.info_hash,
+            "name": st.name,
+            "trackers": st.trackers.len(),
+        });
+        if has_trackers || dht_available {
+            broken_recoverable.push(entry);
+        } else {
+            broken_unrecoverable.push(entry);
         }
     }
 
@@ -1105,23 +1122,8 @@ async fn persist_torrent_state(state: &AppState, info_hash: &str) {
             .get_final_save_path(info_hash).await
             .unwrap_or_else(|| torrent.save_path.clone());
 
-        let torrent_state = TorrentState {
-            info_hash: torrent.info_hash.clone(),
-            name: torrent.name.clone(),
-            save_path,
-            torrent_file: torrent.torrent_file.clone(),
-            added_at: torrent.added_at.timestamp(),
-            completed: torrent.progress >= 1.0,
-            downloaded: torrent.downloaded,
-            uploaded: torrent.uploaded,
-            category: torrent.category.clone(),
-            tags: torrent.tags.clone(),
-            metadata: Some(torrent.metadata.clone()),
-            trackers: torrent.trackers.clone(),
-            status: Some(torrent.status.to_string()),
-            progress: Some(torrent.progress),
-            completed_at: torrent.completed_at.map(|dt| dt.timestamp()),
-        };
+        let completed = torrent.progress >= 1.0;
+        let torrent_state = TorrentState::from_managed(&torrent, save_path, completed);
         if let Err(e) = state.db.save_torrent_state(&torrent_state) {
             tracing::warn!("Failed to persist torrent state for {}: {}", info_hash, e);
         }
@@ -1139,7 +1141,7 @@ async fn maybe_register_seeding(state: &AppState, info_hash: &str) {
             let entry = SeedEntry {
                 info_hash: torrent.metadata.info_hash.clone(),
                 info_hash_bytes: bytes,
-                metadata: torrent.metadata.clone(),
+                metadata: std::sync::Arc::new(torrent.metadata.clone()),
                 save_path: torrent.save_path.clone(),
                 trackers: torrent.trackers.clone(),
                 total_size: torrent.metadata.total_size,
@@ -1232,29 +1234,44 @@ pub async fn import_qbittorrent(
             .ok_or((StatusCode::NOT_FOUND, "qBittorrent config not found. Provide a path.".to_string()))?
     };
 
-    let qbt_db = QBittorrentDatabase::new(&config_path);
+    let qbt_db = std::sync::Arc::new(QBittorrentDatabase::new(&config_path));
 
-    let result = qbt_db.import_all()
+    // Reading the qBittorrent SQLite DB and walking BT_backup is blocking,
+    // synchronous I/O — run it off the async runtime so a large or NAS-hosted
+    // backup can't pin a tokio worker and stall other requests.
+    let import_db = qbt_db.clone();
+    let result = tokio::task::spawn_blocking(move || import_db.import_all())
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Import task panicked: {}", e)))?
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Import failed: {}", e)))?;
 
     let mut imported = 0;
     let mut merged = 0;
     let mut errors = result.errors;
 
-    for qbt in &result.torrents {
-        // Try to find and parse the .torrent file
-        let torrent_file = qbt_db.find_torrent_file(&qbt.info_hash);
-        let metadata = if let Some(ref tf_path) = torrent_file {
-            match TorrentParser::parse_file(tf_path) {
-                Ok(f) => Some(f.metadata),
-                Err(e) => {
-                    errors.push(format!("Failed to parse {}: {}", qbt.name, e));
-                    continue;
-                }
+    // Locate and parse every torrent's .torrent file in ONE blocking pass
+    // rather than a thread-pool round-trip per torrent.
+    let find_db = qbt_db.clone();
+    let hashes: Vec<String> = result.torrents.iter().map(|q| q.info_hash.clone()).collect();
+    let parsed_all = tokio::task::spawn_blocking(move || {
+        hashes.into_iter().map(|info_hash| {
+            find_db.find_torrent_file(&info_hash)
+                .map(|tf| TorrentParser::parse_file(&tf).map(|f| f.metadata))
+        }).collect::<Vec<_>>()
+    }).await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Parse task panicked: {}", e)))?;
+
+    for (qbt, parsed) in result.torrents.iter().zip(parsed_all) {
+        let metadata = match parsed {
+            Some(Ok(md)) => Some(md),
+            Some(Err(e)) => {
+                errors.push(format!("Failed to parse {}: {}", qbt.name, e));
+                continue;
             }
-        } else {
-            errors.push(format!("No .torrent file found for {}", qbt.name));
-            continue;
+            None => {
+                errors.push(format!("No .torrent file found for {}", qbt.name));
+                continue;
+            }
         };
 
         if let Some(metadata) = metadata {
@@ -1393,36 +1410,39 @@ pub async fn list_categories(
     State(state): State<AppState>,
 ) -> Json<Vec<CategoryInfo>> {
     let config = state.config.read().await;
-    let torrents = state.download_manager.get_torrents().await;
+
+    // Count torrents per category in a single pass under the read lock, without
+    // cloning every ManagedTorrent (O(n) instead of the previous O(n²) filter).
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    state.download_manager.map_torrents(|t| t.category.clone()).await
+        .into_iter()
+        .flatten()
+        .filter(|c| !c.is_empty())
+        .for_each(|c| *counts.entry(c).or_insert(0) += 1);
 
     let mut infos: Vec<CategoryInfo> = config.categories.iter().map(|cat| {
-        let count = torrents.iter()
-            .filter(|t| t.category.as_deref() == Some(&cat.name))
-            .count();
         CategoryInfo {
             name: cat.name.clone(),
             save_subpath: cat.save_subpath.clone(),
             save_path: config.category_save_path(&cat.name).display().to_string(),
-            torrent_count: count,
+            torrent_count: counts.get(&cat.name).copied().unwrap_or(0),
         }
     }).collect();
 
-    // Also report any ad-hoc categories that exist on torrents but aren't
-    // in the configured list (e.g. from older imports)
-    for t in &torrents {
-        if let Some(ref cat) = t.category {
-            if !cat.is_empty() && !infos.iter().any(|i| i.name == *cat) {
-                let count = torrents.iter()
-                    .filter(|t2| t2.category.as_deref() == Some(cat.as_str()))
-                    .count();
-                infos.push(CategoryInfo {
-                    name: cat.clone(),
-                    save_subpath: None,
-                    save_path: config.category_save_path(cat).display().to_string(),
-                    torrent_count: count,
-                });
-            }
-        }
+    // Also report any ad-hoc categories present on torrents but not in the
+    // configured list (e.g. from older imports). Sort for a stable response
+    // order (HashMap iteration order is non-deterministic).
+    let mut ad_hoc: Vec<(&String, &usize)> = counts.iter()
+        .filter(|(cat, _)| !infos.iter().any(|i| i.name == **cat))
+        .collect();
+    ad_hoc.sort_by(|a, b| a.0.cmp(b.0));
+    for (cat, count) in ad_hoc {
+        infos.push(CategoryInfo {
+            name: cat.clone(),
+            save_subpath: None,
+            save_path: config.category_save_path(cat).display().to_string(),
+            torrent_count: *count,
+        });
     }
 
     Json(infos)
@@ -1496,18 +1516,23 @@ pub async fn remove_category(
     drop(config);
 
     let torrents = state.download_manager.get_torrents().await;
+    let mut batch: Vec<TorrentState> = Vec::new();
     for t in &torrents {
         if t.category.as_deref() == Some(name.as_str()) {
             let _ = state.download_manager
                 .set_category(&t.info_hash, None, t.save_path.clone())
                 .await;
 
-            // Update persisted state
-            if let Ok(Some(mut ts)) = state.db.get_torrent_state(&t.info_hash) {
-                ts.category = None;
-                let _ = state.db.save_torrent_state(&ts);
-            }
+            // Build the updated persisted record from the in-memory torrent
+            // (piece_hashes are merged back on write for stripped records),
+            // and flush all of them in a single transaction below.
+            let mut ts = TorrentState::from_managed(t, t.save_path.clone(), t.progress >= 1.0);
+            ts.category = None;
+            batch.push(ts);
         }
+    }
+    if !batch.is_empty() {
+        let _ = state.db.save_torrent_states(&batch);
     }
 
     Ok(Json(serde_json::json!({

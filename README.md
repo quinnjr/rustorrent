@@ -76,6 +76,7 @@ Defaults on first run:
 | Variable | Purpose | Default |
 |---|---|---|
 | `RUSTORRENT_DATA` | Data & database directory | `./data` |
+| `RUSTORRENT_COMPACT_ON_START` | If set, compact the redb database on startup to reclaim space (can be slow on a large DB) | unset |
 | `RUST_LOG` | Tracing filter | `rustorrent=info,tower_http=info` |
 
 ## REST API

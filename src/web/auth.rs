@@ -133,6 +133,9 @@ fn load_or_create_secret(path: &PathBuf) -> Vec<u8> {
     if let Ok(data) = std::fs::read(path) {
         if data.len() >= 32 {
             tracing::debug!("Loaded JWT secret from {}", path.display());
+            // Tighten permissions on an existing secret that a previous version
+            // (or an attacker pre-creating the path) may have left world-readable.
+            tighten_secret_perms(path);
             return data;
         }
         tracing::warn!(
@@ -148,11 +151,12 @@ fn load_or_create_secret(path: &PathBuf) -> Vec<u8> {
         *b = rand::random();
     }
 
-    // Persist it.
+    // Persist it with owner-only permissions — anyone who can read this file
+    // can forge admin tokens, so it must never be world-readable.
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    match std::fs::write(path, &secret) {
+    match write_secret_file(path, &secret) {
         Ok(()) => tracing::info!("Generated new JWT secret at {}", path.display()),
         Err(e) => tracing::warn!(
             "Failed to persist JWT secret to {} (tokens will not survive restart): {}",
@@ -162,6 +166,47 @@ fn load_or_create_secret(path: &PathBuf) -> Vec<u8> {
     }
 
     secret
+}
+
+/// Write the secret file with mode 0600 on Unix (owner read/write only).
+fn write_secret_file(path: &PathBuf, secret: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(secret)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, secret)
+    }
+}
+
+/// Ensure an existing secret file is mode 0600 (owner-only). Best-effort:
+/// logs a warning on failure but does not abort startup.
+fn tighten_secret_perms(path: &PathBuf) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+                    tracing::warn!("Could not tighten permissions on JWT secret {}: {}", path.display(), e);
+                } else {
+                    tracing::info!("Tightened JWT secret {} to mode 0600", path.display());
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    { let _ = path; }
 }
 
 /// Current Unix timestamp in seconds.

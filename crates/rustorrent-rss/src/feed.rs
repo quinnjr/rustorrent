@@ -10,14 +10,19 @@ use crate::config::FeedConfig;
 /// "Complete Series", episode ranges like "01-12" or "S01-S03"), as
 /// opposed to a single-episode release.
 static BATCH_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    // Episode ranges only count as a batch when the end of the range is at
+    // least two digits (>= 10). Requiring `\d{2,4}` on the right-hand side
+    // avoids false positives on single-episode titles that merely end in a
+    // small range like "1-2" or "Part 1-2", while still catching real batch
+    // ranges such as "01-12", "1071-1090", and tilde ranges like "01~24".
     Regex::new(
         r"(?ix)
-        \b(batch|complete\s*series|complete\s*season)\b
-        | \bS\d{1,2}\s*-\s*S?\d{1,2}\b
-        | \b(?:vol(?:ume)?\.?|season)\s*\d+\s*-\s*\d+\b
-        | \(\s*\d{1,3}\s*-\s*\d{1,3}\s*\)
-        | \[\s*\d{1,3}\s*-\s*\d{1,3}\s*\]
-        | \b\d{1,3}\s*-\s*\d{1,3}\s*(?:\)|\]|$)
+        \b(batch|complete\s*series|complete\s*season|complete\s*collection)\b
+        | \bS\d{1,2}\s*[-~]\s*S?\d{1,2}\b
+        | \b(?:vol(?:ume)?\.?|season)\s*\d+\s*[-~]\s*\d+\b
+        | \(\s*\d{1,4}\s*[-~]\s*\d{2,4}\s*\)
+        | \[\s*\d{1,4}\s*[-~]\s*\d{2,4}\s*\]
+        | \b\d{1,4}\s*[-~]\s*\d{2,4}\s*(?:\)|\]|$)
         ",
     )
     .expect("static batch pattern is valid regex")
@@ -88,10 +93,10 @@ pub async fn fetch_and_match(
         }
 
         if feed_config.exclude_batch && is_batch_release(title) {
-            tracing::debug!(
+            tracing::info!(
                 feed = label,
                 title = title,
-                "Skipping batch/season release"
+                "Skipping batch/season release (individual episodes preferred)"
             );
             continue;
         }
@@ -187,5 +192,21 @@ mod tests {
         ));
         assert!(is_batch_release("[Group] My Anime Show (01-24) [1080p]"));
         assert!(is_batch_release("[Group] My Anime Show S01-S03 [1080p]"));
+    }
+
+    #[test]
+    fn test_tilde_and_wide_ranges_detected() {
+        // Anime trackers commonly use tilde ranges.
+        assert!(is_batch_release("[Group] My Anime Show (01~24) [1080p]"));
+        // Four-digit absolute episode ranges (long-running series).
+        assert!(is_batch_release("[Group] Long Show (1071-1090) [1080p]"));
+    }
+
+    #[test]
+    fn test_small_range_not_false_positive() {
+        // A single episode whose title merely ends in a small range must not
+        // be misclassified as a batch and silently dropped forever.
+        assert!(!is_batch_release("[Group] Ranma 1-2 - 07 (1080p).mkv"));
+        assert!(!is_batch_release("[Group] Show - Part 1-2 (1080p).mkv"));
     }
 }

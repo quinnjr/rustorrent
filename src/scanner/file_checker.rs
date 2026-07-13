@@ -110,8 +110,12 @@ impl FileChecker {
                     files_present += 1;
                     if status.is_complete() {
                         bytes_present += file_info.size;
-                    } else if let FileStatus::SizeMismatch { actual, .. } = &status {
-                        bytes_present += *actual;
+                    } else if let FileStatus::SizeMismatch { actual, expected } = &status {
+                        // Count at most the expected size — otherwise an
+                        // oversized file could paper over an undersized one and
+                        // push `bytes_present >= bytes_total` to a false
+                        // "complete".
+                        bytes_present += (*actual).min(*expected);
                     }
                 }
             }
@@ -151,22 +155,27 @@ impl FileChecker {
     
     /// Check a single file
     fn check_file(&self, path: &Path, file_info: &FileInfo) -> FileStatus {
-        // Check if file exists
-        if !path.exists() {
-            return FileStatus::Missing;
-        }
-        
-        // Get file metadata
-        let metadata = match fs::metadata(path) {
+        // Fetch metadata with a single syscall (avoids an exists()+metadata()
+        // TOCTOU). When symlinks are not to be followed, use lstat so a
+        // symlink pointing at some right-sized unrelated file isn't accepted
+        // as the torrent's data.
+        let metadata = if self.options.follow_symlinks {
+            fs::metadata(path)
+        } else {
+            fs::symlink_metadata(path)
+        };
+        let metadata = match metadata {
             Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileStatus::Missing,
             Err(e) => return FileStatus::Error(e.to_string()),
         };
-        
-        // Check if it's a file
+
+        // A symlink here (only reachable when follow_symlinks is false) is not
+        // the actual file.
         if !metadata.is_file() {
-            return FileStatus::Error("Not a file".to_string());
+            return FileStatus::Error("Not a regular file".to_string());
         }
-        
+
         let actual_size = metadata.len();
         let expected_size = file_info.size;
         

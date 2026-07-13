@@ -228,24 +228,13 @@ impl DownloadEngine {
                                 task.state = DownloadState::Queued;
                                 task.torrent.status = TorrentStatus::Queued;
 
-                                // Persist the enriched metadata to DB.
-                                let ts = crate::config::TorrentState {
-                                    info_hash: task.torrent.info_hash.clone(),
-                                    name: task.torrent.name.clone(),
-                                    save_path: task.torrent.save_path.clone(),
-                                    torrent_file: task.torrent.torrent_file.clone(),
-                                    added_at: task.torrent.added_at.timestamp(),
-                                    completed: false,
-                                    downloaded: task.torrent.downloaded,
-                                    uploaded: task.torrent.uploaded,
-                                    category: task.torrent.category.clone(),
-                                    tags: task.torrent.tags.clone(),
-                                    metadata: Some(enriched),
-                                    trackers: task.torrent.trackers.clone(),
-                                    status: Some("Queued".to_string()),
-                                    progress: Some(0.0),
-                                    completed_at: task.torrent.completed_at.map(|dt| dt.timestamp()),
-                                };
+                                // Persist the enriched metadata to DB. The task
+                                // already carries the enriched metadata/status,
+                                // so build from it and pin progress to 0.0.
+                                let mut ts = crate::config::TorrentState::from_managed(
+                                    &task.torrent, task.torrent.save_path.clone(), false,
+                                );
+                                ts.progress = Some(0.0);
                                 if let Err(e) = db.save_torrent_state(&ts) {
                                     tracing::warn!(
                                         "Failed to persist enriched metadata for {}: {}",
@@ -632,7 +621,6 @@ impl DownloadEngine {
 
                 for ss in &seed_stats {
                     if let Some(task) = tasks.get_mut(&ss.info_hash) {
-                        let prev_uploaded = task.torrent.uploaded;
                         let speed = if let Some((prev, prev_t)) = last_bytes.get(&ss.info_hash) {
                             let elapsed = now.duration_since(*prev_t).as_secs_f64();
                             if elapsed > 0.5 {
@@ -644,15 +632,24 @@ impl DownloadEngine {
                         } else {
                             0
                         };
-                        if ss.uploaded != prev_uploaded {
-                            last_bytes.insert(ss.info_hash.clone(), (ss.uploaded, now));
-                        }
+                        // Refresh the sample every tick (not only when bytes
+                        // changed) so a resumed upload after an idle gap isn't
+                        // measured against a stale timestamp — matching the
+                        // download-speed path.
+                        last_bytes.insert(ss.info_hash.clone(), (ss.uploaded, now));
 
                         task.torrent.uploaded = ss.uploaded;
                         task.torrent.upload_speed = speed;
                         task.torrent.peers = ss.peer_count as usize;
                     }
                 }
+
+                // Drop rate-tracking entries for torrents that are no longer
+                // downloading or seeding, so this map doesn't grow unbounded
+                // over a long-running process as torrents cycle out.
+                last_bytes.retain(|hash, _| {
+                    active_sessions.contains_key(hash) || seed_hashes.contains(hash.as_str())
+                });
             }
         }
     }
@@ -715,7 +712,7 @@ impl DownloadEngine {
         Some(SeedEntry {
             info_hash: task.torrent.info_hash.clone(),
             info_hash_bytes: bytes,
-            metadata: task.torrent.metadata.clone(),
+            metadata: Arc::new(task.torrent.metadata.clone()),
             save_path: task.torrent.save_path.clone(),
             trackers: task.torrent.trackers.clone(),
             total_size: task.torrent.metadata.total_size,
@@ -1047,7 +1044,10 @@ impl Drop for PeerCountGuard {
 struct TorrentSession {
     info_hash: String,
     info_hash_bytes: [u8; 20],
-    metadata: TorrentMetadata,
+    /// Immutable for the session's lifetime; `Arc` so the per-piece disk
+    /// writer can share it into `spawn_blocking` without deep-copying the
+    /// file list every piece.
+    metadata: Arc<TorrentMetadata>,
     save_path: PathBuf,
     trackers: Vec<String>,
     peer_id: [u8; 20],
@@ -1092,7 +1092,7 @@ impl TorrentSession {
         Self {
             info_hash,
             info_hash_bytes,
-            metadata,
+            metadata: Arc::new(metadata),
             save_path,
             trackers,
             peer_id,
@@ -1166,7 +1166,7 @@ impl TorrentSession {
 
                     let data = match read_piece_from_disk_inner(
                         piece_idx, piece_length, total_size, num_pieces,
-                        &files, &name, is_single, &save_path,
+                        files, name, is_single, save_path,
                     ).await {
                         Ok(d) => d,
                         Err(_) => return,
@@ -1227,16 +1227,21 @@ impl TorrentSession {
                 AnnounceEvent::None
             };
 
-            let left = {
+            let (left, downloaded) = {
                 let t = self.piece_tracker.lock().unwrap();
-                t.total_size - t.verified_bytes
+                (t.total_size - t.verified_bytes, t.verified_bytes)
             };
 
             let mut client =
                 TrackerClient::with_client(self.info_hash.clone(), self.trackers.clone(), Some(self.http_client.clone()));
             client.set_peer_id(self.peer_id);
             client.set_port(self.listen_port);
-            client.set_stats(0, 0, left);
+            client.set_stats(0, downloaded, left);
+
+            // Default re-announce interval; overridden by whatever the tracker
+            // asks for so we don't hammer (and get banned by) trackers that
+            // mandate a longer minimum interval.
+            let mut reannounce = TRACKER_REANNOUNCE;
 
             match client.announce(event).await {
                 Ok(resp) => {
@@ -1251,6 +1256,12 @@ impl TorrentSession {
                             self.metadata.name,
                             known.len(),
                         );
+                    }
+                    // Respect the tracker-supplied interval, clamped to a sane
+                    // window so a hostile value can't stall or hammer us.
+                    if resp.interval > 0 {
+                        let secs = (resp.interval as u64).clamp(60, 3600);
+                        reannounce = Duration::from_secs(secs);
                     }
                     let _ = self.event_tx.send(DownloadEvent::TrackerResponse {
                         info_hash: self.info_hash.clone(),
@@ -1288,7 +1299,7 @@ impl TorrentSession {
                 }
             }
 
-            tokio::time::sleep(TRACKER_REANNOUNCE).await;
+            tokio::time::sleep(reannounce).await;
         }
     }
 
@@ -1639,7 +1650,7 @@ impl TorrentSession {
                                 if let Err(e) = write_piece_to_disk(
                                     piece_idx,
                                     pd,
-                                    &self.metadata,
+                                    self.metadata.clone(),
                                     &self.save_path,
                                 )
                                 .await
@@ -2228,40 +2239,17 @@ async fn recv_msg(stream: &mut BufReader<TcpStream>) -> Result<Message> {
 //  Disk I/O helpers
 // ═══════════════════════════════════════════════════════════════════
 
-/// Read a piece from disk (delegates to inner function with extracted fields).
-async fn read_piece_from_disk(
-    piece_idx: usize,
-    metadata: &TorrentMetadata,
-    save_path: &Path,
-) -> Result<Vec<u8>> {
-    read_piece_from_disk_inner(
-        piece_idx,
-        metadata.piece_length,
-        metadata.total_size,
-        metadata.num_pieces,
-        &metadata.files,
-        &metadata.name,
-        metadata.is_single_file,
-        save_path,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn read_piece_from_disk_inner(
     piece_idx: usize,
     piece_length: u64,
     total_size: u64,
     num_pieces: usize,
-    files: &[crate::torrent::FileInfo],
-    name: &str,
+    files: Arc<Vec<crate::torrent::FileInfo>>,
+    name: Arc<String>,
     is_single: bool,
-    save_path: &Path,
+    save_path: Arc<PathBuf>,
 ) -> Result<Vec<u8>> {
-    let files = files.to_vec();
-    let name = name.to_string();
-    let save_path = save_path.to_path_buf();
-
     let actual_length = if piece_idx == num_pieces - 1 {
         let rem = total_size % piece_length;
         if rem == 0 { piece_length } else { rem }
@@ -2277,14 +2265,14 @@ async fn read_piece_from_disk_inner(
         let mut buf_pos = 0usize;
         let mut file_offset_cursor = 0u64;
 
-        for file_info in &files {
+        for file_info in files.iter() {
             let file_end = file_offset_cursor + file_info.size;
             if abs_offset + buf_pos as u64 >= file_end {
                 file_offset_cursor = file_end;
                 continue;
             }
 
-            let file_path = resolve_file_path(&save_path, &name, &file_info.path, is_single);
+            let file_path = resolve_file_path(save_path.as_path(), name.as_str(), &file_info.path, is_single);
 
             let offset_in_file =
                 (abs_offset + buf_pos as u64).saturating_sub(file_offset_cursor);
@@ -2314,13 +2302,11 @@ async fn read_piece_from_disk_inner(
 async fn write_piece_to_disk(
     piece_idx: usize,
     data: Vec<u8>,
-    metadata: &TorrentMetadata,
+    metadata: Arc<TorrentMetadata>,
     save_path: &Path,
 ) -> Result<()> {
     let piece_length = metadata.piece_length;
     let abs_offset = piece_idx as u64 * piece_length;
-    let files = metadata.files.clone();
-    let name = metadata.name.clone();
     let is_single = metadata.is_single_file;
     let save_path = save_path.to_path_buf();
 
@@ -2329,19 +2315,19 @@ async fn write_piece_to_disk(
         let mut buf_pos = 0usize;
         let mut file_offset_cursor = 0u64;
 
-        for file_info in &files {
+        for file_info in metadata.files.iter() {
             let file_end = file_offset_cursor + file_info.size;
             if abs_offset + buf_pos as u64 >= file_end {
                 file_offset_cursor = file_end;
                 continue;
             }
 
-            let file_path = resolve_file_path(&save_path, &name, &file_info.path, is_single);
+            let file_path = resolve_file_path(&save_path, &metadata.name, &file_info.path, is_single);
 
             if file_path.is_dir() {
                 anyhow::bail!(
                     "Resolved path is a directory (file_info.path={:?}, is_single={}, name={}): {}",
-                    file_info.path, is_single, name, file_path.display(),
+                    file_info.path, is_single, metadata.name, file_path.display(),
                 );
             }
 

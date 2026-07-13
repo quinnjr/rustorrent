@@ -33,7 +33,9 @@ pub struct SeedEntry {
     pub info_hash: String,
     /// Raw 20-byte info hash for the wire protocol.
     pub info_hash_bytes: [u8; 20],
-    pub metadata: TorrentMetadata,
+    /// `Arc` so serving a block doesn't deep-copy the file list every
+    /// 16 KiB request across all connected leechers.
+    pub metadata: Arc<TorrentMetadata>,
     pub save_path: PathBuf,
     pub trackers: Vec<String>,
     pub total_size: u64,
@@ -415,12 +417,11 @@ impl SeedingEngine {
         begin: u32,
         length: u32,
     ) -> Result<Vec<u8>> {
-        let meta = &entry.metadata;
         let save_path = entry.save_path.clone();
-        let piece_length = meta.piece_length;
-        let files = meta.files.clone();
-        let name = meta.name.clone();
-        let is_single = meta.is_single_file;
+        let piece_length = entry.metadata.piece_length;
+        let is_single = entry.metadata.is_single_file;
+        // Arc clone (refcount bump) rather than a deep copy of the file list.
+        let metadata = entry.metadata.clone();
 
         // Calculate the absolute byte offset within the torrent.
         let abs_offset = piece_index as u64 * piece_length + begin as u64;
@@ -432,14 +433,14 @@ impl SeedingEngine {
             let mut buf_pos = 0usize;
             let mut file_offset_cursor = 0u64;
 
-            for file_info in &files {
+            for file_info in metadata.files.iter() {
                 let file_end = file_offset_cursor + file_info.size;
                 if abs_offset + buf_pos as u64 >= file_end {
                     file_offset_cursor = file_end;
                     continue;
                 }
 
-                let file_path = super::resolve_file_path(&save_path, &name, &file_info.path, is_single);
+                let file_path = super::resolve_file_path(&save_path, &metadata.name, &file_info.path, is_single);
 
                 let offset_in_file =
                     (abs_offset + buf_pos as u64).saturating_sub(file_offset_cursor);
@@ -738,10 +739,18 @@ impl SeedingEngine {
 
             tracing::info!("Announce cycle complete");
 
-            // Prune stale entries from connected_addrs periodically
+            // `connected_addrs` entries are removed when each connection ends
+            // (see `connect_to_peer`), so under normal churn the set tracks
+            // only live connections and stays small. Hitting this cap means
+            // entries are leaking; clear as an OOM backstop but log it, since
+            // wiping the set also drops dedup for currently-live connections.
             let max_tracked = 50_000;
             let mut set = connected_addrs.write().await;
             if set.len() > max_tracked {
+                tracing::warn!(
+                    "connected_addrs exceeded {} entries — clearing (possible connection-tracking leak)",
+                    max_tracked
+                );
                 set.clear();
             }
         }

@@ -96,6 +96,13 @@ impl Piece {
     pub fn mark_received(&mut self, block_offset: u64, length: u64) {
         let block_index = (block_offset / Self::BLOCK_SIZE) as usize;
         if block_index < self.blocks.len() {
+            // Only count a block once. A duplicate block from another peer
+            // would otherwise inflate `downloaded` and make `is_complete()`
+            // fire before every block has actually arrived, triggering a
+            // premature (failing) hash check.
+            if self.blocks[block_index] == BlockState::Received {
+                return;
+            }
             self.blocks[block_index] = BlockState::Received;
             self.downloaded += length;
         }

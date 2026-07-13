@@ -17,7 +17,7 @@ use std::{convert::Infallible, time::Duration};
 use tokio::sync::broadcast;
 
 use super::AppState;
-use crate::download::DownloadEvent;
+use crate::download::{DownloadEvent, DownloadManager};
 
 pub async fn sse_handler(
     State(state): State<AppState>,
@@ -26,12 +26,65 @@ pub async fn sse_handler(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
+/// Compute the periodic stats payload once and serialize it. This is shared by
+/// the single global producer task (see [`spawn_stats_producer`]) so that N
+/// connected SSE clients don't each independently clone the whole torrent list
+/// and re-serialize it every tick.
+pub async fn compute_stats_json(dm: &DownloadManager) -> Option<String> {
+    let stats = dm.get_stats().await;
+    // Map straight to the lightweight per-torrent shape under the read lock —
+    // never clone the full ManagedTorrent (file list, trackers, tags) just to
+    // read nine scalar fields every 2 s.
+    let torrents = dm.map_torrents(|t| TorrentUpdate {
+        info_hash: t.info_hash.clone(),
+        progress: t.progress,
+        status: t.status.to_string(),
+        download_speed: t.download_speed,
+        upload_speed: t.upload_speed,
+        peers: t.peers,
+        seeds: t.seeds,
+        downloaded: t.downloaded,
+        uploaded: t.uploaded,
+    }).await;
+
+    let payload = StatsPayload {
+        download_speed: stats.download_speed,
+        upload_speed: stats.upload_speed,
+        active_torrents: stats.active_torrents,
+        total_peers: stats.total_peers,
+        torrents,
+    };
+
+    serde_json::to_string(&payload).ok()
+}
+
+/// Spawn the single task that refreshes the shared stats snapshot every 2 s.
+/// SSE handlers read the latest value from the returned watch receiver.
+pub fn spawn_stats_producer(
+    dm: std::sync::Arc<DownloadManager>,
+) -> tokio::sync::watch::Receiver<String> {
+    let (tx, rx) = tokio::sync::watch::channel(String::new());
+    tokio::spawn(async move {
+        // Single global producer that runs for the process lifetime — `AppState`
+        // holds a permanent receiver, so the channel never closes. Each SSE
+        // handler clones that receiver and reads the latest value.
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            interval.tick().await;
+            if let Some(json) = compute_stats_json(&dm).await {
+                let _ = tx.send(json);
+            }
+        }
+    });
+    rx
+}
+
 fn build_stream(
     state: AppState,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     async_stream::stream! {
         let mut event_rx = state.event_tx.subscribe();
-        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        let mut stats_rx = state.stats_rx.clone();
 
         loop {
             tokio::select! {
@@ -51,43 +104,18 @@ fn build_stream(
                     }
                 }
 
-                _ = interval.tick() => {
-                    if let Some(sse_event) = stats_event(&state).await {
-                        yield Ok(sse_event);
+                changed = stats_rx.changed() => {
+                    if changed.is_err() {
+                        break; // producer gone
+                    }
+                    let json = stats_rx.borrow_and_update().clone();
+                    if !json.is_empty() {
+                        yield Ok(Event::default().event("stats_update").data(json));
                     }
                 }
             }
         }
     }
-}
-
-async fn stats_event(state: &AppState) -> Option<Event> {
-    let stats = state.download_manager.get_stats().await;
-    let torrents = state.download_manager.get_torrents().await;
-
-    let payload = StatsPayload {
-        download_speed: stats.download_speed,
-        upload_speed: stats.upload_speed,
-        active_torrents: stats.active_torrents,
-        total_peers: stats.total_peers,
-        torrents: torrents
-            .iter()
-            .map(|t| TorrentUpdate {
-                info_hash: t.info_hash.clone(),
-                progress: t.progress,
-                status: t.status.to_string(),
-                download_speed: t.download_speed,
-                upload_speed: t.upload_speed,
-                peers: t.peers,
-                seeds: t.seeds,
-                downloaded: t.downloaded,
-                uploaded: t.uploaded,
-            })
-            .collect(),
-    };
-
-    let json = serde_json::to_string(&payload).ok()?;
-    Some(Event::default().event("stats_update").data(json))
 }
 
 fn event_to_sse(event: &DownloadEvent) -> Option<Event> {

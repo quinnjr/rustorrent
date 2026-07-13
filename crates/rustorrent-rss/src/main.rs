@@ -286,13 +286,13 @@ async fn poll_cycle(
                     item.category
                 );
                 // Still mark as seen in dry-run so repeated dry-runs don't re-report
-                seen.mark_seen(state::SeenItem {
+                seen.mark_seen_deferred(state::SeenItem {
                     id: item.id,
                     title: item.title,
                     feed: item.feed_label,
                     category: item.category,
                     seen_at: Utc::now(),
-                })?;
+                });
                 total_new += 1;
                 continue;
             }
@@ -332,14 +332,15 @@ async fn poll_cycle(
                         );
                     }
 
-                    // Mark as seen only after successful submission
-                    seen.mark_seen(state::SeenItem {
+                    // Mark as seen only after successful submission (flushed
+                    // once at the end of the cycle).
+                    seen.mark_seen_deferred(state::SeenItem {
                         id: item.id,
                         title: item.title,
                         feed: item.feed_label,
                         category: item.category,
                         seen_at: Utc::now(),
-                    })?;
+                    });
                     total_new += 1;
                 }
                 Err(e) => {
@@ -352,6 +353,11 @@ async fn poll_cycle(
                 }
             }
         }
+    }
+
+    // Persist all newly-seen items once per cycle rather than per item.
+    if total_new > 0 {
+        seen.flush()?;
     }
 
     if total_new > 0 {
