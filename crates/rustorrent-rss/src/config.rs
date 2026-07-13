@@ -54,6 +54,12 @@ pub struct FeedConfig {
     /// Optional: also match against the item description.
     #[serde(default)]
     pub search_description: bool,
+
+    /// Skip items that look like batch/season releases (e.g. "Batch",
+    /// "Complete", episode ranges like "01-12") instead of a single
+    /// episode. Default: true.
+    #[serde(default = "default_true")]
+    pub exclude_batch: bool,
 }
 
 fn default_api_url() -> String {
@@ -131,6 +137,7 @@ poll_interval = 300
 # - category:           Category to assign (created automatically if needed)
 # - enabled:            Optional, defaults to true
 # - search_description: Optional, also match against item description
+# - exclude_batch:       Optional, skip batch/season releases (default: true)
 
 [feeds.linux-isos]
 url = "https://distrowatch.com/news/torrents.xml"
@@ -142,6 +149,12 @@ url = "https://example.com/movies/rss"
 search = "(?i)1080p\\.bluray"
 category = "Movies"
 enabled = false
+
+[feeds.example-anime]
+url = "https://example.com/anime/rss"
+search = "(?i)my-anime-show"
+category = "Anime"
+exclude_batch = true
 "#
     }
 }
@@ -187,9 +200,10 @@ mod tests {
     #[test]
     fn test_parse_sample_config() {
         let config: Config = toml::from_str(Config::sample()).unwrap();
-        assert_eq!(config.feeds.len(), 2);
+        assert_eq!(config.feeds.len(), 3);
         assert!(config.feeds.contains_key("linux-isos"));
         assert!(config.feeds.contains_key("example-movies"));
+        assert!(config.feeds.contains_key("example-anime"));
 
         let linux = &config.feeds["linux-isos"];
         assert_eq!(linux.category, "Linux ISOs");
@@ -197,6 +211,9 @@ mod tests {
 
         let movies = &config.feeds["example-movies"];
         assert!(!movies.enabled);
+
+        let anime = &config.feeds["example-anime"];
+        assert!(anime.exclude_batch);
     }
 
     #[test]
@@ -210,6 +227,7 @@ mod tests {
                     category: "Test".to_string(),
                     enabled: true,
                     search_description: false,
+                    exclude_batch: true,
                 },
             )]),
             ..Config::default()
@@ -228,6 +246,7 @@ mod tests {
                     category: "Test".to_string(),
                     enabled: true,
                     search_description: false,
+                    exclude_batch: true,
                 },
             )]),
             ..Config::default()
@@ -268,5 +287,6 @@ mod tests {
         let feed = &config.feeds["test"];
         assert!(feed.enabled);
         assert!(!feed.search_description);
+        assert!(feed.exclude_batch);
     }
 }

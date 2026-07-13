@@ -1,13 +1,18 @@
 type BValue = number | Uint8Array | BValue[] | BDict;
 type BDict = Map<string, BValue>;
 
+// Module-level singletons — constructing a TextDecoder/Encoder per call adds
+// up when decoding a torrent with thousands of file-path segments.
+const DECODER = new TextDecoder();
+const ENCODER = new TextEncoder();
+
 function decode(buf: Uint8Array, offset: number): [BValue, number] {
   const ch = buf[offset];
 
   if (ch === 0x69) {
     // 'i' — integer
     const end = buf.indexOf(0x65, offset + 1); // 'e'
-    const str = new TextDecoder().decode(buf.slice(offset + 1, end));
+    const str = DECODER.decode(buf.slice(offset + 1, end));
     return [parseInt(str, 10), end + 1];
   }
 
@@ -30,7 +35,7 @@ function decode(buf: Uint8Array, offset: number): [BValue, number] {
     while (buf[pos] !== 0x65) {
       const [key, kNext] = decode(buf, pos);
       const [val, vNext] = decode(buf, kNext);
-      dict.set(new TextDecoder().decode(key as Uint8Array), val);
+      dict.set(DECODER.decode(key as Uint8Array), val);
       pos = vNext;
     }
     return [dict, pos + 1];
@@ -38,14 +43,14 @@ function decode(buf: Uint8Array, offset: number): [BValue, number] {
 
   // byte string: <length>:<data>
   const colonIdx = buf.indexOf(0x3a, offset);
-  const lenStr = new TextDecoder().decode(buf.slice(offset, colonIdx));
+  const lenStr = DECODER.decode(buf.slice(offset, colonIdx));
   const len = parseInt(lenStr, 10);
   const start = colonIdx + 1;
   return [buf.slice(start, start + len), start + len];
 }
 
 function findInfoSpan(buf: Uint8Array): [number, number] | null {
-  const marker = new TextEncoder().encode("4:info");
+  const marker = ENCODER.encode("4:info");
   for (let i = 0; i < buf.length - marker.length; i++) {
     let match = true;
     for (let j = 0; j < marker.length; j++) {
@@ -95,7 +100,7 @@ export async function parseTorrentFile(file: File): Promise<TorrentPreviewInfo> 
 
   const nameBytes = info.get("name") as Uint8Array | undefined;
   const name = nameBytes
-    ? new TextDecoder().decode(nameBytes)
+    ? DECODER.decode(nameBytes)
     : file.name.replace(/\.torrent$/i, "");
 
   let totalSize = 0;
@@ -108,7 +113,7 @@ export async function parseTorrentFile(file: File): Promise<TorrentPreviewInfo> 
       totalSize += length;
       const pathList = fd.get("path") as BValue[] | undefined;
       const path = pathList
-        ? pathList.map((p) => new TextDecoder().decode(p as Uint8Array)).join("/")
+        ? pathList.map((p) => DECODER.decode(p as Uint8Array)).join("/")
         : `file_${fileEntries.length}`;
       fileEntries.push({ path, size: length });
     }

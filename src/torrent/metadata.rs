@@ -120,14 +120,14 @@ impl TorrentMetadata {
         trackers
     }
     
-    /// Get the expected path for a file on disk
+    /// Get the expected path for a file on disk.
+    ///
+    /// Delegates to [`crate::download::resolve_file_path`] so that the
+    /// attacker-controlled torrent `name` and per-file paths are sanitized
+    /// against directory traversal, identically to the download/scan paths.
     pub fn file_path(&self, file_index: usize, base_path: &Path) -> Option<PathBuf> {
         self.files.get(file_index).map(|f| {
-            if self.is_single_file {
-                base_path.join(&f.path)
-            } else {
-                base_path.join(&self.name).join(&f.path)
-            }
+            crate::download::resolve_file_path(base_path, &self.name, &f.path, self.is_single_file)
         })
     }
 }
@@ -211,7 +211,7 @@ mod tests {
         #[test]
         fn test_priority_clone() {
             let priority = FilePriority::High;
-            let cloned = priority.clone();
+            let cloned = priority;
             assert_eq!(priority, cloned);
         }
     }
@@ -246,7 +246,7 @@ mod tests {
             metadata.announce_list.push(vec![metadata.announce.clone().unwrap()]);
             
             let trackers = metadata.all_trackers();
-            let unique_count = trackers.len();
+            let _unique_count = trackers.len();
             
             // Count should not increase for duplicates
             let announce_url = metadata.announce.as_ref().unwrap();

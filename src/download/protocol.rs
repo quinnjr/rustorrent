@@ -579,7 +579,13 @@ fn find_bencode_dict_end(data: &[u8]) -> Option<usize> {
                 if i < data.len() && data[i] == b':' {
                     let len_str = std::str::from_utf8(&data[start..i]).ok()?;
                     let len: usize = len_str.parse().ok()?;
-                    i += 1 + len; // skip ':' + string content
+                    // Guard against a crafted length overflowing the index (or
+                    // pointing past the buffer), which would otherwise wrap in
+                    // release builds and spin this scan forever.
+                    i = i.checked_add(1)?.checked_add(len)?;
+                    if i > data.len() {
+                        return None;
+                    }
                 } else {
                     return None;
                 }
@@ -1092,7 +1098,7 @@ mod tests {
             let payload = build_extension_handshake(Some(6881), false);
             let hs = parse_extension_handshake(&payload).unwrap();
 
-            assert!(hs.m.get("ut_pex").is_none());
+            assert!(!hs.m.contains_key("ut_pex"));
             assert_eq!(hs.p, Some(6881));
         }
     }

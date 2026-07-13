@@ -7,6 +7,37 @@ use lava_torrent::torrent::v1::Torrent;
 
 use super::metadata::{TorrentMetadata, FileInfo, FilePriority, TorrentFile};
 
+/// Maximum accepted piece length. `lava_torrent` only guarantees `> 0`; an
+/// absurdly large value (e.g. 2^60) would otherwise drive multi-exabyte
+/// allocations in the piece readers/verifier. 256 MiB is far above any real
+/// torrent.
+const MAX_PIECE_LENGTH: u64 = 256 * 1024 * 1024;
+
+/// Reject nonsensical or hostile piece lengths before any piece math.
+fn validate_piece_length(piece_length: u64) -> Result<()> {
+    if piece_length == 0 || piece_length > MAX_PIECE_LENGTH {
+        bail!("invalid piece length: {} bytes", piece_length);
+    }
+    Ok(())
+}
+
+/// The number of piece hashes must exactly cover the file data. A mismatch
+/// means excess or missing hashes (malformed or hostile torrent) which would
+/// desynchronize every piece-offset calculation.
+fn validate_hash_count(piece_length: u64, total_size: u64, num_pieces: usize) -> Result<()> {
+    if piece_length == 0 {
+        bail!("invalid piece length: 0");
+    }
+    let expected_pieces = total_size.div_ceil(piece_length) as usize;
+    if total_size > 0 && num_pieces != expected_pieces {
+        bail!(
+            "piece hash count ({}) does not match data size: expected {} pieces for {} bytes",
+            num_pieces, expected_pieces, total_size
+        );
+    }
+    Ok(())
+}
+
 /// Parser for .torrent files
 pub struct TorrentParser;
 
@@ -51,7 +82,19 @@ impl TorrentParser {
             .and_then(|xt| xt.strip_prefix("urn:btih:"))
             .context("Missing or invalid info hash in magnet link")?
             .to_lowercase();
-        
+
+        // Validate the info hash format. BitTorrent v1 hashes are 40 hex
+        // chars; 32-char base32 is also seen in the wild. Reject anything
+        // else (including v2 `btmh` multihashes and junk) so we don't key a
+        // torrent under an unusable identifier.
+        let is_hex40 = info_hash.len() == 40
+            && info_hash.bytes().all(|b| b.is_ascii_hexdigit());
+        let is_base32 = info_hash.len() == 32
+            && info_hash.bytes().all(|b| b.is_ascii_alphanumeric());
+        if !is_hex40 && !is_base32 {
+            anyhow::bail!("Unsupported magnet info hash format: {}", info_hash);
+        }
+
         let name = params.get("dn")
             .cloned()
             .unwrap_or_else(|| info_hash.clone());
@@ -86,7 +129,10 @@ impl TorrentParser {
     /// Extract metadata from parsed torrent
     fn extract_metadata(torrent: &Torrent) -> Result<TorrentMetadata> {
         let piece_length = torrent.piece_length as u64;
-        
+        // Reject nonsensical or hostile piece lengths before any piece math or
+        // allocation (see `validate_piece_length`).
+        validate_piece_length(piece_length)?;
+
         // lava_torrent::Torrent::info_hash() already returns a lowercase hex string
         let info_hash = torrent.info_hash();
         
@@ -107,7 +153,9 @@ impl TorrentParser {
                     let start_piece = (total / piece_length) as usize;
                     let start_offset = total % piece_length;
                     total += file.length as u64;
-                    let end_piece = ((total - 1) / piece_length) as usize;
+                    // Zero-length files are valid; `total` may not have advanced,
+                    // so guard the `-1` against underflow.
+                    let end_piece = (total.saturating_sub(1) / piece_length) as usize;
                     
                     let mut file_path = PathBuf::new();
                     for component in &file.path {
@@ -150,7 +198,7 @@ impl TorrentParser {
                     path: PathBuf::from(&torrent.name),
                     size,
                     start_piece: 0,
-                    end_piece: ((size - 1) / piece_length) as usize,
+                    end_piece: (size.saturating_sub(1) / piece_length) as usize,
                     start_offset: 0,
                     priority: FilePriority::Normal,
                 }];
@@ -158,6 +206,10 @@ impl TorrentParser {
             }
         };
         
+        // The number of piece hashes must exactly cover the file data (see
+        // `validate_hash_count`).
+        validate_hash_count(piece_length, total_size, num_pieces)?;
+
         // Extract announce list
         let announce_list: Vec<Vec<String>> = torrent.announce_list
             .as_ref()
@@ -218,28 +270,33 @@ impl TorrentParser {
 
 // URL encoding helper
 mod urlencoding {
+    /// Percent-decode a query component. Decoded `%XX` escapes are collected
+    /// as raw bytes and the whole result is interpreted as UTF-8 — a multibyte
+    /// character such as `%E2%80%93` ("–") must not be split into separate
+    /// Latin-1 code points.
     pub fn decode(input: &str) -> Result<String, ()> {
-        let mut result = String::new();
+        let mut bytes: Vec<u8> = Vec::with_capacity(input.len());
         let mut chars = input.chars().peekable();
-        
+
         while let Some(c) = chars.next() {
             if c == '%' {
                 let hex: String = chars.by_ref().take(2).collect();
                 if hex.len() == 2 {
                     if let Ok(byte) = u8::from_str_radix(&hex, 16) {
-                        result.push(byte as char);
+                        bytes.push(byte);
                         continue;
                     }
                 }
                 return Err(());
             } else if c == '+' {
-                result.push(' ');
+                bytes.push(b' ');
             } else {
-                result.push(c);
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
             }
         }
-        
-        Ok(result)
+
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 }
 
@@ -273,7 +330,7 @@ mod tests {
             assert!(!metadata.announce_list.is_empty());
             // Trackers should be collected
             let all_trackers = metadata.all_trackers();
-            assert!(all_trackers.len() >= 1);
+            assert!(!all_trackers.is_empty());
         }
         
         #[test]
@@ -317,6 +374,17 @@ mod tests {
         fn test_invalid_magnet_no_info_hash() {
             let result = TorrentParser::parse_magnet("magnet:?dn=NoHash");
             assert!(result.is_err());
+        }
+
+        #[test]
+        fn test_invalid_magnet_bad_hash_format() {
+            // Too short / junk info hash must be rejected, not keyed under an
+            // unusable identifier.
+            assert!(TorrentParser::parse_magnet("magnet:?xt=urn:btih:notahash").is_err());
+            assert!(TorrentParser::parse_magnet("magnet:?xt=urn:btih:xyz!!!").is_err());
+            // A 40-char but non-hex string is invalid.
+            let bad = format!("magnet:?xt=urn:btih:{}", "z".repeat(40));
+            assert!(TorrentParser::parse_magnet(&bad).is_err());
         }
         
         #[test]
@@ -370,6 +438,31 @@ mod tests {
         #[test]
         fn test_decode_invalid_hex() {
             assert!(urlencoding::decode("test%ZZ").is_err());
+        }
+    }
+
+    mod piece_geometry {
+        use super::super::{validate_piece_length, validate_hash_count, MAX_PIECE_LENGTH};
+
+        #[test]
+        fn piece_length_bounds() {
+            assert!(validate_piece_length(0).is_err(), "zero rejected");
+            assert!(validate_piece_length(16 * 1024).is_ok(), "normal ok");
+            assert!(validate_piece_length(MAX_PIECE_LENGTH).is_ok(), "at cap ok");
+            assert!(validate_piece_length(MAX_PIECE_LENGTH + 1).is_err(), "over cap rejected");
+            assert!(validate_piece_length(1u64 << 60).is_err(), "exabyte rejected");
+        }
+
+        #[test]
+        fn hash_count_must_match_div_ceil() {
+            // 300 bytes / 100 piece_length = 3 pieces.
+            assert!(validate_hash_count(100, 300, 3).is_ok());
+            // 250 bytes / 100 = ceil 3.
+            assert!(validate_hash_count(100, 250, 3).is_ok());
+            assert!(validate_hash_count(100, 250, 2).is_err(), "too few");
+            assert!(validate_hash_count(100, 250, 4).is_err(), "too many");
+            // Empty torrent: count check is skipped.
+            assert!(validate_hash_count(100, 0, 0).is_ok());
         }
     }
 }

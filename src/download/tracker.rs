@@ -24,6 +24,16 @@ impl AnnounceEvent {
             Self::Completed => "completed",
         }
     }
+
+    /// BEP 15 numeric event code used in UDP announces.
+    pub fn udp_code(&self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Completed => 1,
+            Self::Started => 2,
+            Self::Stopped => 3,
+        }
+    }
 }
 
 /// Response from a tracker
@@ -153,7 +163,7 @@ impl TrackerClient {
                 let announce_url = self.build_http_announce_url(&url, event)?;
                 self.http_announce(announce_url).await
             }
-            "udp" => self.udp_announce(url).await,
+            "udp" => self.udp_announce(url, event).await,
             scheme => bail!("Unsupported tracker protocol: {}", scheme),
         }
     }
@@ -192,78 +202,108 @@ impl TrackerClient {
     
     /// HTTP tracker announce
     async fn http_announce(&self, url: Url) -> Result<TrackerResponse> {
+        // Bound each announce so a dead tracker doesn't burn the client's full
+        // 30 s timeout before the next tracker in the list is tried. Applied
+        // per-request so other users of the shared client are unaffected.
         let response = self.http_client
             .get(url.as_str())
+            .timeout(std::time::Duration::from_secs(15))
             .send()
             .await
             .context("HTTP request failed")?;
-        
-        let bytes = response.bytes().await
-            .context("Failed to read response")?;
-        
+
+        // Cap the response body: a malicious or misbehaving tracker could
+        // otherwise stream hundreds of MB before the bencode parse fails.
+        // Read incrementally and bail as soon as the running total exceeds the
+        // cap — a hostile tracker that omits Content-Length (or uses chunked
+        // encoding) must not be able to buffer unbounded data first.
+        const MAX_TRACKER_RESPONSE: usize = 2 * 1024 * 1024;
+        if let Some(len) = response.content_length() {
+            if len > MAX_TRACKER_RESPONSE as u64 {
+                bail!("Tracker response too large: {} bytes", len);
+            }
+        }
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.context("Failed to read response")? {
+            if bytes.len() + chunk.len() > MAX_TRACKER_RESPONSE {
+                bail!("Tracker response exceeded {} bytes", MAX_TRACKER_RESPONSE);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
         self.parse_tracker_response(&bytes)
     }
     
-    /// UDP tracker announce (basic implementation)
-    async fn udp_announce(&self, url: Url) -> Result<TrackerResponse> {
-        // UDP tracker protocol requires connection ID exchange
-        // This is a simplified implementation
-        
+    /// UDP tracker announce (BEP 15).
+    async fn udp_announce(&self, url: Url, event: AnnounceEvent) -> Result<TrackerResponse> {
         let host = url.host_str().context("Missing host")?;
-        let port = url.port().unwrap_or(80);
+        // UDP tracker URLs conventionally imply the BitTorrent default port
+        // 6969, not the HTTP port 80.
+        let port = url.port().unwrap_or(6969);
         let addr = format!("{}:{}", host, port);
-        
+
         let socket = tokio::net::UdpSocket::bind("0.0.0.0:0").await?;
         socket.connect(&addr).await?;
-        
+
         // Connection request
-        let txn_id: u32 = rand::random();
+        let connect_txn: u32 = rand::random();
         let mut connect_req = [0u8; 16];
         connect_req[0..8].copy_from_slice(&0x41727101980u64.to_be_bytes()); // Protocol ID
         connect_req[8..12].copy_from_slice(&0u32.to_be_bytes()); // Action: connect
-        connect_req[12..16].copy_from_slice(&txn_id.to_be_bytes());
-        
+        connect_req[12..16].copy_from_slice(&connect_txn.to_be_bytes());
+
         socket.send(&connect_req).await?;
-        
-        // Connection response
+
+        // Connection response: must be at least 16 bytes, action 0 (connect),
+        // and echo our transaction ID. An off-path attacker who guesses our
+        // ephemeral port could otherwise inject a spoofed connection id.
         let mut buf = [0u8; 16];
-        tokio::time::timeout(
+        let len = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             socket.recv(&mut buf)
         ).await??;
-        
+        if len < 16 {
+            bail!("UDP connect response too short ({} bytes)", len);
+        }
+        let resp_action = u32::from_be_bytes(buf[0..4].try_into()?);
+        let resp_txn = u32::from_be_bytes(buf[4..8].try_into()?);
+        if resp_action != 0 || resp_txn != connect_txn {
+            bail!("UDP connect response mismatch (action={}, txn ok={})", resp_action, resp_txn == connect_txn);
+        }
         let connection_id = u64::from_be_bytes(buf[8..16].try_into()?);
-        
+
         // Announce request
         let info_hash_bytes = super::info_hash_to_bytes(&self.info_hash)
             .context("Invalid info hash for UDP announce")?;
+        let announce_txn: u32 = rand::random();
         let mut announce_req = vec![0u8; 98];
 
         announce_req[0..8].copy_from_slice(&connection_id.to_be_bytes());
         announce_req[8..12].copy_from_slice(&1u32.to_be_bytes()); // Action: announce
-        announce_req[12..16].copy_from_slice(&(txn_id + 1).to_be_bytes());
+        announce_req[12..16].copy_from_slice(&announce_txn.to_be_bytes());
         announce_req[16..36].copy_from_slice(&info_hash_bytes);
         announce_req[36..56].copy_from_slice(&self.peer_id);
         announce_req[56..64].copy_from_slice(&self.downloaded.to_be_bytes());
         announce_req[64..72].copy_from_slice(&self.left.to_be_bytes());
         announce_req[72..80].copy_from_slice(&self.uploaded.to_be_bytes());
-        announce_req[80..84].copy_from_slice(&0u32.to_be_bytes()); // Event
+        announce_req[80..84].copy_from_slice(&event.udp_code().to_be_bytes()); // Event
         announce_req[84..88].copy_from_slice(&0u32.to_be_bytes()); // IP
         announce_req[88..92].copy_from_slice(&0u32.to_be_bytes()); // Key
         announce_req[92..96].copy_from_slice(&50i32.to_be_bytes()); // Num want
         announce_req[96..98].copy_from_slice(&self.port.to_be_bytes());
-        
+
         socket.send(&announce_req).await?;
-        
+
         // Announce response
         let mut buf = vec![0u8; 1024];
         let len = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             socket.recv(&mut buf)
         ).await??;
-        
+
         buf.truncate(len);
-        self.parse_udp_response(&buf)
+        self.parse_udp_response(&buf, announce_txn)
     }
     
     /// Parse HTTP tracker response (bencoded)
@@ -315,7 +355,9 @@ impl TrackerClient {
                                         chunk[0], chunk[1], chunk[2], chunk[3]
                                     );
                                     let port = u16::from_be_bytes([chunk[4], chunk[5]]);
-                                    response.peers.push(SocketAddr::new(ip.into(), port));
+                                    if port != 0 {
+                                        response.peers.push(SocketAddr::new(ip.into(), port));
+                                    }
                                 }
                             }
                         }
@@ -370,24 +412,42 @@ impl TrackerClient {
         Ok(response)
     }
     
-    /// Parse UDP tracker response
-    fn parse_udp_response(&self, data: &[u8]) -> Result<TrackerResponse> {
-        if data.len() < 20 {
+    /// Parse UDP tracker response, verifying the echoed transaction ID.
+    fn parse_udp_response(&self, data: &[u8], expected_txn: u32) -> Result<TrackerResponse> {
+        // A BEP 15 error response is only action(4) + txn(4) + message, often
+        // shorter than 20 bytes — validate the 8-byte header first so we can
+        // surface the actual error message rather than "Response too short".
+        if data.len() < 8 {
             bail!("Response too short");
         }
-        
+
         let action = u32::from_be_bytes(data[0..4].try_into()?);
+        let resp_txn = u32::from_be_bytes(data[4..8].try_into()?);
+        // Reject spoofed/mismatched datagrams before trusting the peer list.
+        if resp_txn != expected_txn {
+            bail!("UDP announce transaction ID mismatch");
+        }
         if action != 1 {
+            // Action 3 is an error response; surface its message if present.
+            if action == 3 {
+                let msg = String::from_utf8_lossy(&data[8..]).to_string();
+                bail!("UDP tracker error: {}", msg);
+            }
             bail!("Unexpected action: {}", action);
         }
-        
+
+        // The announce (success) path needs the full 20-byte fixed header.
+        if data.len() < 20 {
+            bail!("UDP announce response too short ({} bytes)", data.len());
+        }
+
         let mut response = TrackerResponse {
             interval: u32::from_be_bytes(data[8..12].try_into()?),
             incomplete: u32::from_be_bytes(data[12..16].try_into()?),
             complete: u32::from_be_bytes(data[16..20].try_into()?),
             ..Default::default()
         };
-        
+
         // Parse peers (6 bytes each: 4 IP + 2 port)
         for chunk in data[20..].chunks(6) {
             if chunk.len() == 6 {
@@ -395,23 +455,29 @@ impl TrackerClient {
                     chunk[0], chunk[1], chunk[2], chunk[3]
                 );
                 let port = u16::from_be_bytes([chunk[4], chunk[5]]);
-                response.peers.push(SocketAddr::new(ip.into(), port));
+                // Skip padding/invalid entries with a zero port.
+                if port != 0 {
+                    response.peers.push(SocketAddr::new(ip.into(), port));
+                }
             }
         }
-        
+
         Ok(response)
     }
 }
 
 /// URL-encode bytes (for info_hash and peer_id)
 fn url_encode_bytes(bytes: &[u8]) -> String {
-    bytes.iter()
-        .map(|&b| {
-            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'~' {
-                format!("{}", b as char)
-            } else {
-                format!("%{:02X}", b)
-            }
-        })
-        .collect()
+    use std::fmt::Write;
+    // Each byte expands to at most 3 chars (`%XX`); size the buffer once
+    // instead of allocating a String per byte.
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'~' {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{:02X}", b);
+        }
+    }
+    out
 }

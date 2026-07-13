@@ -54,10 +54,11 @@ export function connectEvents(): void {
       if (msg.torrents) {
         let hasUnknown = false;
         const current = get(torrents);
+        // Index by info_hash once (O(n)) instead of a linear find per update
+        // (O(n²)); this runs on every 2 s full-fleet snapshot.
+        const byHash = new Map(current.map((x) => [x.info_hash, x]));
         for (const update of msg.torrents) {
-          const t = current.find(
-            (x) => x.info_hash === update.info_hash,
-          );
+          const t = byHash.get(update.info_hash);
           if (t) {
             applyTorrentUpdate(t, update);
           } else {
