@@ -996,6 +996,21 @@ mod tests {
             restored.first_last_first,
             "first_last_first survives bulk save/load"
         );
+
+        // A `false` record must also round-trip as false (catches an
+        // always-true decode bug the true-only case would miss).
+        let no_opts = TorrentState {
+            info_hash: "no-opts".to_string(),
+            sequential: false,
+            first_last_first: false,
+            ..with_opts.clone()
+        };
+        db.save_torrent_state(&no_opts).unwrap();
+        let loaded = db.get_torrent_state("no-opts").unwrap().unwrap();
+        assert!(
+            !loaded.sequential && !loaded.first_last_first,
+            "false survives round-trip"
+        );
     }
 
     #[test]

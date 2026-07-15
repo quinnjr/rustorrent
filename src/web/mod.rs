@@ -62,10 +62,6 @@ pub fn build_router(state: AppState) -> Router {
             post(routes::add_torrent).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
         )
         .route(
-            "/api/torrents/bulk",
-            post(routes::bulk_add_torrents).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
-        )
-        .route(
             "/api/torrents/bulk-v2",
             post(routes::bulk_add_torrents_v2).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
         )

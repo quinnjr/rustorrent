@@ -1,10 +1,12 @@
 import { get, writable } from "svelte/store";
 import { config, categories } from "./stores";
 import { fetchTorrents } from "./data";
+import { api } from "./api";
 import type {
   AddDialogState,
   AddSettings,
   BulkAddResult,
+  BulkV2Request,
   BulkV2TorrentItem,
   FilePriorityEntry,
   FilePriorityLevel,
@@ -42,7 +44,10 @@ export function resolveSavePath(category: string): string {
   const cfg = get(config);
   if (category) {
     const cat = cats.find((c) => c.name === category);
-    if (cat?.default_save_path) return cat.default_save_path;
+    // Prefer an absolute override, then the backend-resolved <root>/<subdir>
+    // path. Without this a normal (override-less) category would fall through
+    // to the global root and file torrents outside their subfolder.
+    if (cat) return cat.default_save_path ?? cat.save_path ?? "";
   }
   if (cfg?.remember_last_save_path) {
     try {
@@ -148,13 +153,14 @@ export async function submitDialog(
   patchDialog(dialog.id, { submitting: true, error: null });
   try {
     const item = await buildPayload(dialog);
-    const res = await fetch("/api/torrents/bulk-v2", {
+    // Use the shared api() wrapper so a 401 redirects to /login (raw fetch
+    // would just show a stray error on a stacked add after session expiry).
+    // bulk-v2 returns 200 with the result body even when items fail, so the
+    // failed-count check below still applies.
+    const result = await api<BulkAddResult>("/api/torrents/bulk-v2", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ torrents: [item] }),
+      body: JSON.stringify({ torrents: [item] } satisfies BulkV2Request),
     });
-    if (!res.ok) throw new Error((await res.text()) || res.statusText);
-    const result: BulkAddResult = await res.json();
     if (result.failed > 0) {
       patchDialog(dialog.id, {
         submitting: false,

@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { buildPayload, resolveSavePath, nextCascadePos } from "./addDialogs";
+import { get } from "svelte/store";
+import { buildPayload, resolveSavePath, nextCascadePos, submitDialog, addDialogs } from "./addDialogs";
 import { config, categories } from "./stores";
 import type { AddDialogState, AddSettings, FilePriorityLevel } from "./types";
 
@@ -101,7 +102,7 @@ describe("buildPayload", () => {
     expect(item.server_path).toBeUndefined();
   });
 
-  it("rejects with an Error (not a ProgressEvent) when the file cannot be read", async () => {
+  it("rejects with the fallback Error when the file cannot be read and reader.error is null", async () => {
     class FailingReader {
       error: unknown = null;
       onerror: (() => void) | null = null;
@@ -119,6 +120,81 @@ describe("buildPayload", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("rejects with the DOMException message when reader.error is set", async () => {
+    class FailingReader {
+      error: unknown = new DOMException("disk gone", "NotReadableError");
+      onerror: (() => void) | null = null;
+      onload: (() => void) | null = null;
+      readAsDataURL() {
+        queueMicrotask(() => this.onerror?.());
+      }
+    }
+    vi.stubGlobal("FileReader", FailingReader);
+    try {
+      const file = new File([new Uint8Array([1])], "bad.torrent");
+      await expect(
+        buildPayload(dialog({ source: { kind: "file", name: "x", file } })),
+      ).rejects.toThrow(/disk gone/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("submitDialog", () => {
+  beforeEach(() => {
+    config.set({ default_save_path: "/g", remember_last_save_path: true, auto_start: true } as never);
+    categories.set([]);
+    addDialogs.set([]);
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, v),
+      removeItem: (k: string) => void store.delete(k),
+      clear: () => store.clear(),
+    });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  function seed(): AddDialogState {
+    const d = dialog({ id: 42, settings: settings({ savePath: "/chosen" }) });
+    addDialogs.set([d]);
+    return d;
+  }
+
+  it("removes the dialog and remembers the save path on success", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ added: 1, merged: 0, failed: 0, errors: [] }) })),
+    );
+    const d = seed();
+    expect(await submitDialog(d)).toBe(true);
+    expect(get(addDialogs)).toHaveLength(0);
+    expect(localStorage.getItem("rustorrent:lastSavePath")).toBe("/chosen");
+  });
+
+  it("keeps the dialog open and surfaces errors[0] when failed>0", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ added: 0, merged: 0, failed: 1, errors: ["boom"] }) })),
+    );
+    const d = seed();
+    expect(await submitDialog(d)).toBe(false);
+    const still = get(addDialogs)[0];
+    expect(still.error).toBe("boom");
+    expect(still.submitting).toBe(false);
+  });
+
+  it("surfaces the response text on a non-ok response", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({ ok: false, status: 500, statusText: "err", text: async () => "nope" })),
+    );
+    const d = seed();
+    expect(await submitDialog(d)).toBe(false);
+    expect(get(addDialogs)[0].error).toBe("nope");
   });
 });
 
@@ -138,16 +214,17 @@ describe("resolveSavePath", () => {
   });
   afterEach(() => vi.unstubAllGlobals());
 
-  it("prefers a category's default_save_path", () => {
+  it("prefers a category's default_save_path override over its resolved save_path", () => {
     config.set({ default_save_path: "/global", remember_last_save_path: false } as never);
-    categories.set([{ name: "Movies", default_save_path: "/movies" }]);
+    categories.set([{ name: "Movies", default_save_path: "/movies", save_path: "/global/Movies" }]);
     expect(resolveSavePath("Movies")).toBe("/movies");
   });
 
-  it("falls back to the global default when no category override", () => {
+  it("uses the category's resolved save_path when it has no override", () => {
     config.set({ default_save_path: "/global", remember_last_save_path: false } as never);
-    categories.set([{ name: "Movies" }]);
-    expect(resolveSavePath("Movies")).toBe("/global");
+    categories.set([{ name: "Movies", save_path: "/global/Movies" }]);
+    expect(resolveSavePath("Movies")).toBe("/global/Movies");
+    // No category selected → global default.
     expect(resolveSavePath("")).toBe("/global");
   });
 

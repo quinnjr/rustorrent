@@ -19,7 +19,7 @@ use crate::download::{
     AddTorrentResult, DownloadStats, MetadataFetcher, SeedEntry, info_hash_to_bytes,
 };
 use crate::qbittorrent::QBittorrentDatabase;
-use crate::torrent::{FilePriority, ManagedTorrent, TorrentParser, TorrentStatus};
+use crate::torrent::{FilePriority, ManagedTorrent, TorrentMetadata, TorrentParser, TorrentStatus};
 
 // ── Embedded Frontend Assets ─────────────────────────────────────
 
@@ -351,10 +351,10 @@ pub async fn add_torrent(
         }
     }
 
-    // Reject a category name that would escape the download root before it is
-    // joined into the save path below.
+    // Validate + auto-register the category before it is joined into the save
+    // path below.
     if let Some(ref cat) = category {
-        validate_category_name(cat)?;
+        validate_and_register_category(&state, cat).await?;
     }
 
     // Resolve save path: explicit override > category subpath > default
@@ -366,11 +366,6 @@ pub async fn add_torrent(
             config.effective_torrent_save_path(category.as_deref())
         }
     };
-
-    // If a previously-unknown category was given, auto-register it
-    if let Some(ref cat) = category {
-        ensure_category_registered(&state, cat).await;
-    }
 
     // Parse torrent file or magnet link
     let metadata = if let Some(data) = torrent_data {
@@ -437,229 +432,6 @@ pub async fn add_torrent(
     }
 }
 
-pub async fn bulk_add_torrents(
-    State(state): State<AppState>,
-    mut multipart: Multipart,
-) -> Json<BulkAddResponse> {
-    let mut torrent_files: Vec<Vec<u8>> = Vec::new();
-    let mut magnets: Option<String> = None;
-    let mut directory: Option<String> = None;
-    let mut save_path_override: Option<String> = None;
-    let mut category: Option<String> = None;
-
-    while let Ok(Some(field)) = multipart.next_field().await {
-        let name = field.name().unwrap_or("").to_string();
-        match name.as_str() {
-            "torrent" => {
-                if let Ok(bytes) = field.bytes().await {
-                    torrent_files.push(bytes.to_vec());
-                }
-            }
-            "magnets" => {
-                magnets = field.text().await.ok();
-            }
-            "directory" => {
-                directory = field.text().await.ok().filter(|s| !s.trim().is_empty());
-            }
-            "save_path" => {
-                save_path_override = field.text().await.ok();
-            }
-            "category" => {
-                category = field.text().await.ok().filter(|s| !s.is_empty());
-            }
-            _ => {}
-        }
-    }
-
-    // Reject a category name that would escape the download root before it is
-    // joined into the save path below.
-    if let Some(ref cat) = category {
-        if let Err((_, msg)) = validate_category_name(cat) {
-            return Json(BulkAddResponse {
-                added: 0,
-                merged: 0,
-                failed: 0,
-                errors: vec![msg],
-            });
-        }
-    }
-
-    let save_path = {
-        let config = state.config.read().await;
-        if let Some(ref explicit) = save_path_override {
-            PathBuf::from(explicit)
-        } else {
-            config.effective_torrent_save_path(category.as_deref())
-        }
-    };
-
-    if let Some(ref cat) = category {
-        ensure_category_registered(&state, cat).await;
-    }
-
-    let auto_start = state.config.read().await.auto_start;
-    let mut added = 0;
-    let mut merged = 0;
-    let mut failed = 0;
-    let mut errors = Vec::new();
-
-    for data in &torrent_files {
-        let metadata = match TorrentParser::parse_bytes(data) {
-            Ok(f) => f.metadata,
-            Err(e) => {
-                errors.push(format!("Invalid torrent file: {}", e));
-                failed += 1;
-                continue;
-            }
-        };
-        match state
-            .download_manager
-            .add_torrent(
-                metadata,
-                save_path.clone(),
-                "Bulk Upload".to_string(),
-                category.clone(),
-            )
-            .await
-        {
-            Ok(AddTorrentResult::Added(hash)) => {
-                persist_torrent_state(&state, &hash).await;
-                maybe_register_seeding(&state, &hash).await;
-                if auto_start {
-                    let _ = state.download_manager.start(&hash).await;
-                }
-                added += 1;
-            }
-            Ok(AddTorrentResult::Merged {
-                info_hash,
-                new_trackers,
-            }) => {
-                if new_trackers > 0 {
-                    persist_torrent_state(&state, &info_hash).await;
-                }
-                merged += 1;
-            }
-            Err(e) => {
-                errors.push(e.to_string());
-                failed += 1;
-            }
-        }
-    }
-
-    if let Some(magnets_text) = magnets {
-        for line in magnets_text.split('\n') {
-            let uri = line.trim();
-            if uri.is_empty() {
-                continue;
-            }
-            let metadata = match TorrentParser::parse_magnet(uri) {
-                Ok(m) => m,
-                Err(e) => {
-                    errors.push(format!("Invalid magnet {}: {}", uri, e));
-                    failed += 1;
-                    continue;
-                }
-            };
-            match state
-                .download_manager
-                .add_torrent(
-                    metadata,
-                    save_path.clone(),
-                    "Bulk Magnet".to_string(),
-                    category.clone(),
-                )
-                .await
-            {
-                Ok(AddTorrentResult::Added(hash)) => {
-                    persist_torrent_state(&state, &hash).await;
-                    maybe_register_seeding(&state, &hash).await;
-                    if auto_start {
-                        let _ = state.download_manager.start(&hash).await;
-                    }
-                    added += 1;
-                }
-                Ok(AddTorrentResult::Merged {
-                    info_hash,
-                    new_trackers,
-                }) => {
-                    if new_trackers > 0 {
-                        persist_torrent_state(&state, &info_hash).await;
-                    }
-                    merged += 1;
-                }
-                Err(e) => {
-                    errors.push(e.to_string());
-                    failed += 1;
-                }
-            }
-        }
-    }
-
-    if let Some(dir_path) = directory {
-        let dir_path = dir_path.trim();
-        match std::fs::read_dir(dir_path) {
-            Ok(entries) => {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().is_some_and(|e| e == "torrent") {
-                        let metadata = match TorrentParser::parse_file(&path) {
-                            Ok(f) => f.metadata,
-                            Err(e) => {
-                                errors.push(format!("{}: {}", path.display(), e));
-                                failed += 1;
-                                continue;
-                            }
-                        };
-                        match state
-                            .download_manager
-                            .add_torrent(
-                                metadata,
-                                save_path.clone(),
-                                "Directory Scan".to_string(),
-                                category.clone(),
-                            )
-                            .await
-                        {
-                            Ok(AddTorrentResult::Added(hash)) => {
-                                persist_torrent_state(&state, &hash).await;
-                                maybe_register_seeding(&state, &hash).await;
-                                if auto_start {
-                                    let _ = state.download_manager.start(&hash).await;
-                                }
-                                added += 1;
-                            }
-                            Ok(AddTorrentResult::Merged {
-                                info_hash,
-                                new_trackers,
-                            }) => {
-                                if new_trackers > 0 {
-                                    persist_torrent_state(&state, &info_hash).await;
-                                }
-                                merged += 1;
-                            }
-                            Err(e) => {
-                                errors.push(e.to_string());
-                                failed += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            Err(_) => {
-                errors.push(format!("Cannot read directory: {}", dir_path));
-                failed += 1;
-            }
-        }
-    }
-
-    Json(BulkAddResponse {
-        added,
-        merged,
-        failed,
-        errors,
-    })
-}
-
 // ── Two-step bulk add (v2) ──────────────────────────────────────
 
 #[derive(Deserialize, Default)]
@@ -689,9 +461,20 @@ pub struct BulkV2TorrentItem {
     /// Accepted for forward-compat with the add dialog; enforcement (content
     /// layout, hash-check skip) lands with the engine work.
     #[serde(default)]
-    pub content_layout: Option<String>,
+    pub content_layout: Option<ContentLayout>,
     #[serde(default)]
     pub skip_hash_check: bool,
+}
+
+/// How to lay a torrent's content out on disk. Staged: accepted and validated
+/// at the API boundary, but not yet enforced by the download engine. Mirrors
+/// the frontend `ContentLayout` union.
+#[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
+pub enum ContentLayout {
+    #[default]
+    Original,
+    Subfolder,
+    NoSubfolder,
 }
 
 #[derive(Deserialize)]
@@ -738,44 +521,44 @@ pub async fn bulk_add_torrents_v2(
                 .effective_torrent_save_path(category),
         };
 
-        let metadata = if let Some(ref b64) = item.torrent_data {
-            match base64::engine::general_purpose::STANDARD.decode(b64) {
-                Ok(bytes) => match TorrentParser::parse_bytes(&bytes) {
-                    Ok(f) => f.metadata,
-                    Err(e) => {
-                        errors.push(format!("Invalid torrent: {}", e));
-                        failed += 1;
-                        continue;
-                    }
-                },
-                Err(e) => {
-                    errors.push(format!("Invalid base64: {}", e));
-                    failed += 1;
-                    continue;
-                }
+        // Decode/parse is CPU work, and `server_path` may read a slow/hung NAS
+        // mount — run it off the async runtime like `scan_preview` does.
+        let torrent_data = item.torrent_data.clone();
+        let magnet = item.magnet.clone();
+        let server_path = item.server_path.clone();
+        let parsed = tokio::task::spawn_blocking(move || -> Result<TorrentMetadata, String> {
+            if let Some(b64) = torrent_data {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&b64)
+                    .map_err(|e| format!("Invalid base64: {}", e))?;
+                Ok(TorrentParser::parse_bytes(&bytes)
+                    .map_err(|e| format!("Invalid torrent: {}", e))?
+                    .metadata)
+            } else if let Some(magnet_uri) = magnet {
+                TorrentParser::parse_magnet(&magnet_uri)
+                    .map_err(|e| format!("Invalid magnet: {}", e))
+            } else if let Some(path) = server_path {
+                Ok(TorrentParser::parse_file(&path)
+                    .map_err(|e| format!("{}: {}", path, e))?
+                    .metadata)
+            } else {
+                Err("Item has no torrent data, magnet, or server path".to_string())
             }
-        } else if let Some(ref magnet_uri) = item.magnet {
-            match TorrentParser::parse_magnet(magnet_uri) {
-                Ok(m) => m,
-                Err(e) => {
-                    errors.push(format!("Invalid magnet: {}", e));
-                    failed += 1;
-                    continue;
-                }
+        })
+        .await;
+
+        let metadata = match parsed {
+            Ok(Ok(m)) => m,
+            Ok(Err(msg)) => {
+                errors.push(msg);
+                failed += 1;
+                continue;
             }
-        } else if let Some(ref path) = item.server_path {
-            match TorrentParser::parse_file(path) {
-                Ok(f) => f.metadata,
-                Err(e) => {
-                    errors.push(format!("{}: {}", path, e));
-                    failed += 1;
-                    continue;
-                }
+            Err(join_err) => {
+                errors.push(format!("Parse task failed: {}", join_err));
+                failed += 1;
+                continue;
             }
-        } else {
-            errors.push("Item has no torrent data, magnet, or server path".into());
-            failed += 1;
-            continue;
         };
 
         // Apply file priorities from the request before adding.
@@ -834,11 +617,17 @@ pub async fn bulk_add_torrents_v2(
                 // Queued is auto-promoted to Downloading by the orchestration
                 // tick, so "add paused" wouldn't hold (in memory or on restart).
                 if item.auto_start.unwrap_or(auto_start) {
+                    // A failed start is user-recoverable (they click play), so
+                    // warn-only is fine.
                     if let Err(e) = state.download_manager.start(&hash).await {
                         tracing::warn!("Failed to start {}: {}", hash, e);
                     }
                 } else if let Err(e) = state.download_manager.pause(&hash).await {
+                    // A failed pause actively does the wrong thing (the tick will
+                    // promote the still-Queued torrent to Downloading), so surface
+                    // it to the caller instead of silently reporting success.
                     tracing::warn!("Failed to pause {}: {}", hash, e);
+                    errors.push(format!("Added {} but failed to pause it: {}", hash, e));
                 }
                 persist_torrent_state(&state, &hash).await;
                 maybe_register_seeding(&state, &hash).await;
@@ -1765,9 +1554,23 @@ async fn ensure_category_registered(state: &AppState, cat: &str) {
     let mut config = state.config.write().await;
     if config.get_category(cat).is_none() {
         config.add_category(CategoryConfig::new(cat.to_string()));
-        let _ = state.db.save_config(&config);
+        if let Err(e) = state.db.save_config(&config) {
+            tracing::warn!("Failed to persist auto-created category \"{}\": {}", cat, e);
+        }
         tracing::info!("Auto-created category \"{}\"", cat);
     }
+}
+
+/// Validate a category name and register it if new. Used by the handlers that
+/// return `Result` (single add / set-category / edit); the per-item bulk and
+/// import paths validate inline so they can push to their error vec instead.
+async fn validate_and_register_category(
+    state: &AppState,
+    cat: &str,
+) -> Result<(), (StatusCode, String)> {
+    validate_category_name(cat)?;
+    ensure_category_registered(state, cat).await;
+    Ok(())
 }
 
 /// Request body for creating a category
@@ -1839,10 +1642,22 @@ pub async fn add_category(
 /// Request body for updating a category.
 #[derive(Deserialize, Default)]
 pub struct UpdateCategoryRequest {
-    #[serde(default)]
-    pub save_subpath: Option<String>,
-    #[serde(default)]
-    pub default_save_path: Option<String>,
+    /// Absent = leave unchanged; explicit null = clear; string = set.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub save_subpath: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub default_save_path: Option<Option<String>>,
+}
+
+/// Deserialize a field so an omitted key (→ `None`, leave unchanged) is
+/// distinguishable from an explicit `null` (→ `Some(None)`, clear). serde only
+/// invokes this when the key is present, so absence falls back to the default.
+fn deserialize_double_option<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Ok(Some(Option::deserialize(de)?))
 }
 
 /// Update an existing category's `save_subpath` / `default_save_path`.
@@ -1854,33 +1669,42 @@ pub async fn update_category(
     Path(name): Path<String>,
     Json(req): Json<UpdateCategoryRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Validate only the fields actually being set (present + non-null).
     validate_category_paths(
-        req.save_subpath.as_deref(),
-        req.default_save_path.as_deref(),
+        req.save_subpath.as_ref().and_then(|o| o.as_deref()),
+        req.default_save_path.as_ref().and_then(|o| o.as_deref()),
     )?;
 
     let mut config = state.config.write().await;
-    let cat = config
-        .categories
-        .iter_mut()
-        .find(|c| c.name == name)
-        .ok_or((
-            StatusCode::NOT_FOUND,
-            format!("Category \"{}\" not found", name),
-        ))?;
-
-    cat.save_subpath = req.save_subpath.filter(|s| !s.is_empty());
-    cat.default_save_path = req
-        .default_save_path
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    // Apply the partial update, snapshotting the prior values for rollback.
+    let (prev_subpath, prev_default) = {
+        let cat = config
+            .categories
+            .iter_mut()
+            .find(|c| c.name == name)
+            .ok_or((
+                StatusCode::NOT_FOUND,
+                format!("Category \"{}\" not found", name),
+            ))?;
+        let prev = (cat.save_subpath.clone(), cat.default_save_path.clone());
+        if let Some(sub) = req.save_subpath {
+            cat.save_subpath = sub.filter(|s| !s.is_empty());
+        }
+        if let Some(def) = req.default_save_path {
+            cat.default_save_path = def.filter(|s| !s.is_empty()).map(PathBuf::from);
+        }
+        prev
+    };
 
     let dir = config.category_save_path(&name);
-    state
-        .db
-        .save_config(&config)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Err(e) = state.db.save_config(&config) {
+        // Roll back the in-memory mutation so it doesn't diverge from disk.
+        if let Some(cat) = config.categories.iter_mut().find(|c| c.name == name) {
+            cat.save_subpath = prev_subpath;
+            cat.default_save_path = prev_default;
+        }
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
 
     Ok(Json(serde_json::json!({
         "message": format!("Category \"{}\" updated", name),
@@ -1968,8 +1792,7 @@ pub async fn set_torrent_category(
 
     // Validate & auto-register category
     if let Some(ref cat) = category {
-        validate_category_name(cat)?;
-        ensure_category_registered(&state, cat).await;
+        validate_and_register_category(&state, cat).await?;
     }
 
     // Compute the new save path
@@ -2032,8 +1855,7 @@ pub async fn edit_torrent(
 
     // Validate & auto-register category
     if let Some(ref cat) = category {
-        validate_category_name(cat)?;
-        ensure_category_registered(&state, cat).await;
+        validate_and_register_category(&state, cat).await?;
     }
 
     // Determine the effective save path
@@ -2631,15 +2453,16 @@ mod tests {
         let (_dir, state) = test_state().await;
         {
             let mut c = state.config.write().await;
-            c.add_category(CategoryConfig::new("Movies"));
+            c.add_category(CategoryConfig::with_subpath("Movies", "movies-sub"));
         }
 
+        // Set default_save_path only; the omitted save_subpath must survive.
         let _ = update_category(
             State(state.clone()),
             Path("Movies".to_string()),
             Json(UpdateCategoryRequest {
                 save_subpath: None,
-                default_save_path: Some("/data/movies".to_string()),
+                default_save_path: Some(Some("/data/movies".to_string())),
             }),
         )
         .await
@@ -2648,14 +2471,20 @@ mod tests {
             let c = state.config.read().await;
             let cat = c.categories.iter().find(|x| x.name == "Movies").unwrap();
             assert_eq!(cat.default_save_path, Some(PathBuf::from("/data/movies")));
+            assert_eq!(
+                cat.save_subpath.as_deref(),
+                Some("movies-sub"),
+                "an omitted save_subpath must be left unchanged, not wiped"
+            );
         }
 
+        // Explicit empty clears the override; save_subpath still untouched.
         let _ = update_category(
             State(state.clone()),
             Path("Movies".to_string()),
             Json(UpdateCategoryRequest {
                 save_subpath: None,
-                default_save_path: Some(String::new()),
+                default_save_path: Some(Some(String::new())),
             }),
         )
         .await
@@ -2667,6 +2496,7 @@ mod tests {
                 cat.default_save_path.is_none(),
                 "empty string clears the override"
             );
+            assert_eq!(cat.save_subpath.as_deref(), Some("movies-sub"));
         }
 
         let err = update_category(
@@ -2683,7 +2513,7 @@ mod tests {
             Path("Movies".to_string()),
             Json(UpdateCategoryRequest {
                 save_subpath: None,
-                default_save_path: Some("/data/../etc".to_string()),
+                default_save_path: Some(Some("/data/../etc".to_string())),
             }),
         )
         .await

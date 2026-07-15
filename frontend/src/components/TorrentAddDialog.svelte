@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
   import { categories } from "../lib/stores";
-  import { fetchCategories } from "../lib/data";
+  import { createCategory as createCategoryApi } from "../lib/data";
   import {
     submitDialog,
     removeDialog,
@@ -58,16 +58,7 @@
     if (!trimmed) return;
     newCatError = "";
     try {
-      const res = await fetch("/api/categories", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: trimmed }),
-      });
-      if (!res.ok && res.status !== 409) {
-        newCatError = (await res.text()) || "Failed to create category";
-        return;
-      }
-      await fetchCategories();
+      await createCategoryApi(trimmed);
       dialog.settings.category = trimmed;
       onCategoryChange();
       creatingCategory = false;
