@@ -7,12 +7,12 @@ pub mod auth;
 pub mod routes;
 pub mod sse;
 
-use std::sync::Arc;
-use tokio::sync::{broadcast, RwLock};
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post, put, delete};
 use axum::middleware;
+use axum::routing::{delete, get, post, put};
+use std::sync::Arc;
+use tokio::sync::{RwLock, broadcast};
 use tower_http::trace::TraceLayer;
 
 use crate::config::AppConfig;
@@ -57,29 +57,57 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(routes::index))
         // Torrent API
         .route("/api/torrents", get(routes::list_torrents))
-        .route("/api/torrents", post(routes::add_torrent)
-            .layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)))
-        .route("/api/torrents/bulk", post(routes::bulk_add_torrents)
-            .layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)))
-        .route("/api/torrents/bulk-v2", post(routes::bulk_add_torrents_v2)
-            .layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)))
+        .route(
+            "/api/torrents",
+            post(routes::add_torrent).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
+        )
+        .route(
+            "/api/torrents/bulk",
+            post(routes::bulk_add_torrents).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
+        )
+        .route(
+            "/api/torrents/bulk-v2",
+            post(routes::bulk_add_torrents_v2).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT)),
+        )
         .route("/api/torrents/scan-preview", post(routes::scan_preview))
         .route("/api/torrents/{hash}", get(routes::get_torrent))
         .route("/api/torrents/{hash}", delete(routes::remove_torrent))
         .route("/api/torrents/{hash}/start", post(routes::start_torrent))
         .route("/api/torrents/{hash}/pause", post(routes::pause_torrent))
-        .route("/api/torrents/{hash}/recheck", post(routes::recheck_torrent))
+        .route(
+            "/api/torrents/{hash}/recheck",
+            post(routes::recheck_torrent),
+        )
         .route("/api/torrents/{hash}/verify", post(routes::verify_torrent))
-        .route("/api/torrents/{hash}/refresh-metadata", post(routes::refresh_torrent_metadata))
-        .route("/api/admin/scan-missing-metadata", get(routes::scan_missing_metadata))
-        .route("/api/admin/reconcile-save-paths", post(routes::reconcile_save_paths))
-        .route("/api/torrents/{hash}/category", put(routes::set_torrent_category))
+        .route(
+            "/api/torrents/{hash}/refresh-metadata",
+            post(routes::refresh_torrent_metadata),
+        )
+        .route(
+            "/api/admin/scan-missing-metadata",
+            get(routes::scan_missing_metadata),
+        )
+        .route(
+            "/api/admin/reconcile-save-paths",
+            post(routes::reconcile_save_paths),
+        )
+        .route(
+            "/api/torrents/{hash}/category",
+            put(routes::set_torrent_category),
+        )
         .route("/api/torrents/{hash}/edit", put(routes::edit_torrent))
-        .route("/api/torrents/{hash}/files", post(routes::set_file_priorities))
-        .route("/api/torrents/{hash}/trackers", post(routes::add_torrent_trackers))
+        .route(
+            "/api/torrents/{hash}/files",
+            post(routes::set_file_priorities),
+        )
+        .route(
+            "/api/torrents/{hash}/trackers",
+            post(routes::add_torrent_trackers),
+        )
         // Category management
         .route("/api/categories", get(routes::list_categories))
         .route("/api/categories", post(routes::add_category))
+        .route("/api/categories/{name}", put(routes::update_category))
         .route("/api/categories/{name}", delete(routes::remove_category))
         // Auth status (protected — 200 means authenticated)
         .route("/api/auth/status", get(routes::auth_status))
@@ -101,7 +129,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/rss/feeds", post(routes::add_rss_feed))
         .route("/api/rss/feeds/{label}", put(routes::update_rss_feed))
         .route("/api/rss/feeds/{label}", delete(routes::remove_rss_feed))
-        .route("/api/rss/feeds/{label}/toggle", post(routes::toggle_rss_feed))
+        .route(
+            "/api/rss/feeds/{label}/toggle",
+            post(routes::toggle_rss_feed),
+        )
         // SSE stream for live updates
         .route("/events", get(sse::sse_handler))
         // Static frontend assets (JS, CSS, etc.)
@@ -112,7 +143,10 @@ pub fn build_router(state: AppState) -> Router {
         // 250 MB globally let unauthenticated endpoints like /api/login buffer
         // huge bodies and exhaust memory.
         .layer(DefaultBodyLimit::max(DEFAULT_BODY_LIMIT))
-        .layer(middleware::from_fn_with_state(auth_state, auth::require_auth))
+        .layer(middleware::from_fn_with_state(
+            auth_state,
+            auth::require_auth,
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

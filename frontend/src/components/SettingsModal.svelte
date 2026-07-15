@@ -1,8 +1,9 @@
 <script lang="ts">
   import { createEventDispatcher } from "svelte";
-  import { config } from "../lib/stores";
+  import { config, categories } from "../lib/stores";
   import { api } from "../lib/api";
-  import type { AppConfig } from "../lib/types";
+  import { fetchCategories } from "../lib/data";
+  import type { AppConfig, CategoryEntry } from "../lib/types";
 
   export let open = false;
 
@@ -20,6 +21,47 @@
   let enableDht = true;
   let enablePex = true;
   let seedRatioLimit = 0;
+  let showAddDialog = true;
+  let rememberLastSavePath = true;
+
+  // Per-category default-save-path edits, keyed by category name.
+  let catPaths: Record<string, string> = {};
+  let catSaving: string | null = null;
+  let catError = "";
+
+  $: cats = $categories as CategoryEntry[];
+
+  function initCatPaths(list: CategoryEntry[]) {
+    const next: Record<string, string> = {};
+    for (const c of list) next[c.name] = c.default_save_path ?? "";
+    catPaths = next;
+  }
+
+  // Seed the edit buffer only when the modal opens — NOT on every $categories
+  // change, or an SSE-driven category refresh would clobber in-progress edits.
+  let catPathsSeeded = false;
+  $: if (open && !catPathsSeeded) {
+    initCatPaths($categories);
+    catPathsSeeded = true;
+  } else if (!open) {
+    catPathsSeeded = false;
+  }
+
+  async function saveCategoryPath(name: string) {
+    catSaving = name;
+    catError = "";
+    try {
+      await api(`/api/categories/${encodeURIComponent(name)}`, {
+        method: "PUT",
+        body: JSON.stringify({ default_save_path: catPaths[name]?.trim() || null }),
+      });
+      await fetchCategories();
+    } catch (e) {
+      catError = `${name}: ${e instanceof Error ? e.message : String(e)}`;
+    } finally {
+      catSaving = null;
+    }
+  }
 
   let saving = false;
 
@@ -99,6 +141,8 @@
     enableDht = $config.download?.enable_dht ?? true;
     enablePex = $config.download?.enable_pex ?? true;
     seedRatioLimit = $config.download?.seed_ratio_limit ?? 0;
+    showAddDialog = $config.show_add_dialog ?? true;
+    rememberLastSavePath = $config.remember_last_save_path ?? true;
   }
 
   function handleClose() {
@@ -115,6 +159,8 @@
     updated.default_save_path = defaultSavePath;
     updated.incomplete_path = incompletePath.trim() || null;
     updated.auto_start = autoStart;
+    updated.show_add_dialog = showAddDialog;
+    updated.remember_last_save_path = rememberLastSavePath;
     if (updated.download) {
       updated.download.max_downloads = Number(maxDownloads) || 0;
       updated.download.max_peers_per_torrent =
@@ -304,6 +350,56 @@
               />
               Enable Peer Exchange
             </label>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend class={legendClass}>
+            <i class="fa-solid fa-plus mr-1"></i>Adding Torrents
+          </legend>
+          <div class="space-y-3">
+            <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+              <input type="checkbox" bind:checked={showAddDialog} class={checkboxClass} />
+              Show add dialog for each torrent
+              <span class="text-gray-600">(off = quick-add with defaults)</span>
+            </label>
+            <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+              <input type="checkbox" bind:checked={rememberLastSavePath} class={checkboxClass} />
+              Remember last save path
+            </label>
+
+            {#if cats.length > 0}
+              <div>
+                <div class="text-[10px] text-gray-500 mb-1.5">
+                  Per-category default save path
+                  <span class="text-gray-600">(blank = use category subfolder)</span>
+                </div>
+                <div class="space-y-1.5">
+                  {#each cats as cat (cat.name)}
+                    <div class="flex items-center gap-2">
+                      <span class="text-xs text-gray-400 w-28 truncate shrink-0" title={cat.name}>{cat.name}</span>
+                      <input
+                        type="text"
+                        class={inputClass}
+                        placeholder={cat.save_path ?? "Default"}
+                        bind:value={catPaths[cat.name]}
+                      />
+                      <button
+                        type="button"
+                        class="px-2 py-1 text-[11px] text-gray-300 rounded border border-gray-600/50 hover:bg-surface-700 transition shrink-0 disabled:opacity-40"
+                        disabled={catSaving === cat.name}
+                        onclick={() => saveCategoryPath(cat.name)}
+                      >
+                        {catSaving === cat.name ? "…" : "Save"}
+                      </button>
+                    </div>
+                  {/each}
+                </div>
+                {#if catError}
+                  <div class="text-[10px] text-red-400 mt-1">{catError}</div>
+                {/if}
+              </div>
+            {/if}
           </div>
         </fieldset>
 

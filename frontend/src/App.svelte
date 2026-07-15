@@ -4,7 +4,7 @@
   import CategoryTree from "./components/CategoryTree.svelte";
   import TorrentTable from "./components/TorrentTable.svelte";
   import DetailPanel from "./components/DetailPanel.svelte";
-  import AddTorrentsPopup from "./components/AddTorrentsPopup.svelte";
+  import { addDialogs } from "./lib/addDialogs";
   // The modals below are code-split: each is dynamically imported only when
   // first opened (see the `{#await import(...)}` blocks in the template), so
   // their JS — including the client-side torrent parser pulled in by
@@ -15,12 +15,11 @@
     searchQuery,
     filterCounts,
     authEnabled,
-    pendingEntries,
   } from "./lib/stores";
   import { fetchTorrents, fetchConfig, fetchCategories } from "./lib/data";
   import { connectEvents } from "./lib/sse";
   import { bulkAction } from "./lib/actions";
-  import type { StatusFilter, TorrentEntry } from "./lib/types";
+  import type { StatusFilter } from "./lib/types";
 
   let addModalOpen = false;
   let importModalOpen = false;
@@ -28,9 +27,6 @@
   let editModalOpen = false;
   let rssModalOpen = false;
   let addPresetCategory = "";
-
-  let currentView: "dashboard" | "bulk-add" = "dashboard";
-  let bulkAddEntries: TorrentEntry[] = [];
 
   function handleShowModal(e: CustomEvent<string>) {
     const modal = e.detail;
@@ -44,19 +40,6 @@
   function handleShowAddModal(e: CustomEvent<string>) {
     addPresetCategory = e.detail;
     addModalOpen = true;
-  }
-
-  function handleNavigate(e: CustomEvent<string>) {
-    if (e.detail === "bulk-add") {
-      bulkAddEntries = $pendingEntries;
-      pendingEntries.set([]);
-      currentView = "bulk-add";
-    }
-  }
-
-  function handleBulkAddClose() {
-    currentView = "dashboard";
-    bulkAddEntries = [];
   }
 
   type FilterDef = { key: StatusFilter; label: string; icon: string; color: string; countKey: keyof typeof $filterCounts };
@@ -93,12 +76,7 @@
 <div class="h-full flex flex-col">
   <Header on:showmodal={handleShowModal} />
 
-  {#if currentView === "bulk-add"}
-    <div class="flex-1 overflow-hidden">
-      <AddTorrentsPopup entries={bulkAddEntries} onclose={handleBulkAddClose} />
-    </div>
-  {:else}
-    <div class="flex flex-1 overflow-hidden">
+  <div class="flex flex-1 overflow-hidden">
       <!-- Sidebar -->
       <aside class="w-52 bg-surface-800 border-r border-gray-700/50 flex flex-col shrink-0 overflow-y-auto">
         <div class="p-3">
@@ -168,14 +146,20 @@
 
         <DetailPanel on:showmodal={handleShowModal} />
       </main>
-    </div>
-  {/if}
+  </div>
 </div>
+
+{#if $addDialogs.length > 0}
+  {#await import("./components/AddDialogHost.svelte") then M}
+    {@const AddDialogHost = M.default}
+    <AddDialogHost />
+  {/await}
+{/if}
 
 {#if addModalOpen}
   {#await import("./components/AddTorrentModal.svelte") then M}
     {@const AddTorrentModal = M.default}
-    <AddTorrentModal bind:open={addModalOpen} presetCategory={addPresetCategory} on:close={() => { addModalOpen = false; addPresetCategory = ""; }} on:navigate={handleNavigate} />
+    <AddTorrentModal bind:open={addModalOpen} presetCategory={addPresetCategory} on:close={() => { addModalOpen = false; addPresetCategory = ""; }} />
   {/await}
 {/if}
 {#if importModalOpen}
