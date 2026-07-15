@@ -35,8 +35,6 @@ export const globalStats = writable({
 
 export const authEnabled = writable(false);
 
-export const pendingEntries = writable<import("./types").TorrentEntry[]>([]);
-
 export const UNCATEGORIZED = "\0uncategorized";
 
 const STRING_COLS: ReadonlySet<SortColumn> = new Set<SortColumn>(["name", "status", "added_at", "completed_at"]);

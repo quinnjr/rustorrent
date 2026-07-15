@@ -19,13 +19,13 @@
 //! read the lightweight record as having no piece hashes and would need to
 //! re-fetch/re-verify them. Don't run an older binary against a migrated DB.
 
+use anyhow::{Context, Result};
+use redb::{Database, ReadableTable, TableDefinition};
 use std::path::Path;
 use std::sync::Arc;
-use anyhow::{Result, Context};
-use redb::{Database, TableDefinition, ReadableTable};
 
 use crate::config::{AppConfig, TorrentState};
-use crate::torrent::{TorrentMetadata, FileInfo};
+use crate::torrent::{FileInfo, TorrentMetadata};
 
 /// Table for application configuration (key -> JSON bytes)
 const CONFIG_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("config");
@@ -69,8 +69,9 @@ impl AppDatabase {
 
         // Ensure parent directory exists
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create database directory: {}", parent.display()))?;
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create database directory: {}", parent.display())
+            })?;
         }
 
         let db = Database::create(path)
@@ -105,7 +106,9 @@ impl AppDatabase {
         {
             let mut table = write_txn.open_table(CONFIG_TABLE)?;
             let stored = table.get(SCHEMA_VERSION_KEY)?.and_then(|v| {
-                std::str::from_utf8(v.value()).ok().and_then(|s| s.parse::<u32>().ok())
+                std::str::from_utf8(v.value())
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
             });
             if let Some(v) = stored {
                 if v > CURRENT_SCHEMA_VERSION {
@@ -114,11 +117,15 @@ impl AppDatabase {
                          Torrent metadata written by the newer version may load as hash-less \
                          and trigger re-verification. Running an older binary against a \
                          migrated database is not supported.",
-                        v, CURRENT_SCHEMA_VERSION
+                        v,
+                        CURRENT_SCHEMA_VERSION
                     );
                 }
             }
-            table.insert(SCHEMA_VERSION_KEY, CURRENT_SCHEMA_VERSION.to_string().as_bytes())?;
+            table.insert(
+                SCHEMA_VERSION_KEY,
+                CURRENT_SCHEMA_VERSION.to_string().as_bytes(),
+            )?;
         }
         write_txn.commit()?;
         Ok(())
@@ -141,7 +148,8 @@ impl AppDatabase {
                         // config blob, preserve the raw bytes under a backup key
                         // and start from defaults so the service stays up.
                         tracing::error!(
-                            "Config is unreadable ({}); backing it up and starting with defaults", e
+                            "Config is unreadable ({}); backing it up and starting with defaults",
+                            e
                         );
                         let raw = bytes.to_vec();
                         drop(value);
@@ -171,8 +179,7 @@ impl AppDatabase {
 
     /// Save application configuration
     pub fn save_config(&self, config: &AppConfig) -> Result<()> {
-        let bytes = serde_json::to_vec(config)
-            .context("Failed to serialize configuration")?;
+        let bytes = serde_json::to_vec(config).context("Failed to serialize configuration")?;
 
         let write_txn = self.db.begin_write()?;
         {
@@ -251,15 +258,15 @@ impl AppDatabase {
                     // whole daemon from starting — log it and carry on so the
                     // remaining thousands of torrents stay available.
                     skipped += 1;
-                    tracing::error!(
-                        "Skipping unreadable torrent record {}: {}",
-                        key.value(), e
-                    );
+                    tracing::error!("Skipping unreadable torrent record {}: {}", key.value(), e);
                 }
             }
         }
         if skipped > 0 {
-            tracing::warn!("Skipped {} unreadable torrent record(s) during load", skipped);
+            tracing::warn!(
+                "Skipped {} unreadable torrent record(s) during load",
+                skipped
+            );
         }
 
         Ok(states)
@@ -282,7 +289,9 @@ impl AppDatabase {
         // Hydrate heavy fields from the meta table when the main record is
         // stripped (a pre-split record already has them inline, so this is a
         // no-op for it).
-        let needs_hydrate = state.metadata.as_ref()
+        let needs_hydrate = state
+            .metadata
+            .as_ref()
             .is_some_and(|m| m.piece_hashes.is_empty() || m.files.is_empty());
         if needs_hydrate {
             let meta_table = read_txn.open_table(TORRENT_META_TABLE)?;
@@ -293,7 +302,8 @@ impl AppDatabase {
                 if let Err(e) = hydrate_state(&mut state, hv.value()) {
                     tracing::error!(
                         "Corrupt piece-hash meta for {}; returning un-hydrated state: {}",
-                        info_hash, e
+                        info_hash,
+                        e
                     );
                 }
             }
@@ -324,7 +334,9 @@ impl AppDatabase {
         let write_txn = self.db.begin_write()?;
         {
             write_txn.open_table(TORRENT_TABLE)?.remove(info_hash)?;
-            write_txn.open_table(TORRENT_META_TABLE)?.remove(info_hash)?;
+            write_txn
+                .open_table(TORRENT_META_TABLE)?
+                .remove(info_hash)?;
         }
         write_txn.commit()?;
         Ok(())
@@ -360,8 +372,7 @@ impl AppDatabase {
     /// (`&mut`) access, so it can only run before the handle is shared —
     /// see [`open_shared`], which invokes it at startup when requested.
     pub fn compact(&mut self) -> Result<()> {
-        self.db.compact()
-            .context("Failed to compact database")?;
+        self.db.compact().context("Failed to compact database")?;
         Ok(())
     }
 }
@@ -381,7 +392,10 @@ pub fn open_shared(path: impl AsRef<Path>) -> Result<Arc<AppDatabase>> {
         // (and idle torrents never saved would never migrate). Forcing a
         // bulk-load → save pass moves all inline hashes into `torrent_meta`,
         // then compaction reclaims the now-garbage pages in this same boot.
-        match db.load_torrent_states().and_then(|all| db.save_torrent_states(&all)) {
+        match db
+            .load_torrent_states()
+            .and_then(|all| db.save_torrent_states(&all))
+        {
             Ok(()) => tracing::info!("Migrated all torrents to split-table layout"),
             Err(e) => tracing::warn!("Pre-compaction migration pass failed: {}", e),
         }
@@ -468,8 +482,8 @@ fn strip_heavy_state(state: &TorrentState) -> TorrentState {
 fn hydrate_state(state: &mut TorrentState, meta_bytes: &[u8]) -> Result<()> {
     if let Some(m) = state.metadata.as_mut() {
         if m.piece_hashes.is_empty() || m.files.is_empty() {
-            let heavy: HeavyMeta = serde_json::from_slice(meta_bytes)
-                .context("Failed to deserialize torrent meta")?;
+            let heavy: HeavyMeta =
+                serde_json::from_slice(meta_bytes).context("Failed to deserialize torrent meta")?;
             if m.piece_hashes.is_empty() && !heavy.piece_hashes.is_empty() {
                 m.piece_hashes = Arc::new(heavy.piece_hashes);
             }
@@ -521,29 +535,40 @@ fn write_state_split(
         // Incoming carries heavy data. Read the existing meta row once and use
         // cheap byte-probes (no deserialize) to see what it already holds;
         // only write the fields it's missing.
-        let existing = meta_table.get(info_hash.as_str())?.map(|v| v.value().to_vec());
+        let existing = meta_table
+            .get(info_hash.as_str())?
+            .map(|v| v.value().to_vec());
         let meta_has_hashes = existing.as_deref().is_some_and(record_has_piece_hashes);
         let meta_has_files = existing.as_deref().is_some_and(record_has_files);
         let need_hashes = inc_has_hashes && !meta_has_hashes;
         let need_files = inc_has_files && !meta_has_files;
 
         if need_hashes || need_files {
-            match existing.as_deref().and_then(|b| serde_json::from_slice::<HeavyMeta>(b).ok()) {
+            match existing
+                .as_deref()
+                .and_then(|b| serde_json::from_slice::<HeavyMeta>(b).ok())
+            {
                 // Common first write (no/unreadable existing meta): serialize
                 // the incoming heavy fields directly from borrows — no clone.
                 None => {
                     let hb = serde_json::to_vec(&HeavyMetaRef {
                         piece_hashes: &m.piece_hashes,
                         files: &m.files,
-                    }).context("Failed to serialize torrent meta")?;
+                    })
+                    .context("Failed to serialize torrent meta")?;
                     meta_table.insert(info_hash.as_str(), hb.as_slice())?;
                 }
                 // Partial overlay (rare): keep the stored fields, add only the
                 // missing ones — never overwrite a populated field with empty.
                 Some(mut merged) => {
-                    if need_hashes { merged.piece_hashes = (*m.piece_hashes).clone(); }
-                    if need_files { merged.files = m.files.clone(); }
-                    let hb = serde_json::to_vec(&merged).context("Failed to serialize torrent meta")?;
+                    if need_hashes {
+                        merged.piece_hashes = (*m.piece_hashes).clone();
+                    }
+                    if need_files {
+                        merged.files = m.files.clone();
+                    }
+                    let hb =
+                        serde_json::to_vec(&merged).context("Failed to serialize torrent meta")?;
                     meta_table.insert(info_hash.as_str(), hb.as_slice())?;
                 }
             }
@@ -557,13 +582,15 @@ fn write_state_split(
                 let bytes = existing.value();
                 match serde_json::from_slice::<TorrentState>(bytes) {
                     Ok(old) => {
-                        if let Some(om) = old.metadata
+                        if let Some(om) = old
+                            .metadata
                             .filter(|om| !om.piece_hashes.is_empty() || !om.files.is_empty())
                         {
                             let hb = serde_json::to_vec(&HeavyMetaRef {
                                 piece_hashes: &om.piece_hashes,
                                 files: &om.files,
-                            }).context("Failed to serialize torrent meta")?;
+                            })
+                            .context("Failed to serialize torrent meta")?;
                             meta_table.insert(info_hash.as_str(), hb.as_slice())?;
                         }
                     }
@@ -574,7 +601,8 @@ fn write_state_split(
                         tracing::error!(
                             "Existing record for {} is unparseable but carries piece data; \
                              leaving it intact to avoid data loss: {}",
-                            info_hash, e
+                            info_hash,
+                            e
                         );
                         return Ok(());
                     }
@@ -674,6 +702,10 @@ struct BulkTorrentState {
     pub progress: Option<f64>,
     #[serde(default)]
     pub completed_at: Option<i64>,
+    #[serde(default)]
+    pub sequential: bool,
+    #[serde(default)]
+    pub first_last_first: bool,
 }
 
 impl BulkTorrentState {
@@ -694,6 +726,8 @@ impl BulkTorrentState {
             status: self.status,
             progress: self.progress,
             completed_at: self.completed_at,
+            sequential: self.sequential,
+            first_last_first: self.first_last_first,
         }
     }
 }
@@ -701,8 +735,8 @@ impl BulkTorrentState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
     use std::path::PathBuf;
+    use tempfile::TempDir;
 
     fn create_test_db() -> (TempDir, AppDatabase) {
         let temp_dir = TempDir::new().unwrap();
@@ -775,6 +809,8 @@ mod tests {
             status: None,
             progress: None,
             completed_at: None,
+            sequential: false,
+            first_last_first: false,
         };
 
         db.save_torrent_state(&state).unwrap();
@@ -811,6 +847,8 @@ mod tests {
             status: Some("Seeding".to_string()),
             progress: Some(1.0),
             completed_at: Some(1_700_500_000),
+            sequential: false,
+            first_last_first: false,
         };
 
         db.save_torrent_state(&state).unwrap();
@@ -844,6 +882,8 @@ mod tests {
                 status: None,
                 progress: None,
                 completed_at: None,
+                sequential: false,
+                first_last_first: false,
             };
             db.save_torrent_state(&state).unwrap();
         }
@@ -872,6 +912,8 @@ mod tests {
             status: None,
             progress: None,
             completed_at: None,
+            sequential: false,
+            first_last_first: false,
         };
 
         db.save_torrent_state(&state).unwrap();
@@ -902,6 +944,8 @@ mod tests {
                 status: None,
                 progress: None,
                 completed_at: None,
+                sequential: false,
+                first_last_first: false,
             })
             .collect();
 
@@ -909,6 +953,64 @@ mod tests {
 
         let loaded = db.load_torrent_states().unwrap();
         assert_eq!(loaded.len(), 10);
+    }
+
+    #[test]
+    fn test_download_options_roundtrip_single_and_bulk() {
+        let (_dir, db) = create_test_db();
+
+        let with_opts = TorrentState {
+            info_hash: "opts".to_string(),
+            name: "Sequential Torrent".to_string(),
+            save_path: PathBuf::from("/downloads"),
+            torrent_file: None,
+            added_at: 0,
+            completed: false,
+            downloaded: 0,
+            uploaded: 0,
+            category: None,
+            tags: vec![],
+            metadata: None,
+            trackers: vec![],
+            status: None,
+            progress: None,
+            completed_at: None,
+            sequential: true,
+            first_last_first: true,
+        };
+
+        db.save_torrent_state(&with_opts).unwrap();
+        let loaded = db.get_torrent_state("opts").unwrap().unwrap();
+        assert!(loaded.sequential, "sequential survives single save/load");
+        assert!(
+            loaded.first_last_first,
+            "first_last_first survives single save/load"
+        );
+
+        db.save_torrent_states(std::slice::from_ref(&with_opts))
+            .unwrap();
+        let bulk = db.load_torrent_states().unwrap();
+        let restored = bulk.iter().find(|s| s.info_hash == "opts").unwrap();
+        assert!(restored.sequential, "sequential survives bulk save/load");
+        assert!(
+            restored.first_last_first,
+            "first_last_first survives bulk save/load"
+        );
+
+        // A `false` record must also round-trip as false (catches an
+        // always-true decode bug the true-only case would miss).
+        let no_opts = TorrentState {
+            info_hash: "no-opts".to_string(),
+            sequential: false,
+            first_last_first: false,
+            ..with_opts.clone()
+        };
+        db.save_torrent_state(&no_opts).unwrap();
+        let loaded = db.get_torrent_state("no-opts").unwrap().unwrap();
+        assert!(
+            !loaded.sequential && !loaded.first_last_first,
+            "false survives round-trip"
+        );
     }
 
     #[test]
@@ -925,7 +1027,7 @@ mod tests {
     /// piece hashes.
     #[test]
     fn test_save_preserves_existing_metadata_when_incoming_is_stripped() {
-        use crate::torrent::{TorrentMetadata, FileInfo, FilePriority};
+        use crate::torrent::{FileInfo, FilePriority, TorrentMetadata};
         let (_dir, db) = create_test_db();
 
         let full_meta = TorrentMetadata {
@@ -968,6 +1070,8 @@ mod tests {
             status: Some("Seeding".into()),
             progress: Some(1.0),
             completed_at: Some(1_700_500_000),
+            sequential: false,
+            first_last_first: false,
         };
         db.save_torrent_state(&initial).unwrap();
 
@@ -1038,13 +1142,24 @@ mod tests {
         db.save_torrent_state(&stripped).unwrap();
         {
             let r = db.db.begin_read().unwrap();
-            assert!(r.open_table(TORRENT_META_TABLE).unwrap().get("ee").unwrap().is_none(), "no meta yet");
+            assert!(
+                r.open_table(TORRENT_META_TABLE)
+                    .unwrap()
+                    .get("ee")
+                    .unwrap()
+                    .is_none(),
+                "no meta yet"
+            );
         }
 
         // Now enrichment arrives with full metadata.
         db.save_torrent_state(&full_state("ee", 8)).unwrap();
         let loaded = db.load_torrent_state("ee").unwrap().unwrap();
-        assert_eq!(loaded.metadata.unwrap().piece_hashes.len(), 8, "hashes added");
+        assert_eq!(
+            loaded.metadata.unwrap().piece_hashes.len(),
+            8,
+            "hashes added"
+        );
     }
 
     #[test]
@@ -1061,8 +1176,15 @@ mod tests {
         }
         db.save_torrent_state(&files_only).unwrap();
         assert_eq!(
-            db.load_torrent_state("pf").unwrap().unwrap().metadata.unwrap().piece_hashes.len(),
-            20, "piece_hashes not clobbered by files-only save"
+            db.load_torrent_state("pf")
+                .unwrap()
+                .unwrap()
+                .metadata
+                .unwrap()
+                .piece_hashes
+                .len(),
+            20,
+            "piece_hashes not clobbered by files-only save"
         );
 
         // Incoming has piece_hashes but empty files.
@@ -1071,8 +1193,17 @@ mod tests {
             m.files = Vec::new();
         }
         db.save_torrent_state(&hashes_only).unwrap();
-        let loaded = db.load_torrent_state("pf").unwrap().unwrap().metadata.unwrap();
-        assert_eq!(loaded.files.len(), 1, "files not clobbered by hashes-only save");
+        let loaded = db
+            .load_torrent_state("pf")
+            .unwrap()
+            .unwrap()
+            .metadata
+            .unwrap();
+        assert_eq!(
+            loaded.files.len(),
+            1,
+            "files not clobbered by hashes-only save"
+        );
         assert_eq!(loaded.piece_hashes.len(), 20);
     }
 
@@ -1093,7 +1224,12 @@ mod tests {
         ).replace(['\n', ' '], "");
         {
             let w = db.db.begin_write().unwrap();
-            { w.open_table(TORRENT_TABLE).unwrap().insert("lg", raw.as_bytes()).unwrap(); }
+            {
+                w.open_table(TORRENT_TABLE)
+                    .unwrap()
+                    .insert("lg", raw.as_bytes())
+                    .unwrap();
+            }
             w.commit().unwrap();
         }
 
@@ -1105,14 +1241,22 @@ mod tests {
         }
         // Sanity: the hand-built inline record parses and decodes the hex.
         let pre = db.load_torrent_state("lg").unwrap().unwrap();
-        assert_eq!(pre.metadata.unwrap().piece_hashes.len(), 1, "inline hex reads");
+        assert_eq!(
+            pre.metadata.unwrap().piece_hashes.len(),
+            1,
+            "inline hex reads"
+        );
 
         db.save_torrent_state(&stripped).unwrap();
 
         let loaded = db.load_torrent_state("lg").unwrap().unwrap();
         let ph = &loaded.metadata.unwrap().piece_hashes;
         assert_eq!(ph.len(), 1);
-        assert_eq!(ph[0], hex::decode(hex).unwrap().as_slice(), "hex decoded to correct bytes");
+        assert_eq!(
+            ph[0],
+            hex::decode(hex).unwrap().as_slice(),
+            "hex decoded to correct bytes"
+        );
     }
 
     #[test]
@@ -1122,12 +1266,20 @@ mod tests {
         // Corrupt the meta blob.
         {
             let w = db.db.begin_write().unwrap();
-            { w.open_table(TORRENT_META_TABLE).unwrap().insert("cm", b"not json".as_slice()).unwrap(); }
+            {
+                w.open_table(TORRENT_META_TABLE)
+                    .unwrap()
+                    .insert("cm", b"not json".as_slice())
+                    .unwrap();
+            }
             w.commit().unwrap();
         }
         // Load must NOT error — returns the un-hydrated (stripped) state.
         let loaded = db.load_torrent_state("cm").unwrap().expect("some");
-        assert!(loaded.metadata.unwrap().piece_hashes.is_empty(), "degrades gracefully");
+        assert!(
+            loaded.metadata.unwrap().piece_hashes.is_empty(),
+            "degrades gracefully"
+        );
     }
 
     #[test]
@@ -1139,7 +1291,13 @@ mod tests {
         let loaded = db.load_torrent_state("nn").unwrap().unwrap();
         assert!(loaded.metadata.is_none());
         let r = db.db.begin_read().unwrap();
-        assert!(r.open_table(TORRENT_META_TABLE).unwrap().get("nn").unwrap().is_none());
+        assert!(
+            r.open_table(TORRENT_META_TABLE)
+                .unwrap()
+                .get("nn")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1155,7 +1313,11 @@ mod tests {
         assert_eq!(find_subslice(b"abcabc", b"abc"), Some(0));
         assert_eq!(find_subslice(b"abc", b"c"), Some(2));
         assert_eq!(find_subslice(b"abc", b"xyz"), None);
-        assert_eq!(find_subslice(b"ab", b"abcd"), None, "needle longer than haystack");
+        assert_eq!(
+            find_subslice(b"ab", b"abcd"),
+            None,
+            "needle longer than haystack"
+        );
         assert_eq!(find_subslice(b"abc", b""), None, "empty needle");
     }
 
@@ -1208,9 +1370,12 @@ mod tests {
             status: None,
             progress: None,
             completed_at: None,
+            sequential: false,
+            first_last_first: false,
         };
 
-        db.save_torrent_state(&mk("aaaa", Some(with_hashes))).unwrap();
+        db.save_torrent_state(&mk("aaaa", Some(with_hashes)))
+            .unwrap();
         db.save_torrent_state(&mk("bbbb", None)).unwrap(); // no metadata → no hashes
 
         let presence: std::collections::HashMap<String, bool> =
@@ -1222,9 +1387,14 @@ mod tests {
     // ── Split-table storage ───────────────────────────────────────
 
     fn full_state(info_hash: &str, num_hashes: usize) -> TorrentState {
-        use crate::torrent::{TorrentMetadata, FileInfo, FilePriority};
+        use crate::torrent::{FileInfo, FilePriority, TorrentMetadata};
         let hashes: Vec<[u8; 20]> = (0..num_hashes)
-            .map(|i| { let mut h = [0u8; 20]; h[0] = i as u8; h[1] = (i >> 8) as u8; h })
+            .map(|i| {
+                let mut h = [0u8; 20];
+                h[0] = i as u8;
+                h[1] = (i >> 8) as u8;
+                h
+            })
             .collect();
         let meta = TorrentMetadata {
             info_hash: info_hash.into(),
@@ -1265,6 +1435,8 @@ mod tests {
             status: Some("Seeding".into()),
             progress: Some(1.0),
             completed_at: None,
+            sequential: false,
+            first_last_first: false,
         }
     }
 
@@ -1286,16 +1458,37 @@ mod tests {
         // Load hydrates the hashes back.
         let loaded = db.load_torrent_state("aa").unwrap().unwrap();
         let lm = loaded.metadata.unwrap();
-        assert_eq!(lm.piece_hashes.len(), 100, "hashes preserved through stripped save");
+        assert_eq!(
+            lm.piece_hashes.len(),
+            100,
+            "hashes preserved through stripped save"
+        );
         assert_eq!(lm.piece_hashes[5][0], 5);
         assert_eq!(lm.files.len(), 1, "files preserved");
         assert_eq!(loaded.uploaded, 999, "scalar update applied");
 
         // The main-table record must be lightweight (hashes stripped there).
         let read = db.db.begin_read().unwrap();
-        let raw = read.open_table(TORRENT_TABLE).unwrap().get("aa").unwrap().unwrap().value().to_vec();
-        assert!(!record_has_piece_hashes(&raw), "main record no longer carries inline hashes");
-        assert!(read.open_table(TORRENT_META_TABLE).unwrap().get("aa").unwrap().is_some(), "meta stored");
+        let raw = read
+            .open_table(TORRENT_TABLE)
+            .unwrap()
+            .get("aa")
+            .unwrap()
+            .unwrap()
+            .value()
+            .to_vec();
+        assert!(
+            !record_has_piece_hashes(&raw),
+            "main record no longer carries inline hashes"
+        );
+        assert!(
+            read.open_table(TORRENT_META_TABLE)
+                .unwrap()
+                .get("aa")
+                .unwrap()
+                .is_some(),
+            "meta stored"
+        );
     }
 
     #[test]
@@ -1317,8 +1510,20 @@ mod tests {
         {
             let r = db.db.begin_read().unwrap();
             assert!(record_has_piece_hashes(
-                r.open_table(TORRENT_TABLE).unwrap().get("bb").unwrap().unwrap().value()));
-            assert!(r.open_table(TORRENT_META_TABLE).unwrap().get("bb").unwrap().is_none());
+                r.open_table(TORRENT_TABLE)
+                    .unwrap()
+                    .get("bb")
+                    .unwrap()
+                    .unwrap()
+                    .value()
+            ));
+            assert!(
+                r.open_table(TORRENT_META_TABLE)
+                    .unwrap()
+                    .get("bb")
+                    .unwrap()
+                    .is_none()
+            );
         }
 
         // A stripped scalar save must migrate the inline hashes into the meta
@@ -1331,9 +1536,20 @@ mod tests {
         db.save_torrent_state(&stripped).unwrap();
 
         let loaded = db.load_torrent_state("bb").unwrap().unwrap();
-        assert_eq!(loaded.metadata.unwrap().piece_hashes.len(), 50, "migrated, not lost");
+        assert_eq!(
+            loaded.metadata.unwrap().piece_hashes.len(),
+            50,
+            "migrated, not lost"
+        );
         let r = db.db.begin_read().unwrap();
-        assert!(r.open_table(TORRENT_META_TABLE).unwrap().get("bb").unwrap().is_some(), "migrated to meta");
+        assert!(
+            r.open_table(TORRENT_META_TABLE)
+                .unwrap()
+                .get("bb")
+                .unwrap()
+                .is_some(),
+            "migrated to meta"
+        );
     }
 
     #[test]
@@ -1342,8 +1558,21 @@ mod tests {
         db.save_torrent_state(&full_state("cc", 10)).unwrap();
         db.remove_torrent_state("cc").unwrap();
         let r = db.db.begin_read().unwrap();
-        assert!(r.open_table(TORRENT_TABLE).unwrap().get("cc").unwrap().is_none());
-        assert!(r.open_table(TORRENT_META_TABLE).unwrap().get("cc").unwrap().is_none(), "meta also removed");
+        assert!(
+            r.open_table(TORRENT_TABLE)
+                .unwrap()
+                .get("cc")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            r.open_table(TORRENT_META_TABLE)
+                .unwrap()
+                .get("cc")
+                .unwrap()
+                .is_none(),
+            "meta also removed"
+        );
     }
 
     #[test]
@@ -1353,7 +1582,10 @@ mod tests {
         // Bulk load strips heavy fields regardless.
         let states = db.load_torrent_states().unwrap();
         let s = states.iter().find(|s| s.info_hash == "dd").unwrap();
-        assert!(s.metadata.as_ref().unwrap().piece_hashes.is_empty(), "bulk load is lightweight");
+        assert!(
+            s.metadata.as_ref().unwrap().piece_hashes.is_empty(),
+            "bulk load is lightweight"
+        );
         // But scan_piece_hash_presence still reports it has hashes (in meta).
         let presence: std::collections::HashMap<_, _> =
             db.scan_piece_hash_presence().unwrap().into_iter().collect();
@@ -1388,7 +1620,8 @@ mod tests {
         let after = std::fs::metadata(&work).unwrap().len();
         eprintln!(
             "[space] file: before={} MB, after migrate+compact={} MB ({:.1}% smaller)",
-            before / 1_048_576, after / 1_048_576,
+            before / 1_048_576,
+            after / 1_048_576,
             100.0 * (before.saturating_sub(after)) as f64 / before as f64,
         );
 
@@ -1397,14 +1630,28 @@ mod tests {
         // save used to write (inline).
         let db = AppDatabase::open(&work).unwrap();
         let read = db.db.begin_read().unwrap();
-        let main: u64 = read.open_table(TORRENT_TABLE).unwrap().iter().unwrap()
-            .filter_map(|e| e.ok()).map(|(_, v)| v.value().len() as u64).sum();
-        let meta: u64 = read.open_table(TORRENT_META_TABLE).unwrap().iter().unwrap()
-            .filter_map(|e| e.ok()).map(|(_, v)| v.value().len() as u64).sum();
+        let main: u64 = read
+            .open_table(TORRENT_TABLE)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|(_, v)| v.value().len() as u64)
+            .sum();
+        let meta: u64 = read
+            .open_table(TORRENT_META_TABLE)
+            .unwrap()
+            .iter()
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|(_, v)| v.value().len() as u64)
+            .sum();
         eprintln!(
             "[space] main table (rewritten on every scalar save): {} MB stripped vs {} MB inline before \
              — heavy meta {} MB now written once",
-            main / 1_048_576, (main + meta) / 1_048_576, meta / 1_048_576,
+            main / 1_048_576,
+            (main + meta) / 1_048_576,
+            meta / 1_048_576,
         );
     }
 
@@ -1419,7 +1666,7 @@ mod tests {
     #[test]
     #[ignore]
     fn validate_split_against_production() {
-        use sha1::{Sha1, Digest};
+        use sha1::{Digest, Sha1};
         let Some(src) = std::env::var_os("RUSTORRENT_VALIDATE_DB") else {
             eprintln!("RUSTORRENT_VALIDATE_DB not set; skipping");
             return;
@@ -1437,7 +1684,9 @@ mod tests {
             let m = st.metadata.as_ref();
             let mut h = Sha1::new();
             if let Some(m) = m {
-                for ph in m.piece_hashes.iter() { h.update(ph); }
+                for ph in m.piece_hashes.iter() {
+                    h.update(ph);
+                }
             }
             let files = m.map(|m| m.files.len()).unwrap_or(0);
             (hex::encode(h.finalize()), files)
@@ -1451,7 +1700,12 @@ mod tests {
         for ih in &info_hashes {
             let full = db.load_torrent_state(ih).unwrap().unwrap();
             let d = hashes_of(&full);
-            if full.metadata.as_ref().map(|m| !m.piece_hashes.is_empty()).unwrap_or(false) {
+            if full
+                .metadata
+                .as_ref()
+                .map(|m| !m.piece_hashes.is_empty())
+                .unwrap_or(false)
+            {
                 with_hashes += 1;
             }
             baseline.insert(ih.clone(), d);
@@ -1470,7 +1724,11 @@ mod tests {
             let d = hashes_of(&after);
             if baseline.get(ih) != Some(&d) {
                 mismatches += 1;
-                eprintln!("[validate] MISMATCH for {ih}: {:?} -> {:?}", baseline.get(ih), d);
+                eprintln!(
+                    "[validate] MISMATCH for {ih}: {:?} -> {:?}",
+                    baseline.get(ih),
+                    d
+                );
             }
         }
         // Also confirm the main-table records are now lightweight and the scan
@@ -1478,9 +1736,17 @@ mod tests {
         let presence: std::collections::HashMap<_, _> =
             db.scan_piece_hash_presence().unwrap().into_iter().collect();
         let scan_true = presence.values().filter(|v| **v).count();
-        eprintln!("[validate] after migration: {mismatches} mismatches, scan reports {scan_true} with hashes");
+        eprintln!(
+            "[validate] after migration: {mismatches} mismatches, scan reports {scan_true} with hashes"
+        );
 
-        assert_eq!(mismatches, 0, "piece hashes must be preserved for every torrent");
-        assert_eq!(scan_true, with_hashes, "hash-presence count unchanged after migration");
+        assert_eq!(
+            mismatches, 0,
+            "piece hashes must be preserved for every torrent"
+        );
+        assert_eq!(
+            scan_true, with_hashes,
+            "hash-presence count unchanged after migration"
+        );
     }
 }

@@ -1,20 +1,19 @@
 //! Core torrent management module
 //! Handles parsing, metadata extraction, and torrent file operations
 
-pub mod parser;
 mod metadata;
+pub mod parser;
 pub mod piece;
 
+pub use metadata::{FileInfo, FilePriority, TorrentMetadata};
 pub use parser::TorrentParser;
-pub use metadata::{TorrentMetadata, FileInfo, FilePriority};
 
-use std::path::PathBuf;
-use serde::{Deserialize, Serialize};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// Status of a torrent in the system
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TorrentStatus {
     /// Queued for download
     #[default]
@@ -36,7 +35,6 @@ pub enum TorrentStatus {
     /// Fetching metadata from peers (magnet link)
     FetchingMetadata,
 }
-
 
 impl std::fmt::Display for TorrentStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -97,6 +95,10 @@ pub struct ManagedTorrent {
     pub category: Option<String>,
     /// Tags
     pub tags: Vec<String>,
+    /// Download pieces in order (sequential download).
+    pub sequential: bool,
+    /// Prioritize the first and last pieces (for streaming/previews).
+    pub first_last_first: bool,
 }
 
 impl ManagedTorrent {
@@ -127,6 +129,8 @@ impl ManagedTorrent {
             trackers: Vec::new(),
             category: None,
             tags: Vec::new(),
+            sequential: false,
+            first_last_first: false,
         }
     }
 
@@ -170,7 +174,9 @@ impl ManagedTorrent {
             return None;
         }
         let remaining = self.remaining();
-        Some(std::time::Duration::from_secs(remaining / self.download_speed))
+        Some(std::time::Duration::from_secs(
+            remaining / self.download_speed,
+        ))
     }
 
     /// Set error state with message
