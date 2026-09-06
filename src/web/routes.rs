@@ -1190,6 +1190,25 @@ pub async fn update_config(
     ))
 }
 
+/// Send a test email using the SMTP settings in the request body.
+///
+/// The body is the (possibly unsaved) SMTP config from the settings form,
+/// so users can verify credentials before committing them.
+pub async fn test_smtp(
+    Json(smtp): Json<crate::config::SmtpConfig>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !smtp.is_configured() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "SMTP host, From address and at least one recipient are required".to_string(),
+        ));
+    }
+    crate::email::send_test(&smtp)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("{:#}", e)))?;
+    Ok(Json(serde_json::json!({"message": "Test email sent"})))
+}
+
 // ── qBittorrent Import ────────────────────────────────────────────
 
 #[derive(Deserialize)]

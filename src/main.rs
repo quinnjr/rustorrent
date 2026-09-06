@@ -19,6 +19,7 @@ mod config;
 mod db;
 mod web;
 mod webhook;
+mod email;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -521,6 +522,17 @@ async fn main() -> anyhow::Result<()> {
             state.config.clone(),
         );
         tracing::info!("Webhook notification listener started");
+    }
+
+    // ── Email notifications ─────────────────────────────────────────
+    {
+        let email_rx = state.event_tx.subscribe();
+        email::spawn_email_listener(
+            email_rx,
+            download_manager.clone(),
+            state.config.clone(),
+        );
+        tracing::info!("Email notification listener started");
     }
 
     // Start web server. It runs until a shutdown signal (SIGTERM/SIGINT)

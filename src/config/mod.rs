@@ -262,6 +262,90 @@ impl Default for WebhookConfig {
     }
 }
 
+/// Encryption mode for the SMTP connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SmtpSecurity {
+    /// Plain TCP, no encryption (local relays only).
+    None,
+    /// Plain connection upgraded with STARTTLS (typically port 587).
+    #[default]
+    StartTls,
+    /// Implicit TLS from the first byte (typically port 465).
+    Tls,
+}
+
+/// Configuration for outbound email notifications over SMTP.
+///
+/// When enabled and fully configured, an email is sent to every
+/// address in `to` whenever a download completes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmtpConfig {
+    /// Global enable/disable switch.
+    #[serde(default)]
+    pub enabled: bool,
+    /// SMTP server hostname.
+    #[serde(default)]
+    pub host: String,
+    /// SMTP server port.
+    #[serde(default = "default_smtp_port")]
+    pub port: u16,
+    /// Connection encryption mode.
+    #[serde(default)]
+    pub security: SmtpSecurity,
+    /// Optional authentication username (blank = no auth).
+    #[serde(default)]
+    pub username: String,
+    /// Optional authentication password.
+    #[serde(default)]
+    pub password: String,
+    /// Sender address, e.g. `rustorrent@example.com` or `Rustorrent <rt@example.com>`.
+    #[serde(default)]
+    pub from: String,
+    /// Recipient addresses.
+    #[serde(default)]
+    pub to: Vec<String>,
+    /// Send an email when a download completes.
+    #[serde(default = "default_true")]
+    pub notify_on_complete: bool,
+    /// Per-connection timeout in seconds.
+    #[serde(default = "default_smtp_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_smtp_port() -> u16 {
+    587
+}
+fn default_smtp_timeout() -> u64 {
+    15
+}
+
+impl Default for SmtpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            port: default_smtp_port(),
+            security: SmtpSecurity::default(),
+            username: String::new(),
+            password: String::new(),
+            from: String::new(),
+            to: Vec::new(),
+            notify_on_complete: true,
+            timeout_secs: default_smtp_timeout(),
+        }
+    }
+}
+
+impl SmtpConfig {
+    /// True when there is enough configuration to attempt a delivery.
+    pub fn is_configured(&self) -> bool {
+        !self.host.trim().is_empty()
+            && !self.from.trim().is_empty()
+            && self.to.iter().any(|t| !t.trim().is_empty())
+    }
+}
+
 /// Main application configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -306,6 +390,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub webhook: WebhookConfig,
 
+    /// SMTP email notification configuration.
+    #[serde(default)]
+    pub smtp: SmtpConfig,
+
     /// Show the per-torrent add dialog; false = quick-add with defaults.
     #[serde(default = "default_true")]
     pub show_add_dialog: bool,
@@ -340,6 +428,7 @@ impl Default for AppConfig {
             categories: Vec::new(),
             rss: RssConfig::default(),
             webhook: WebhookConfig::default(),
+            smtp: SmtpConfig::default(),
             show_add_dialog: true,
             remember_last_save_path: true,
         }
@@ -1086,6 +1175,44 @@ mod tests {
 
             let config: AppConfig = serde_json::from_str(json).unwrap();
             assert!(config.categories.is_empty());
+        }
+    }
+
+    mod smtp_config {
+        use super::*;
+
+        #[test]
+        fn test_smtp_config_defaults() {
+            let s = SmtpConfig::default();
+            assert!(!s.enabled);
+            assert_eq!(s.port, 587);
+            assert_eq!(s.security, SmtpSecurity::StartTls);
+            assert!(s.notify_on_complete);
+            assert!(!s.is_configured());
+        }
+
+        #[test]
+        fn test_smtp_is_configured_requires_host_from_and_recipient() {
+            let mut s = SmtpConfig { host: "smtp.example.com".into(), from: "a@b.c".into(), ..Default::default() };
+            assert!(!s.is_configured());
+            s.to = vec!["   ".into()];
+            assert!(!s.is_configured());
+            s.to = vec!["x@y.z".into()];
+            assert!(s.is_configured());
+        }
+
+        #[test]
+        fn test_smtp_security_serializes_lowercase() {
+            assert_eq!(serde_json::to_string(&SmtpSecurity::StartTls).unwrap(), "\"starttls\"");
+            assert_eq!(serde_json::from_str::<SmtpSecurity>("\"tls\"").unwrap(), SmtpSecurity::Tls);
+        }
+
+        #[test]
+        fn test_app_config_backward_compat_without_smtp() {
+            let json = r#"{"bind_address":"0.0.0.0","web_port":8080,"download":{"max_downloads":100,"max_peers_per_torrent":50,"max_total_connections":200,"download_limit":0,"upload_limit":0,"port_range":[6881,6889],"enable_dht":true,"enable_pex":true,"enable_lpd":true,"preallocate":false,"verify_on_complete":true},"nas_configs":[],"active_nas":null,"default_save_path":"/downloads","theme":"Dark","auto_start":true,"move_completed":false,"completed_path":null,"qbt_paths":[]}"#;
+            let config: AppConfig = serde_json::from_str(json).unwrap();
+            assert!(!config.smtp.enabled);
+            assert_eq!(config.smtp, SmtpConfig::default());
         }
     }
 

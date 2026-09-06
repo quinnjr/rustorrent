@@ -112,6 +112,7 @@ pub fn build_router(state: AppState) -> Router {
         // Configuration
         .route("/api/config", get(routes::get_config))
         .route("/api/config", put(routes::update_config))
+        .route("/api/smtp/test", post(routes::test_smtp))
         // qBittorrent import
         .route("/api/import/qbittorrent", post(routes::import_qbittorrent))
         // NAS management

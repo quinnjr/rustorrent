@@ -96,6 +96,21 @@ export interface DownloadConfig {
   seed_ratio_limit: number;
 }
 
+export type SmtpSecurity = "none" | "starttls" | "tls";
+
+export interface SmtpConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  security: SmtpSecurity;
+  username: string;
+  password: string;
+  from: string;
+  to: string[];
+  notify_on_complete: boolean;
+  timeout_secs: number;
+}
+
 export interface AppConfig {
   bind_address: string;
   web_port: number;
@@ -107,6 +122,7 @@ export interface AppConfig {
   /** Remember the last-used save path and prefill new add dialogs with it. */
   remember_last_save_path: boolean;
   download: DownloadConfig;
+  smtp?: SmtpConfig;
 }
 
 export interface CategoryEntry {

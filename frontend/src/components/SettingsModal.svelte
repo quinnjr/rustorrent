@@ -3,7 +3,7 @@
   import { config, categories } from "../lib/stores";
   import { api } from "../lib/api";
   import { fetchCategories } from "../lib/data";
-  import type { AppConfig, CategoryEntry } from "../lib/types";
+  import type { AppConfig, CategoryEntry, SmtpConfig, SmtpSecurity } from "../lib/types";
 
   export let open = false;
 
@@ -23,6 +23,56 @@
   let seedRatioLimit = 0;
   let showAddDialog = true;
   let rememberLastSavePath = true;
+
+  // SMTP email notifications
+  let smtpEnabled = false;
+  let smtpHost = "";
+  let smtpPort = 587;
+  let smtpSecurity: SmtpSecurity = "starttls";
+  let smtpUsername = "";
+  let smtpPassword = "";
+  let smtpFrom = "";
+  let smtpTo = "";
+  let smtpNotifyOnComplete = true;
+  let smtpTesting = false;
+  let smtpTestMsg = "";
+  let smtpTestOk = false;
+
+  function buildSmtp(): SmtpConfig {
+    return {
+      enabled: smtpEnabled,
+      host: smtpHost.trim(),
+      port: Number(smtpPort) || 587,
+      security: smtpSecurity,
+      username: smtpUsername.trim(),
+      password: smtpPassword,
+      from: smtpFrom.trim(),
+      to: smtpTo
+        .split(/[,;\n]/)
+        .map((t) => t.trim())
+        .filter((t) => t.length > 0),
+      notify_on_complete: smtpNotifyOnComplete,
+      timeout_secs: $config?.smtp?.timeout_secs ?? 15,
+    };
+  }
+
+  async function sendTestEmail() {
+    smtpTesting = true;
+    smtpTestMsg = "";
+    try {
+      const r = await api<{ message: string }>("/api/smtp/test", {
+        method: "POST",
+        body: JSON.stringify(buildSmtp()),
+      });
+      smtpTestOk = true;
+      smtpTestMsg = r.message;
+    } catch (e) {
+      smtpTestOk = false;
+      smtpTestMsg = e instanceof Error ? e.message : String(e);
+    } finally {
+      smtpTesting = false;
+    }
+  }
 
   // Per-category default-save-path edits, keyed by category name.
   let catPaths: Record<string, string> = {};
@@ -143,6 +193,17 @@
     seedRatioLimit = $config.download?.seed_ratio_limit ?? 0;
     showAddDialog = $config.show_add_dialog ?? true;
     rememberLastSavePath = $config.remember_last_save_path ?? true;
+    const smtp = $config.smtp;
+    smtpEnabled = smtp?.enabled ?? false;
+    smtpHost = smtp?.host ?? "";
+    smtpPort = smtp?.port ?? 587;
+    smtpSecurity = smtp?.security ?? "starttls";
+    smtpUsername = smtp?.username ?? "";
+    smtpPassword = smtp?.password ?? "";
+    smtpFrom = smtp?.from ?? "";
+    smtpTo = (smtp?.to ?? []).join(", ");
+    smtpNotifyOnComplete = smtp?.notify_on_complete ?? true;
+    smtpTestMsg = "";
   }
 
   function handleClose() {
@@ -161,6 +222,7 @@
     updated.auto_start = autoStart;
     updated.show_add_dialog = showAddDialog;
     updated.remember_last_save_path = rememberLastSavePath;
+    updated.smtp = buildSmtp();
     if (updated.download) {
       updated.download.max_downloads = Number(maxDownloads) || 0;
       updated.download.max_peers_per_torrent =
@@ -427,6 +489,72 @@
               reaches this value. For example, 2.0 means stop after uploading
               2x the download size.
             </p>
+          </div>
+        </fieldset>
+
+        <fieldset>
+          <legend class={legendClass}>
+            <i class="fa-solid fa-envelope mr-1"></i>Email Notifications
+          </legend>
+          <div class="space-y-3">
+            <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+              <input type="checkbox" bind:checked={smtpEnabled} class={checkboxClass} />
+              Enable email notifications
+            </label>
+            <div class="grid grid-cols-3 gap-3">
+              <div class="col-span-2">
+                <label class="block text-xs text-gray-400 mb-1">SMTP Host</label>
+                <input type="text" bind:value={smtpHost} class={inputClass} placeholder="smtp.example.com" />
+              </div>
+              <div>
+                <label class="block text-xs text-gray-400 mb-1">Port</label>
+                <input type="number" bind:value={smtpPort} class={inputClass} min="1" max="65535" />
+              </div>
+            </div>
+            <div>
+              <label class="block text-xs text-gray-400 mb-1">Encryption</label>
+              <select bind:value={smtpSecurity} class={inputClass}>
+                <option value="starttls">STARTTLS (port 587)</option>
+                <option value="tls">TLS / SSL (port 465)</option>
+                <option value="none">None (local relay only)</option>
+              </select>
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block text-xs text-gray-400 mb-1">Username <span class="text-gray-600">(blank = no auth)</span></label>
+                <input type="text" bind:value={smtpUsername} class={inputClass} autocomplete="off" />
+              </div>
+              <div>
+                <label class="block text-xs text-gray-400 mb-1">Password</label>
+                <input type="password" bind:value={smtpPassword} class={inputClass} autocomplete="new-password" />
+              </div>
+            </div>
+            <div>
+              <label class="block text-xs text-gray-400 mb-1">From</label>
+              <input type="text" bind:value={smtpFrom} class={inputClass} placeholder="Rustorrent <rustorrent@example.com>" />
+            </div>
+            <div>
+              <label class="block text-xs text-gray-400 mb-1">To <span class="text-gray-600">(comma-separated)</span></label>
+              <input type="text" bind:value={smtpTo} class={inputClass} placeholder="you@example.com, other@example.com" />
+            </div>
+            <label class="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+              <input type="checkbox" bind:checked={smtpNotifyOnComplete} class={checkboxClass} />
+              Email when a download completes
+            </label>
+            <div class="flex items-center gap-3">
+              <button
+                type="button"
+                class="px-3 py-1.5 text-xs text-gray-200 rounded-md border border-gray-600/50 hover:bg-surface-700 transition disabled:opacity-50"
+                onclick={sendTestEmail}
+                disabled={smtpTesting}
+              >
+                <i class="fa-solid fa-paper-plane mr-1.5"></i>
+                {smtpTesting ? "Sending..." : "Send test email"}
+              </button>
+              {#if smtpTestMsg}
+                <span class="text-[11px] {smtpTestOk ? 'text-emerald-400' : 'text-red-400'}">{smtpTestMsg}</span>
+              {/if}
+            </div>
           </div>
         </fieldset>
 
