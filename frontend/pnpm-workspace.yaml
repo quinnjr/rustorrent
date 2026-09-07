@@ -1,0 +1,13 @@
+# pnpm refuses to run a dependency's install scripts unless it is allowed here,
+# and `pnpm install` then exits non-zero with ERR_PNPM_IGNORED_BUILDS. esbuild
+# needs its postinstall to link the platform binary, so without this the Docker
+# image build fails outright — the frontend is compiled in the builder stage
+# and embedded into the Rust binary.
+#
+# `allowBuilds` is the pnpm 11+ spelling; `onlyBuiltDependencies` is kept for
+# pnpm 10, which the Dockerfile could pick up depending on when the image is
+# built (it installs pnpm from npm unpinned).
+allowBuilds:
+  esbuild: true
+onlyBuiltDependencies:
+  - esbuild
