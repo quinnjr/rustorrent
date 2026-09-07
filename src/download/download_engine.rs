@@ -132,6 +132,10 @@ impl DownloadEngine {
     async fn run(&self) {
         let mut active_sessions: HashMap<String, Arc<TorrentSession>> = HashMap::new();
         let mut active_metadata_fetchers: HashMap<String, Arc<MetadataFetcher>> = HashMap::new();
+        // Shared with the spawned fetch tasks so a failure can schedule its
+        // own backoff and, past MAX_METADATA_ATTEMPTS, a terminal Error.
+        let metadata_retries: Arc<std::sync::Mutex<HashMap<String, MetadataRetry>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
         let mut last_bytes: HashMap<String, (u64, Instant)> = HashMap::new();
         let mut interval = tokio::time::interval(ORCHESTRATE_INTERVAL);
 
@@ -141,13 +145,25 @@ impl DownloadEngine {
             // 0a. Magnet metadata promotion: move Queued (num_pieces==0)
             //     → FetchingMetadata, then start a MetadataFetcher.
             {
+                let now = Instant::now();
                 let arc = self.download_manager.tasks_arc();
                 let mut tasks = arc.write().await;
 
                 let magnets: Vec<String> = tasks.iter()
                     .filter(|(_, t)| t.state == DownloadState::Queued)
-                    .filter(|(_, t)| t.torrent.metadata.num_pieces == 0)
+                    .filter(|(_, t)| t.torrent.metadata.needs_metadata())
                     .filter(|(h, _)| !active_metadata_fetchers.contains_key(*h))
+                    // Respect the exponential backoff a previous failure
+                    // scheduled: without this a dead swarm is retried every
+                    // ORCHESTRATE_INTERVAL forever, and a backlog of dead
+                    // magnets starves the one the user just added.
+                    .filter(|(h, _)| {
+                        metadata_retries
+                            .lock()
+                            .unwrap()
+                            .get(*h)
+                            .is_none_or(|r| r.next_attempt <= now)
+                    })
                     .map(|(h, _)| h.clone())
                     .take(3) // limit concurrent metadata fetches
                     .collect();
@@ -167,14 +183,46 @@ impl DownloadEngine {
                 for hash in magnets {
                     let info_hash_bytes = match info_hash_to_bytes(&hash) {
                         Some(b) => b,
-                        None => continue,
+                        None => {
+                            // `parse_magnet` accepts a 32-char base32 info
+                            // hash but `info_hash_to_bytes` only decodes hex,
+                            // so this used to strand the task in
+                            // FetchingMetadata with no fetcher and no log
+                            // line — invisible forever. Surface it instead.
+                            let arc2 = self.download_manager.tasks_arc();
+                            let mut tasks2 = arc2.write().await;
+                            if let Some(task) = tasks2.get_mut(&hash) {
+                                tracing::warn!(
+                                    "Cannot fetch metadata for {}: info hash is not decodable",
+                                    hash,
+                                );
+                                task.state = DownloadState::Error;
+                                task.torrent.set_error(
+                                    "Unusable info hash — re-add the torrent with a 40-character \
+                                     hex magnet link or the .torrent file",
+                                );
+                            }
+                            continue;
+                        }
                     };
 
+                    // Trackers restored from the database live on the
+                    // torrent, not on the (stubbed) metadata, so take both —
+                    // a restored magnet otherwise gets an empty tracker list
+                    // and can only ever find peers through the DHT.
                     let trackers = {
                         let arc2 = self.download_manager.tasks_arc();
                         let tasks2 = arc2.read().await;
                         tasks2.get(&hash)
-                            .map(|t| t.torrent.metadata.all_trackers())
+                            .map(|t| {
+                                let mut all = t.torrent.metadata.all_trackers();
+                                for tr in &t.torrent.trackers {
+                                    if !all.contains(tr) {
+                                        all.push(tr.clone());
+                                    }
+                                }
+                                all
+                            })
                             .unwrap_or_default()
                     };
 
@@ -193,6 +241,7 @@ impl DownloadEngine {
                     let db = self.db.clone();
                     let event_tx = self.event_tx.clone();
                     let hash2 = hash.clone();
+                    let retries = metadata_retries.clone();
 
                     tokio::spawn(async move {
                         let result = f.fetch().await;
@@ -228,11 +277,18 @@ impl DownloadEngine {
                                 task.state = DownloadState::Queued;
                                 task.torrent.status = TorrentStatus::Queued;
 
-                                // Persist the enriched metadata to DB. The task
-                                // already carries the enriched metadata/status,
-                                // so build from it and pin progress to 0.0.
+                                // Persist the enriched metadata to DB. Use the
+                                // FINAL save path, never the (possibly
+                                // incomplete-dir) active one: persisting the
+                                // incomplete dir makes a restart restore it as
+                                // both source and destination, and the finished
+                                // data then never moves into the library.
+                                let persist_path = task
+                                    .final_save_path
+                                    .clone()
+                                    .unwrap_or_else(|| task.torrent.save_path.clone());
                                 let mut ts = crate::config::TorrentState::from_managed(
-                                    &task.torrent, task.torrent.save_path.clone(), false,
+                                    &task.torrent, persist_path, false,
                                 );
                                 ts.progress = Some(0.0);
                                 if let Err(e) = db.save_torrent_state(&ts) {
@@ -242,16 +298,70 @@ impl DownloadEngine {
                                     );
                                 }
                             }
-                        } else {
-                            // Metadata fetch failed — return to Queued for retry.
-                            if let Some(task) = tasks.get_mut(&hash2) {
-                                task.state = DownloadState::Queued;
-                                task.torrent.status = TorrentStatus::Queued;
+
+                            retries.lock().unwrap().remove(&hash2);
+                            drop(tasks);
+
+                            // The file list only exists now, so this is the
+                            // first moment an on-disk check is meaningful. Run
+                            // it, or re-adding a magnet for content already in
+                            // the library re-downloads every piece of it.
+                            if let Err(e) = dm.recheck(&hash2).await {
+                                tracing::debug!(
+                                    "Post-metadata recheck for {} did not run: {}",
+                                    hash2, e,
+                                );
                             }
-                            let _ = event_tx.send(DownloadEvent::Error {
-                                info_hash: hash2.clone(),
-                                message: "Failed to fetch metadata from peers".into(),
-                            });
+                        } else {
+                            // Metadata fetch failed. Back off, and give up
+                            // eventually: an unconditional requeue here left a
+                            // dead magnet retrying every tick forever with no
+                            // terminal state.
+                            let (attempts, exhausted) = {
+                                let mut guard = retries.lock().unwrap();
+                                let entry = guard.entry(hash2.clone()).or_insert(MetadataRetry {
+                                    attempts: 0,
+                                    next_attempt: Instant::now(),
+                                });
+                                entry.attempts += 1;
+                                entry.next_attempt =
+                                    Instant::now() + metadata_backoff(entry.attempts);
+                                (entry.attempts, entry.attempts >= MAX_METADATA_ATTEMPTS)
+                            };
+
+                            if let Some(task) = tasks.get_mut(&hash2) {
+                                // Never overwrite a state the user chose. A
+                                // blind reset here un-paused a paused magnet
+                                // within two ticks.
+                                if task.state == DownloadState::FetchingMetadata {
+                                    if exhausted {
+                                        task.state = DownloadState::Error;
+                                        task.torrent.set_error(
+                                            "No peer supplied metadata — re-add the .torrent \
+                                             file, or start it again to retry",
+                                        );
+                                    } else {
+                                        task.state = DownloadState::Queued;
+                                        task.torrent.status = TorrentStatus::FetchingMetadata;
+                                    }
+                                }
+                            }
+
+                            if exhausted {
+                                tracing::warn!(
+                                    "Giving up on metadata for {} after {} attempts",
+                                    hash2, attempts,
+                                );
+                                let _ = event_tx.send(DownloadEvent::Error {
+                                    info_hash: hash2.clone(),
+                                    message: "Failed to fetch metadata from peers".into(),
+                                });
+                            } else {
+                                tracing::debug!(
+                                    "Metadata fetch for {} failed (attempt {}), retrying later",
+                                    hash2, attempts,
+                                );
+                            }
                         }
                     });
 
@@ -295,7 +405,7 @@ impl DownloadEngine {
                     let slots = max_dl - active;
                     let queued: Vec<String> = tasks.iter()
                         .filter(|(_, t)| t.state == DownloadState::Queued)
-                        .filter(|(_, t)| t.torrent.metadata.num_pieces > 0)
+                        .filter(|(_, t)| !t.torrent.metadata.needs_metadata())
                         .map(|(h, _)| h.clone())
                         .take(slots)
                         .collect();
@@ -314,9 +424,11 @@ impl DownloadEngine {
 
             // 1. Snapshot downloading tasks (brief read lock).
             //    Also collect any tasks whose metadata was never populated
-            //    (num_pieces == 0) — they cannot be downloaded without
-            //    the original .torrent file and need to be surfaced as
-            //    Error rather than silently looping forever.
+            //    (see `TorrentMetadata::needs_metadata`) — they cannot be
+            //    downloaded, but they can be recovered over BEP 9, so they
+            //    are sent back to `Queued` for step 0a to pick up. Step 0a
+            //    caps the attempts and parks them in `Error` once the
+            //    backoff schedule is exhausted.
             let mut missing_metadata: Vec<(String, String)> = Vec::new();
             let downloading: HashMap<String, DownloadSnapshot> = {
                 let arc = self.download_manager.tasks_arc();
@@ -325,7 +437,7 @@ impl DownloadEngine {
                     .iter()
                     .filter(|(_, t)| t.state == DownloadState::Downloading)
                     .filter_map(|(h, t)| {
-                        if t.torrent.metadata.num_pieces == 0 {
+                        if t.torrent.metadata.needs_metadata() {
                             missing_metadata.push((h.clone(), t.torrent.name.clone()));
                             return None;
                         }
@@ -348,13 +460,19 @@ impl DownloadEngine {
                 let mut tasks = arc.write().await;
                 for (hash, name) in &missing_metadata {
                     if let Some(task) = tasks.get_mut(hash) {
-                        tracing::warn!(
-                            "Download engine: moving {} ({}) to Error — no piece metadata available",
+                        // No pieces means the metadata never arrived (a
+                        // magnet still waiting on BEP 9, or a record restored
+                        // without its metadata). That is recoverable: send it
+                        // back to `Queued`, where step 0a promotes it into a
+                        // `MetadataFetcher`. Erroring it out here left magnets
+                        // permanently stuck instead of fetching.
+                        tracing::info!(
+                            "Download engine: {} ({}) has no piece metadata — requeueing for metadata fetch",
                             name, hash,
                         );
-                        task.state = DownloadState::Error;
-                        task.torrent.set_error(
-                            "No piece metadata — re-add the .torrent file or magnet link to recover",
+                        crate::download::requeue_for_metadata_fetch(
+                            &mut task.torrent,
+                            &mut task.state,
                         );
                     }
                 }
@@ -726,6 +844,40 @@ impl DownloadEngine {
 //  Metadata Fetcher  (BEP 9 — magnet link metadata exchange)
 // ═══════════════════════════════════════════════════════════════════
 
+/// How many consecutive BEP 9 fetch failures a torrent gets before it is
+/// parked in `Error`. Without a cap a magnet whose swarm is dead is retried
+/// every orchestration tick forever, and a backlog of such magnets starves
+/// the fetch budget for the one the user just added.
+/// Aborts the peer-discovery tasks however `MetadataFetcher::fetch` exits.
+///
+/// Dropping a `JoinHandle` detaches the task rather than cancelling it, so the
+/// early returns in `fetch` used to leave a tracker announce loop and a DHT
+/// query running into the next attempt — duplicate announces for the same info
+/// hash, one extra pair per retry.
+struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
+}
+
+const MAX_METADATA_ATTEMPTS: u32 = 6;
+
+/// Backoff between metadata-fetch attempts: 30s, 1m, 2m, 4m, 8m, 16m.
+fn metadata_backoff(attempts: u32) -> Duration {
+    Duration::from_secs(30u64 << attempts.min(5))
+}
+
+/// Failure bookkeeping for one torrent's metadata fetches.
+#[derive(Debug, Clone, Copy)]
+struct MetadataRetry {
+    attempts: u32,
+    next_attempt: Instant,
+}
+
 /// Fetches torrent metadata from peers for magnet links using BEP 9.
 ///
 /// Connects to peers discovered via trackers and DHT, performs the
@@ -832,6 +984,14 @@ impl MetadataFetcher {
             None
         };
 
+        // Every exit below — stopped, no peers, no peer served metadata, or
+        // success — must cancel these two tasks.
+        let mut discovery = vec![tracker_handle];
+        if let Some(h) = dht_handle {
+            discovery.push(h);
+        }
+        let _discovery_guard = AbortOnDrop(discovery);
+
         // Wait for peer discovery (with timeout).
         let _ = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
@@ -871,11 +1031,7 @@ impl MetadataFetcher {
                 return None;
             }
             match self.try_fetch_from_peer(*addr).await {
-                Ok(meta) => {
-                    tracker_handle.abort();
-                    if let Some(h) = dht_handle { h.abort(); }
-                    return Some(meta);
-                }
+                Ok(meta) => return Some(meta),
                 Err(e) => {
                     tracing::debug!(
                         "Metadata fetch from {} failed for {}: {:#}",
