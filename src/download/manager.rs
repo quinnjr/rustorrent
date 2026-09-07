@@ -270,16 +270,36 @@ impl DownloadManager {
             );
         }
 
-        let checker = self.file_checker.clone();
-        let meta_c = metadata.clone();
-        let sp_c = save_path.clone();
-        let scan_result = tokio::task::spawn_blocking(move || checker.scan(&meta_c, &sp_c))
-            .await
-            .expect("spawn_blocking panicked");
-        let already_complete = matches!(
-            &scan_result.status,
-            CompletionStatus::Complete | CompletionStatus::PresentUnverified
-        );
+        // A magnet link carries no file list and no pieces until BEP 9
+        // metadata arrives, and `FileChecker::scan` reports "nothing to
+        // check" as `Complete`. Scanning here would therefore mark every
+        // fresh magnet as already complete, flip it straight to Seeding at
+        // 100%, and starve the metadata fetcher — which only promotes tasks
+        // that are still `Queued`. Defer the on-disk scan until the metadata
+        // is actually known.
+        let metadata_known = !metadata.files.is_empty() && metadata.num_pieces > 0;
+        let scan_result = if metadata_known {
+            let checker = self.file_checker.clone();
+            let meta_c = metadata.clone();
+            let sp_c = save_path.clone();
+            Some(
+                tokio::task::spawn_blocking(move || checker.scan(&meta_c, &sp_c))
+                    .await
+                    .expect("spawn_blocking panicked"),
+            )
+        } else {
+            tracing::debug!(
+                "Torrent {} has no metadata yet — deferring completion scan until it arrives",
+                info_hash,
+            );
+            None
+        };
+        let already_complete = scan_result.as_ref().is_some_and(|r| {
+            matches!(
+                &r.status,
+                CompletionStatus::Complete | CompletionStatus::PresentUnverified
+            )
+        });
 
         // Decide where to actually download: incomplete dir or final path
         let incomplete_dir = self.incomplete_path.read().await.clone();
@@ -299,64 +319,66 @@ impl DownloadManager {
         torrent.trackers = metadata.all_trackers();
 
         // Apply scan result
-        match &scan_result.status {
-            CompletionStatus::Complete | CompletionStatus::PresentUnverified => {
-                // Files already complete at save_path — torrent uses save_path directly
-                torrent.save_path = save_path.clone();
-                torrent.mark_already_complete();
-                tracing::info!(
-                    "Torrent {} already complete at {}",
-                    info_hash,
-                    save_path.display()
-                );
-            }
-            CompletionStatus::Partial {
-                bytes_present,
-                bytes_total,
-                ..
-            } if final_path.is_none() => {
-                // Partial at the final path (no incomplete dir)
-                torrent.progress = *bytes_present as f64 / *bytes_total as f64;
-                torrent.downloaded = *bytes_present;
-                tracing::info!(
-                    "Torrent {} partially complete: {:.1}%",
-                    info_hash,
-                    torrent.progress * 100.0
-                );
-            }
-            _ if final_path.is_some() => {
-                let checker = self.file_checker.clone();
-                let meta_c = metadata.clone();
-                let ap_c = active_path.clone();
-                let inc_scan = tokio::task::spawn_blocking(move || checker.scan(&meta_c, &ap_c))
-                    .await
-                    .expect("spawn_blocking panicked");
-                match &inc_scan.status {
-                    CompletionStatus::Partial {
-                        bytes_present,
-                        bytes_total,
-                        ..
-                    } => {
-                        torrent.progress = *bytes_present as f64 / *bytes_total as f64;
-                        torrent.downloaded = *bytes_present;
-                        tracing::info!(
-                            "Torrent {} partially complete in incomplete dir: {:.1}%",
-                            info_hash,
-                            torrent.progress * 100.0
-                        );
-                    }
-                    CompletionStatus::Complete | CompletionStatus::PresentUnverified => {
-                        // Actually complete in the incomplete dir — move it
-                        torrent.mark_already_complete();
-                        tracing::info!(
-                            "Torrent {} complete in incomplete dir, will be moved",
-                            info_hash
-                        );
-                    }
-                    _ => {}
+        if let Some(scan_result) = &scan_result {
+            match &scan_result.status {
+                CompletionStatus::Complete | CompletionStatus::PresentUnverified => {
+                    // Files already complete at save_path — torrent uses save_path directly
+                    torrent.save_path = save_path.clone();
+                    torrent.mark_already_complete();
+                    tracing::info!(
+                        "Torrent {} already complete at {}",
+                        info_hash,
+                        save_path.display()
+                    );
                 }
+                CompletionStatus::Partial {
+                    bytes_present,
+                    bytes_total,
+                    ..
+                } if final_path.is_none() => {
+                    // Partial at the final path (no incomplete dir)
+                    torrent.progress = *bytes_present as f64 / *bytes_total as f64;
+                    torrent.downloaded = *bytes_present;
+                    tracing::info!(
+                        "Torrent {} partially complete: {:.1}%",
+                        info_hash,
+                        torrent.progress * 100.0
+                    );
+                }
+                _ if final_path.is_some() => {
+                    let checker = self.file_checker.clone();
+                    let meta_c = metadata.clone();
+                    let ap_c = active_path.clone();
+                    let inc_scan = tokio::task::spawn_blocking(move || checker.scan(&meta_c, &ap_c))
+                        .await
+                        .expect("spawn_blocking panicked");
+                    match &inc_scan.status {
+                        CompletionStatus::Partial {
+                            bytes_present,
+                            bytes_total,
+                            ..
+                        } => {
+                            torrent.progress = *bytes_present as f64 / *bytes_total as f64;
+                            torrent.downloaded = *bytes_present;
+                            tracing::info!(
+                                "Torrent {} partially complete in incomplete dir: {:.1}%",
+                                info_hash,
+                                torrent.progress * 100.0
+                            );
+                        }
+                        CompletionStatus::Complete | CompletionStatus::PresentUnverified => {
+                            // Actually complete in the incomplete dir — move it
+                            torrent.mark_already_complete();
+                            tracing::info!(
+                                "Torrent {} complete in incomplete dir, will be moved",
+                                info_hash
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
 
         let is_already_complete = torrent.status == TorrentStatus::AlreadyComplete;
@@ -528,6 +550,22 @@ impl DownloadManager {
             _ => (TorrentStatus::Downloading, DownloadState::Downloading),
         };
 
+        // A record with neither pieces nor a size is a magnet whose metadata
+        // never arrived. Whatever status it was persisted with (including a
+        // bogus "complete", which older builds stamped on magnets because an
+        // empty file list scans as complete), it must go back through the
+        // metadata fetcher rather than be seeded or downloaded.
+        if state
+            .metadata
+            .as_ref()
+            .map(|m| m.num_pieces == 0 && m.total_size == 0)
+            .unwrap_or(false)
+            && !matches!(dl_state, DownloadState::Paused)
+        {
+            status = TorrentStatus::FetchingMetadata;
+            dl_state = DownloadState::Queued;
+        }
+
         // Lightweight check for non-complete torrents: does the content
         // directory / file already exist on disk?  Full per-file
         // scanning is skipped during bulk restore to keep memory low
@@ -613,6 +651,17 @@ impl DownloadManager {
             return Ok(());
         }
 
+        // A magnet that has not received its BEP 9 metadata yet has no
+        // pieces to download. Putting it in `Downloading` makes the engine
+        // error it out ("no piece metadata available"); it belongs in the
+        // metadata-fetch pipeline, which picks up `Queued` tasks with
+        // `num_pieces == 0`.
+        if task.torrent.metadata.num_pieces == 0 {
+            task.state = DownloadState::Queued;
+            task.torrent.status = TorrentStatus::FetchingMetadata;
+            return Ok(());
+        }
+
         task.state = DownloadState::Downloading;
         task.torrent.status = TorrentStatus::Downloading;
 
@@ -640,8 +689,16 @@ impl DownloadManager {
         let task = tasks.get_mut(info_hash).context("Torrent not found")?;
 
         if task.state == DownloadState::Paused {
-            task.state = DownloadState::Downloading;
-            task.torrent.status = TorrentStatus::Downloading;
+            if task.torrent.metadata.num_pieces == 0 {
+                // Still waiting on magnet metadata — resume into the
+                // metadata-fetch pipeline, not into `Downloading` (see
+                // `start`).
+                task.state = DownloadState::Queued;
+                task.torrent.status = TorrentStatus::FetchingMetadata;
+            } else {
+                task.state = DownloadState::Downloading;
+                task.torrent.status = TorrentStatus::Downloading;
+            }
         }
 
         Ok(())
@@ -2184,6 +2241,94 @@ mod tests {
             creation_date: None,
             is_private: false,
         }
+    }
+
+    /// A magnet before its BEP 9 metadata arrives: no files, no pieces.
+    fn magnet_metadata(info_hash: &str) -> TorrentMetadata {
+        TorrentMetadata {
+            info_hash: info_hash.to_string(),
+            name: "Magnet Torrent".to_string(),
+            total_size: 0,
+            piece_length: 0,
+            num_pieces: 0,
+            piece_hashes: Arc::new(vec![]),
+            files: vec![],
+            is_single_file: false,
+            announce: None,
+            announce_list: vec![],
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            is_private: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn metadata_less_magnet_is_not_marked_complete_on_add() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(
+            magnet_metadata("bb00"),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // `FileChecker::scan` calls an empty file list "complete"; a magnet
+        // must not inherit that verdict, or it flips to Seeding at 100% and
+        // the metadata fetcher never sees it.
+        let t = mgr.get_torrent("bb00").await.unwrap();
+        assert_ne!(t.status, TorrentStatus::Seeding);
+        assert_ne!(t.status, TorrentStatus::AlreadyComplete);
+        assert_eq!(t.progress, 0.0);
+        assert!(t.completed_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn starting_a_metadata_less_magnet_queues_it_for_metadata_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(
+            magnet_metadata("cc00"),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        mgr.start("cc00").await.unwrap();
+
+        // Downloading would make the engine error it out ("no piece
+        // metadata available"); Queued is what the metadata fetcher polls.
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("cc00").unwrap();
+        assert_eq!(task.state, DownloadState::Queued);
+        assert_eq!(task.torrent.status, TorrentStatus::FetchingMetadata);
+    }
+
+    #[tokio::test]
+    async fn resuming_a_metadata_less_magnet_queues_it_for_metadata_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(
+            magnet_metadata("dd00"),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        mgr.pause("dd00").await.unwrap();
+
+        mgr.resume("dd00").await.unwrap();
+
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("dd00").unwrap();
+        assert_eq!(task.state, DownloadState::Queued);
+        assert_eq!(task.torrent.status, TorrentStatus::FetchingMetadata);
     }
 
     /// Add a torrent and return its info hash.

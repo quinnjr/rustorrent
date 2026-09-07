@@ -348,14 +348,18 @@ impl DownloadEngine {
                 let mut tasks = arc.write().await;
                 for (hash, name) in &missing_metadata {
                     if let Some(task) = tasks.get_mut(hash) {
-                        tracing::warn!(
-                            "Download engine: moving {} ({}) to Error — no piece metadata available",
+                        // No pieces means the metadata never arrived (a
+                        // magnet still waiting on BEP 9, or a record restored
+                        // without its metadata). That is recoverable: send it
+                        // back to `Queued`, where step 0a promotes it into a
+                        // `MetadataFetcher`. Erroring it out here left magnets
+                        // permanently stuck instead of fetching.
+                        tracing::info!(
+                            "Download engine: {} ({}) has no piece metadata — requeueing for metadata fetch",
                             name, hash,
                         );
-                        task.state = DownloadState::Error;
-                        task.torrent.set_error(
-                            "No piece metadata — re-add the .torrent file or magnet link to recover",
-                        );
+                        task.state = DownloadState::Queued;
+                        task.torrent.status = TorrentStatus::FetchingMetadata;
                     }
                 }
             }
