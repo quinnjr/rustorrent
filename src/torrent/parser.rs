@@ -564,6 +564,164 @@ mod tests {
         }
     }
 
+    mod info_dict_and_bytes {
+        use super::super::TorrentParser;
+        use sha1::{Digest, Sha1};
+
+        /// A minimal, well-formed bencoded info dict for a single-file torrent.
+        fn info_dict_bytes() -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(b"d6:lengthi20e4:name4:test12:piece lengthi16384e6:pieces20:");
+            // Must not be valid UTF-8: lava_torrent's bencode decoder yields a
+            // String (not Bytes) for a UTF-8-decodable blob, and then rejects
+            // `pieces` as "not a sequence of bytes". Real piece hashes are
+            // SHA-1 digests, which are effectively never valid UTF-8.
+            v.extend_from_slice(&[0xFFu8; 20]);
+            v.push(b'e');
+            v
+        }
+
+        fn sha1_hex(data: &[u8]) -> String {
+            let digest: [u8; 20] = Sha1::digest(data).into();
+            hex::encode(digest)
+        }
+
+        #[test]
+        fn parse_info_dict_rejects_hash_mismatch() {
+            // The SHA-1 check is the *only* authentication on BEP 9 metadata:
+            // a peer serving a different info dict must be rejected outright.
+            let info = info_dict_bytes();
+            let wrong = "0".repeat(40);
+            let err = TorrentParser::parse_info_dict(&info, &wrong).unwrap_err();
+            assert!(
+                err.to_string().contains("hash mismatch"),
+                "unexpected error: {}",
+                err
+            );
+        }
+
+        #[test]
+        fn parse_info_dict_accepts_matching_hash() {
+            let info = info_dict_bytes();
+            let expected = sha1_hex(&info);
+            let metadata = TorrentParser::parse_info_dict(&info, &expected)
+                .expect("matching hash parses");
+            assert_eq!(metadata.info_hash, expected);
+            assert_eq!(metadata.name, "test");
+        }
+
+        #[test]
+        fn parse_info_dict_rejects_unparseable_body_with_matching_hash() {
+            // Hash check passes (we compute it ourselves), so it is the
+            // bencode parse that must reject the garbage.
+            let garbage = b"this is not a bencoded info dictionary";
+            let expected = sha1_hex(garbage);
+            let err = TorrentParser::parse_info_dict(garbage, &expected).unwrap_err();
+            let msg = format!("{:#}", err);
+            assert!(
+                msg.contains("Failed to parse info dict"),
+                "unexpected error: {}",
+                msg
+            );
+        }
+
+        #[test]
+        fn parse_bytes_rejects_malformed_input() {
+            assert!(TorrentParser::parse_bytes(b"").is_err(), "empty rejected");
+            assert!(TorrentParser::parse_bytes(b"d3:foo").is_err(), "truncated dict rejected");
+            assert!(
+                TorrentParser::parse_bytes(b"not bencode at all").is_err(),
+                "non-bencode rejected"
+            );
+        }
+
+        #[test]
+        fn parse_file_missing_path_reports_read_failure() {
+            let dir = tempfile::tempdir().unwrap();
+            let missing = dir.path().join("does-not-exist.torrent");
+            let err = TorrentParser::parse_file(&missing).unwrap_err();
+            let msg = format!("{:#}", err);
+            assert!(
+                msg.contains("Failed to read torrent file"),
+                "unexpected error: {}",
+                msg
+            );
+        }
+
+        #[test]
+        fn parse_file_reads_a_real_torrent_from_disk() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("ok.torrent");
+            let mut raw = Vec::new();
+            raw.extend_from_slice(b"d4:info");
+            raw.extend_from_slice(&info_dict_bytes());
+            raw.push(b'e');
+            std::fs::write(&path, &raw).unwrap();
+
+            let parsed = TorrentParser::parse_file(&path).expect("valid torrent parses");
+            assert_eq!(parsed.metadata.name, "test");
+        }
+
+        #[test]
+        fn absurd_piece_length_is_rejected_end_to_end() {
+            // Proves `validate_piece_length` is actually wired into
+            // `extract_metadata` and not merely unit-tested in isolation.
+            let huge = 1u64 << 60;
+            let mut raw = Vec::new();
+            raw.extend_from_slice(b"d4:infod6:lengthi");
+            raw.extend_from_slice(huge.to_string().as_bytes());
+            raw.extend_from_slice(b"e4:name4:test12:piece lengthi");
+            raw.extend_from_slice(huge.to_string().as_bytes());
+            raw.extend_from_slice(b"e6:pieces20:");
+            raw.extend_from_slice(&[0xFFu8; 20]);
+            raw.extend_from_slice(b"ee");
+
+            let err = TorrentParser::parse_bytes(&raw).unwrap_err();
+            let msg = format!("{:#}", err);
+            assert!(
+                msg.contains("invalid piece length"),
+                "expected piece-length rejection, got: {}",
+                msg
+            );
+        }
+    }
+
+    mod magnet_hash_format {
+        use super::super::TorrentParser;
+
+        fn magnet(hash: &str) -> String {
+            format!("magnet:?xt=urn:btih:{}", hash)
+        }
+
+        #[test]
+        fn base32_32_char_hash_is_accepted_and_normalised_to_hex() {
+            // Accepted, but not kept verbatim: everything downstream (the DB
+            // key, `info_hash_to_bytes`, the tracker announce, the peer
+            // handshake) assumes hex, so parsing converts it.
+            let hash = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+            let metadata = TorrentParser::parse_magnet(&magnet(hash)).expect("base32 accepted");
+            assert_eq!(metadata.info_hash, "00443214c74254b635cf84653a56d7c675be77df");
+        }
+
+        #[test]
+        fn hash_lengths_around_the_boundaries_are_rejected() {
+            // One short of base32 (32) and either side of hex (40).
+            assert!(TorrentParser::parse_magnet(&magnet(&"a".repeat(31))).is_err(), "31 rejected");
+            assert!(TorrentParser::parse_magnet(&magnet(&"a".repeat(39))).is_err(), "39 rejected");
+            assert!(TorrentParser::parse_magnet(&magnet(&"a".repeat(41))).is_err(), "41 rejected");
+        }
+
+        #[test]
+        fn v2_btmh_multihash_is_rejected() {
+            // `btmh` is a BitTorrent v2 multihash; there is no `btih` prefix
+            // to strip, so it must not be keyed as an info hash.
+            assert!(
+                TorrentParser::parse_magnet("magnet:?xt=urn:btmh:1220abcdef").is_err(),
+                "btmh rejected"
+            );
+        }
+    }
+
     #[test]
     fn base32_magnet_hash_is_normalised_to_hex() {
         // "MFRGGZDFMZTWQ2LKNNWG23TPOBYQ====" style hashes appear in the wild.

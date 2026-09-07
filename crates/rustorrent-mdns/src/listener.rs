@@ -105,13 +105,7 @@ impl MdnsListener {
                     }
                 }
                 ServiceEvent::ServiceRemoved(_, fullname) => {
-                    // Try to extract the info-hash from the instance name
-                    // Format: "<hash_prefix>-<instance_id>._rustorrent._tcp.local."
-                    let info_hash_prefix = fullname
-                        .split('.')
-                        .next()
-                        .and_then(|inst| inst.split('-').next())
-                        .map(|s| s.to_string());
+                    let info_hash_prefix = info_hash_prefix(&fullname);
 
                     if let Some(prefix) = info_hash_prefix {
                         tracing::info!(
@@ -160,5 +154,50 @@ impl MdnsListener {
             timestamp,
             instance_id,
         })
+    }
+}
+
+/// Extract the info-hash prefix from an mDNS service instance name.
+///
+/// Instances are published as
+/// `<hash_prefix>-<instance_id>._rustorrent._tcp.local.`, so the prefix is
+/// everything before the first `-` of the first `.`-delimited segment.
+///
+/// Note this never returns `None` for a non-empty name: `split` always yields
+/// at least one (possibly empty) piece, so a name that does not follow the
+/// convention is passed through rather than rejected.
+fn info_hash_prefix(fullname: &str) -> Option<String> {
+    fullname
+        .split('.')
+        .next()
+        .and_then(|inst| inst.split('-').next())
+        .map(|s| s.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::info_hash_prefix;
+
+    #[test]
+    fn extracts_the_hash_prefix_from_a_conventional_instance_name() {
+        assert_eq!(
+            info_hash_prefix("aabbccddeeff0011-node7._rustorrent._tcp.local."),
+            Some("aabbccddeeff0011".to_string()),
+        );
+    }
+
+    #[test]
+    fn passes_through_names_that_do_not_follow_the_convention() {
+        // No hyphen: `split('-').next()` yields the whole segment, so the
+        // caller's `else { None }` branch is unreachable in practice.
+        assert_eq!(
+            info_hash_prefix("nohyphen._rustorrent._tcp.local."),
+            Some("nohyphen".to_string()),
+        );
+        // Empty and dot-leading names still produce Some(""), not None.
+        assert_eq!(info_hash_prefix(""), Some(String::new()));
+        assert_eq!(info_hash_prefix("._rustorrent._tcp.local."), Some(String::new()));
+        // A leading hyphen yields an empty prefix rather than the instance id.
+        assert_eq!(info_hash_prefix("-node7._rustorrent._tcp.local."), Some(String::new()));
     }
 }

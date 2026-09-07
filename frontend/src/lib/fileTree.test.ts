@@ -79,6 +79,28 @@ describe("computeFolderStates", () => {
   });
 });
 
+describe("computeFolderStates edge cases", () => {
+  it("treats a missing priorities index as kept rather than throwing", () => {
+    const tree = buildTree([
+      { path: "d/a.bin", size: 1 },
+      { path: "d/b.bin", size: 1 },
+    ]);
+    // Only one entry for two files — priorities[1] is undefined, and
+    // `undefined !== "Skip"` is true, so computeFolderStates counts it as kept.
+    expect(() => computeFolderStates(tree, ["Skip"] as FilePriorityLevel[])).not.toThrow();
+    const s = computeFolderStates(tree, ["Skip"] as FilePriorityLevel[]);
+    expect(s.get("d")).toEqual({ checked: true, indeterminate: true });
+  });
+});
+
+describe("buildTree edge cases", () => {
+  it("drops an entry whose path has no non-empty segments", () => {
+    const root = buildTree([{ path: "//", size: 5 }]);
+    expect(root.children).toHaveLength(0);
+    expect(root.size).toBe(0);
+  });
+});
+
 describe("fileIndicesUnder", () => {
   it("collects every leaf index beneath a folder", () => {
     const root = buildTree([

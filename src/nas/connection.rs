@@ -362,8 +362,75 @@ impl NasConnection {
     
     /// Check if storage is ready for downloads
     pub fn is_ready(&self) -> bool {
-        self.status == NasStatus::Connected && 
+        self.status == NasStatus::Connected &&
             self.config.mount_point.exists() &&
             self.config.mount_point.is_dir()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn local_config(mount_point: PathBuf) -> NasConfig {
+        NasConfig {
+            name: "Test NAS".to_string(),
+            storage_type: StorageType::Local,
+            host: String::new(),
+            share: String::new(),
+            username: None,
+            password: None,
+            mount_point,
+            auto_mount: false,
+            default_save_path: PathBuf::from("Downloads"),
+        }
+    }
+
+    #[test]
+    fn test_check_accessibility_nonexistent_mount_point() {
+        let mut conn = NasConnection::new(local_config(PathBuf::from(
+            "/definitely/does/not/exist/12345",
+        )));
+
+        assert!(!conn.check_accessibility());
+        assert_eq!(conn.status, NasStatus::Disconnected);
+        assert!(!conn.is_ready());
+    }
+
+    #[test]
+    fn test_check_accessibility_regular_file_as_mount_point() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("not_a_dir");
+        std::fs::write(&file_path, b"hello").unwrap();
+
+        let mut conn = NasConnection::new(local_config(file_path));
+
+        assert!(!conn.check_accessibility());
+        assert_eq!(conn.status, NasStatus::Error);
+        assert!(conn.error_message.is_some());
+        assert!(!conn.is_ready());
+    }
+
+    #[test]
+    fn test_check_accessibility_real_directory() {
+        let temp_dir = TempDir::new().unwrap();
+        let mut conn = NasConnection::new(local_config(temp_dir.path().to_path_buf()));
+
+        assert!(conn.check_accessibility());
+        assert_eq!(conn.status, NasStatus::Connected);
+        assert!(conn.is_ready());
+    }
+
+    #[test]
+    fn test_test_connection_local_fails_when_missing_succeeds_when_present() {
+        let missing = NasConnection::new(local_config(PathBuf::from(
+            "/definitely/does/not/exist/98765",
+        )));
+        assert!(missing.test_connection().is_err());
+
+        let temp_dir = TempDir::new().unwrap();
+        let present = NasConnection::new(local_config(temp_dir.path().to_path_buf()));
+        assert!(present.test_connection().is_ok());
     }
 }

@@ -142,6 +142,16 @@ describe("buildPayload", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("produces no torrent_data/magnet/server_path for a file source with no File object (fail-soft)", async () => {
+    // buildPayload's `source.kind === "file" && source.file` guard silently
+    // skips encoding when `file` is missing — no error is thrown, the item
+    // is just built without any content field. Documenting that behaviour.
+    const item = await buildPayload(dialog({ source: { kind: "file", name: "x" } }));
+    expect(item.torrent_data).toBeUndefined();
+    expect(item.magnet).toBeUndefined();
+    expect(item.server_path).toBeUndefined();
+  });
 });
 
 describe("submitDialog", () => {
@@ -196,6 +206,29 @@ describe("submitDialog", () => {
     const d = seed();
     expect(await submitDialog(d)).toBe(false);
     expect(get(addDialogs)[0].error).toBe("nope");
+  });
+
+  it("returns false immediately and never calls fetch when already submitting", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const d = dialog({ id: 42, submitting: true });
+    addDialogs.set([d]);
+    expect(await submitDialog(d)).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("surfaces a rejected fetch (network error) as error and resets submitting", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new Error("network down");
+      }),
+    );
+    const d = seed();
+    expect(await submitDialog(d)).toBe(false);
+    const still = get(addDialogs)[0];
+    expect(still.error).toBe("network down");
+    expect(still.submitting).toBe(false);
   });
 });
 

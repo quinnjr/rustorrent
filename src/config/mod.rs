@@ -723,6 +723,16 @@ mod tests {
         }
 
         #[test]
+        fn test_effective_save_path_falls_back_on_stale_active_nas_index() {
+            let config = AppConfig {
+                default_save_path: PathBuf::from("/downloads"),
+                active_nas: Some(5), // out of range: nas_configs is empty
+                ..AppConfig::default()
+            };
+            assert_eq!(config.effective_save_path(), PathBuf::from("/downloads"));
+        }
+
+        #[test]
         fn test_effective_save_path_with_nas() {
             let mut config = AppConfig::default();
             let nas = NasConfig {
@@ -1302,6 +1312,87 @@ mod tests {
             unsafe { std::env::remove_var("RUSTORRENT_DATA") };
             let dir = data_dir();
             assert_eq!(dir, PathBuf::from("data"));
+        }
+    }
+
+    mod rss_config {
+        use super::*;
+
+        fn feed(label: &str) -> RssFeedConfig {
+            RssFeedConfig {
+                label: label.to_string(),
+                url: "https://example.com/feed".to_string(),
+                search: "pattern".to_string(),
+                category: "TV".to_string(),
+                enabled: true,
+                search_description: false,
+                exclude_batch: true,
+            }
+        }
+
+        #[test]
+        fn test_add_feed_refuses_duplicate_label() {
+            let mut config = RssConfig::default();
+            assert!(config.add_feed(feed("show")));
+            assert!(
+                !config.add_feed(feed("show")),
+                "duplicate label must be refused"
+            );
+            assert_eq!(config.feeds.len(), 1);
+        }
+
+        #[test]
+        fn test_update_feed_unknown_vs_known_label() {
+            let mut config = RssConfig::default();
+            assert!(
+                !config.update_feed("missing", feed("missing")),
+                "unknown label returns false"
+            );
+
+            config.add_feed(feed("show"));
+            let mut updated = feed("show");
+            updated.enabled = false;
+            assert!(
+                config.update_feed("show", updated),
+                "known label returns true"
+            );
+            assert!(!config.feeds[0].enabled);
+        }
+
+        #[test]
+        fn test_remove_feed_unknown_vs_known_label() {
+            let mut config = RssConfig::default();
+            assert!(
+                !config.remove_feed("missing"),
+                "unknown label returns false"
+            );
+
+            config.add_feed(feed("show"));
+            assert!(config.remove_feed("show"), "known label returns true");
+            assert!(config.feeds.is_empty());
+        }
+
+        #[test]
+        fn test_to_rss_toml_escapes_quotes_and_newlines_in_label() {
+            let mut config = RssConfig::default();
+            config.add_feed(feed("weird\"label\"\nwith newline"));
+
+            let toml_str = config.to_rss_toml("http://localhost:8080");
+            // Strip the leading comment header before parsing, same as the
+            // consumer (rustorrent-rss) would after reading the file.
+            let body: String = toml_str
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n");
+
+            let parsed: toml::Value =
+                toml::from_str(&body).expect("output must remain valid TOML");
+            let feeds = parsed
+                .get("feeds")
+                .and_then(|v| v.as_table())
+                .expect("feeds table present");
+            assert_eq!(feeds.len(), 1, "no key injection from the malicious label");
         }
     }
 }

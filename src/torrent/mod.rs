@@ -212,3 +212,64 @@ impl ManagedTorrent {
         self.completed_at = Some(Utc::now());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn test_torrent(total_size: u64) -> ManagedTorrent {
+        let metadata = TorrentMetadata {
+            info_hash: "1234567890abcdef1234567890abcdef12345678".to_string(),
+            name: "Test".to_string(),
+            total_size,
+            piece_length: 16384,
+            num_pieces: 0,
+            piece_hashes: Arc::new(Vec::new()),
+            files: Vec::new(),
+            is_single_file: true,
+            announce: None,
+            announce_list: Vec::new(),
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            is_private: false,
+        };
+        ManagedTorrent::new(metadata, PathBuf::from("/downloads"), "test".to_string())
+    }
+
+    #[test]
+    fn eta_is_none_at_zero_speed() {
+        let mut t = test_torrent(1000);
+        t.download_speed = 0;
+        // Must not divide by zero.
+        assert_eq!(t.eta(), None);
+    }
+
+    #[test]
+    fn eta_uses_remaining_over_speed() {
+        let mut t = test_torrent(1000);
+        t.downloaded = 200;
+        t.download_speed = 100;
+        assert_eq!(t.eta(), Some(std::time::Duration::from_secs(8)));
+    }
+
+    #[test]
+    fn ratio_is_zero_when_nothing_downloaded() {
+        let mut t = test_torrent(1000);
+        t.downloaded = 0;
+        t.uploaded = 500;
+        // Must be 0.0, not infinity/NaN.
+        let r = t.ratio();
+        assert!(r.is_finite(), "ratio must not be infinite");
+        assert_eq!(r, 0.0);
+    }
+
+    #[test]
+    fn ratio_divides_uploaded_by_downloaded() {
+        let mut t = test_torrent(1000);
+        t.downloaded = 1000;
+        t.uploaded = 500;
+        assert_eq!(t.ratio(), 0.5);
+    }
+}

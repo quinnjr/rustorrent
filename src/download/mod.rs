@@ -226,4 +226,34 @@ mod tests {
         // Multibyte components survive as-is; the `..` is dropped.
         assert_eq!(p, PathBuf::from("/downloads/日本語/x/f.bin"));
     }
+
+    #[test]
+    fn info_hash_to_bytes_rejects_malformed_hashes() {
+        use super::info_hash_to_bytes;
+
+        // Non-hex characters in an otherwise 40-char string.
+        assert!(info_hash_to_bytes(&"z".repeat(40)).is_none());
+        // Empty input.
+        assert!(info_hash_to_bytes("").is_none());
+        // Wrong lengths on either side of 40 (odd lengths and 19/21 bytes).
+        assert!(info_hash_to_bytes(&"a".repeat(38)).is_none());
+        assert!(info_hash_to_bytes(&"a".repeat(42)).is_none());
+        // A 32-char base32 info hash is not hex and must not decode.
+        assert!(info_hash_to_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567").is_none());
+    }
+
+    #[test]
+    fn info_hash_to_bytes_accepts_valid_hex() {
+        use super::info_hash_to_bytes;
+
+        let bytes = info_hash_to_bytes("1234567890abcdef1234567890abcdef12345678")
+            .expect("valid 40-char hex hash decodes");
+        assert_eq!(bytes.len(), 20);
+        assert_eq!(&bytes[..4], &[0x12, 0x34, 0x56, 0x78]);
+        // Uppercase is normalized and decodes identically.
+        assert_eq!(
+            info_hash_to_bytes("1234567890ABCDEF1234567890ABCDEF12345678"),
+            Some(bytes)
+        );
+    }
 }

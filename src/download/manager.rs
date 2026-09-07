@@ -2717,4 +2717,114 @@ mod tests {
             "empty file list must be reported as a failure"
         );
     }
+    /// `remove(delete_files = true)` computes its deletion target from the
+    /// attacker-controlled torrent name. A `../` name must not escape the
+    /// save directory and take a sibling tree with it.
+    #[tokio::test]
+    async fn remove_with_delete_files_cannot_escape_the_save_path() {
+        let root = tempfile::tempdir().unwrap();
+        let victim = root.path().join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        let keepme = victim.join("keepme.txt");
+        std::fs::write(&keepme, b"do not delete me").unwrap();
+
+        let save_path = root.path().join("downloads");
+        std::fs::create_dir_all(&save_path).unwrap();
+
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        let mut meta = test_metadata("ee00");
+        meta.name = "../victim".to_string();
+        // Multi-file torrents delete `<save_path>/<name>/` as a whole tree —
+        // the dangerous path.
+        meta.is_single_file = false;
+        let hash = match mgr
+            .add_torrent(meta, save_path.clone(), "test".into(), None)
+            .await
+            .unwrap()
+        {
+            AddTorrentResult::Added(h) => h,
+            other => panic!("expected Added, got {:?}", other),
+        };
+
+        mgr.remove(&hash, true).await.unwrap();
+
+        assert!(
+            keepme.exists(),
+            "remove_dir_all escaped {} and deleted a sibling tree",
+            save_path.display()
+        );
+        assert!(victim.exists(), "the sibling directory itself must survive");
+        assert!(mgr.get_torrent(&hash).await.is_none(), "the task must be gone");
+    }
+
+    #[test]
+    fn normalize_info_hash_collapses_double_encoding() {
+        let inner = "0123456789abcdef0123456789abcdef01234567";
+        // Some sources store hex(hex(20 bytes)) — 80 chars that decode to the
+        // ASCII of the real 40-char hash.
+        let doubled = hex::encode(inner.as_bytes());
+        assert_eq!(doubled.len(), 80);
+        assert_eq!(normalize_info_hash(&doubled), inner);
+
+        // Ordinary hashes are only case-normalised.
+        assert_eq!(normalize_info_hash(&inner.to_uppercase()), inner);
+
+        // 80 chars that are not hex at all pass through, lowercased.
+        let junk = "Z".repeat(80);
+        assert_eq!(normalize_info_hash(&junk), "z".repeat(80));
+
+        // 80 chars that ARE hex but whose decoded bytes are not hex text must
+        // not be mistaken for a double encoding.
+        let zeros = "00".repeat(40);
+        assert_eq!(normalize_info_hash(&zeros), zeros);
+    }
+
+    /// Lifecycle calls on an unknown hash error — except `remove`, which is
+    /// deliberately idempotent. Pinning the divergent contract.
+    #[tokio::test]
+    async fn lifecycle_calls_on_an_unknown_hash() {
+        let mgr = DownloadManager::new(DownloadConfig::default());
+
+        assert!(mgr.start("nope").await.is_err(), "start on a missing torrent errors");
+        assert!(mgr.pause("nope").await.is_err(), "pause on a missing torrent errors");
+        assert!(mgr.resume("nope").await.is_err(), "resume on a missing torrent errors");
+        assert!(
+            mgr.remove("nope", false).await.is_ok(),
+            "remove is intentionally a no-op for an unknown hash"
+        );
+    }
+
+    /// `resume` only un-pauses. A Queued task must stay Queued — promoting it
+    /// straight to Downloading would bypass the queue.
+    #[tokio::test]
+    async fn resume_does_not_start_a_queued_torrent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        let hash = add(&mgr, dir.path(), "ff00").await;
+
+        {
+            let tasks = mgr.tasks_arc();
+            let guard = tasks.read().await;
+            assert_eq!(guard.get(&hash).unwrap().state, DownloadState::Queued);
+        }
+
+        mgr.resume(&hash).await.unwrap();
+
+        {
+            let tasks = mgr.tasks_arc();
+            let guard = tasks.read().await;
+            assert_eq!(
+                guard.get(&hash).unwrap().state,
+                DownloadState::Queued,
+                "resume must not promote a Queued torrent to Downloading"
+            );
+        }
+
+        // Not vacuous: pause then resume does transition.
+        mgr.pause(&hash).await.unwrap();
+        mgr.resume(&hash).await.unwrap();
+        let tasks = mgr.tasks_arc();
+        let guard = tasks.read().await;
+        assert_eq!(guard.get(&hash).unwrap().state, DownloadState::Downloading);
+    }
 }

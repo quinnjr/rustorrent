@@ -139,7 +139,7 @@ pub async fn logout() -> Response {
 // ── Torrent API ───────────────────────────────────────────────────
 
 /// Serializable torrent info for the API
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct TorrentInfo {
     pub info_hash: String,
     pub name: String,
@@ -195,7 +195,7 @@ impl From<&ManagedTorrent> for TorrentInfo {
 }
 
 /// File info for the API
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct FileInfoResponse {
     pub index: usize,
     pub path: String,
@@ -204,7 +204,7 @@ pub struct FileInfoResponse {
 }
 
 /// Detailed torrent info (single-torrent endpoint) — includes file list.
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct TorrentDetailInfo {
     #[serde(flatten)]
     pub info: TorrentInfo,
@@ -697,7 +697,7 @@ pub struct ScanPreviewRequest {
     pub directory: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct ScanPreviewItem {
     pub name: String,
     pub info_hash: String,
@@ -705,7 +705,7 @@ pub struct ScanPreviewItem {
     pub path: String,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct ScanPreviewResponse {
     pub torrents: Vec<ScanPreviewItem>,
     pub errors: Vec<String>,
@@ -1335,7 +1335,7 @@ pub struct ImportRequest {
     pub path: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug)]
 pub struct ImportResponse {
     pub imported: usize,
     pub merged: usize,
@@ -2774,5 +2774,579 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    // ── Negative-path coverage ────────────────────────────────────
+
+    #[tokio::test]
+    async fn scan_preview_rejects_blank_and_missing_directories() {
+        let err = scan_preview(Json(ScanPreviewRequest {
+            directory: "   \t ".to_string(),
+        }))
+        .await
+        .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-dir");
+        let err = scan_preview(Json(ScanPreviewRequest {
+            directory: missing.to_string_lossy().into_owned(),
+        }))
+        .await
+        .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(
+            err.1.contains("Cannot read directory"),
+            "unexpected message: {}",
+            err.1
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_torrent_unknown_hash_is_idempotent_not_404() {
+        // DELETE is deliberately idempotent: `DownloadManager::remove` returns
+        // Ok for a hash it does not hold, so the handler's
+        // `.map_err(|_| NOT_FOUND)` never fires and the caller gets 200. This
+        // pins the real contract, which differs from the sibling lifecycle
+        // routes (start/pause/recheck all 404 on an unknown hash) — see
+        // `lifecycle_routes_reject_unknown_hash` below.
+        let (_dir, state) = test_state().await;
+        let mut params = std::collections::HashMap::new();
+        params.insert("delete_files".to_string(), "true".to_string());
+        let result = remove_torrent(
+            State(state.clone()),
+            Path("deadbeef".repeat(5)),
+            axum::extract::Query(params),
+        )
+        .await;
+        assert!(result.is_ok(), "unknown hash is a no-op, not an error");
+        assert!(state.download_manager.get_torrents().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lifecycle_routes_reject_unknown_hash() {
+        let (_dir, state) = test_state().await;
+        let hash = "0".repeat(40);
+
+        assert_eq!(
+            start_torrent(State(state.clone()), Path(hash.clone()))
+                .await
+                .expect_err("handler must fail"),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            pause_torrent(State(state.clone()), Path(hash.clone()))
+                .await
+                .expect_err("handler must fail"),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            recheck_torrent(State(state), Path(hash)).await.expect_err("handler must fail").0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn get_torrent_unknown_hash_is_not_found() {
+        let (_dir, state) = test_state().await;
+        let err = get_torrent(State(state), Path("1".repeat(40)))
+            .await
+            .expect_err("handler must fail");
+        assert_eq!(err, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn set_file_priorities_rejects_bad_priority_and_unknown_hash() {
+        let (_dir, state) = test_state().await;
+
+        // An unparseable priority is rejected before the manager is touched.
+        let err = set_file_priorities(
+            State(state.clone()),
+            Path("2".repeat(40)),
+            Json(SetFilePrioritiesRequest {
+                priorities: vec![FilePriorityEntry {
+                    index: 0,
+                    priority: "urgent".to_string(),
+                }],
+            }),
+        )
+        .await
+        .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(err.1.contains("Invalid priority"), "got: {}", err.1);
+
+        // A well-formed request for a torrent that doesn't exist surfaces the
+        // manager's error as a 500.
+        let err = set_file_priorities(
+            State(state),
+            Path("2".repeat(40)),
+            Json(SetFilePrioritiesRequest {
+                priorities: vec![FilePriorityEntry {
+                    index: 0,
+                    priority: "high".to_string(),
+                }],
+            }),
+        )
+        .await
+        .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn add_category_rejects_empty_name_and_duplicates() {
+        let (_dir, state) = test_state().await;
+
+        let err = add_category(
+            State(state.clone()),
+            Json(CreateCategoryRequest {
+                name: String::new(),
+                save_subpath: None,
+                default_save_path: None,
+            }),
+        )
+        .await
+        .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        add_category(
+            State(state.clone()),
+            Json(CreateCategoryRequest {
+                name: "Movies".to_string(),
+                save_subpath: None,
+                default_save_path: None,
+            }),
+        )
+        .await
+        .map(|Json(_)| ())
+        .expect("first create succeeds");
+
+        let err = add_category(
+            State(state.clone()),
+            Json(CreateCategoryRequest {
+                name: "Movies".to_string(),
+                save_subpath: None,
+                default_save_path: None,
+            }),
+        )
+        .await
+        .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(
+            state.config.read().await.categories.len(),
+            1,
+            "a rejected duplicate must not add a second entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_category_rejects_bad_paths_without_persisting() {
+        let (_dir, state) = test_state().await;
+
+        let err = add_category(
+            State(state.clone()),
+            Json(CreateCategoryRequest {
+                name: "Escape".to_string(),
+                save_subpath: Some("../../etc".to_string()),
+                default_save_path: None,
+            }),
+        )
+        .await
+        .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        let err = add_category(
+            State(state.clone()),
+            Json(CreateCategoryRequest {
+                name: "Relative".to_string(),
+                save_subpath: None,
+                default_save_path: Some("not/absolute".to_string()),
+            }),
+        )
+        .await
+        .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        let config = state.config.read().await;
+        assert!(config.get_category("Escape").is_none());
+        assert!(config.get_category("Relative").is_none());
+        assert!(
+            config.categories.is_empty(),
+            "no rejected category may be persisted"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_category_unknown_name_is_not_found() {
+        let (_dir, state) = test_state().await;
+        let err = remove_category(State(state), Path("Nope".to_string()))
+            .await
+            .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn set_torrent_category_rejects_unknown_hash_and_bad_category() {
+        let (dir, state) = test_state().await;
+
+        let err = set_torrent_category(
+            State(state.clone()),
+            Path("3".repeat(40)),
+            Json(SetCategoryRequest {
+                category: Some("Movies".to_string()),
+            }),
+        )
+        .await
+        .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+        // With a real torrent, a hostile category name is still refused and
+        // must not be auto-registered.
+        let req = BulkV2Request {
+            torrents: vec![BulkV2TorrentItem {
+                auto_start: Some(false),
+                ..server_item(make_torrent(dir.path()))
+            }],
+        };
+        assert_eq!(
+            bulk_add_torrents_v2(State(state.clone()), Json(req))
+                .await
+                .0
+                .added,
+            1
+        );
+        let hash = state.download_manager.get_torrents().await[0]
+            .info_hash
+            .clone();
+
+        for bad in ["/etc/cron.d", "a/../b"] {
+            let err = set_torrent_category(
+                State(state.clone()),
+                Path(hash.clone()),
+                Json(SetCategoryRequest {
+                    category: Some(bad.to_string()),
+                }),
+            )
+            .await
+            .expect_err("handler must fail");
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "category {} allowed", bad);
+            assert!(
+                state.config.read().await.get_category(bad).is_none(),
+                "rejected category {} must not be registered",
+                bad
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_torrent_unknown_hash_is_not_found() {
+        let (_dir, state) = test_state().await;
+        let err = edit_torrent(
+            State(state),
+            Path("4".repeat(40)),
+            Json(EditTorrentRequest {
+                category: None,
+                save_path: None,
+                skip_move: true,
+            }),
+        )
+        .await
+        .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn add_trackers_rejects_bad_urls_and_unknown_hash() {
+        let (_dir, state) = test_state().await;
+        let hash = "5".repeat(40);
+
+        let err = add_torrent_trackers(
+            State(state.clone()),
+            Path(hash.clone()),
+            Json(AddTrackersRequest {
+                trackers: vec!["javascript:alert(1)".to_string()],
+            }),
+        )
+        .await
+        .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        // Blank entries are skipped, which leaves nothing to merge.
+        let err = add_torrent_trackers(
+            State(state.clone()),
+            Path(hash.clone()),
+            Json(AddTrackersRequest {
+                trackers: vec![String::new(), "   ".to_string()],
+            }),
+        )
+        .await
+        .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(err.1.contains("No tracker URLs"), "got: {}", err.1);
+
+        // A perfectly good URL still 404s when the torrent doesn't exist.
+        let err = add_torrent_trackers(
+            State(state),
+            Path(hash),
+            Json(AddTrackersRequest {
+                trackers: vec!["udp://tracker.example:6969/announce".to_string()],
+            }),
+        )
+        .await
+        .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn add_nas_rejects_invalid_config_without_persisting() {
+        let (_dir, state) = test_state().await;
+        // Default NasConfig has an empty host/share/mount point → invalid.
+        let err = add_nas(State(state.clone()), Json(crate::nas::NasConfig::default()))
+            .await
+            .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(
+            state.config.read().await.nas_configs.is_empty(),
+            "an invalid NAS must not be stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_nas_index_out_of_range_is_not_found() {
+        let (_dir, state) = test_state().await;
+        let err = remove_nas(State(state), Path(0usize)).await.expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn update_rss_config_rejects_zero_poll_interval() {
+        let (_dir, state) = test_state().await;
+        let before = state.config.read().await.rss.poll_interval;
+
+        let err = update_rss_config(
+            State(state.clone()),
+            Json(UpdateRssSettingsRequest {
+                poll_interval: Some(0),
+            }),
+        )
+        .await
+        .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            state.config.read().await.rss.poll_interval,
+            before,
+            "a rejected interval must leave the stored value alone"
+        );
+    }
+
+    fn rss_feed(label: &str, search: &str) -> RssFeedConfig {
+        RssFeedConfig {
+            label: label.to_string(),
+            url: "https://example.invalid/feed.xml".to_string(),
+            search: search.to_string(),
+            category: "Shows".to_string(),
+            enabled: true,
+            search_description: false,
+            exclude_batch: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn add_rss_feed_rejects_empty_label_bad_regex_and_duplicates() {
+        let (_dir, state) = test_state().await;
+
+        let err = add_rss_feed(State(state.clone()), Json(rss_feed("", "foo")))
+            .await
+            .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        let err = add_rss_feed(State(state.clone()), Json(rss_feed("Bad", "[")))
+            .await
+            .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(err.1.contains("Invalid regex"), "got: {}", err.1);
+
+        // Seed the feed directly so the duplicate check is exercised without
+        // the successful path's side effects (it writes an RSS TOML file).
+        state
+            .config
+            .write()
+            .await
+            .rss
+            .feeds
+            .push(rss_feed("Dupe", "foo"));
+
+        let err = add_rss_feed(State(state.clone()), Json(rss_feed("Dupe", "bar")))
+            .await
+            .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::CONFLICT);
+        assert_eq!(
+            state.config.read().await.rss.feeds.len(),
+            1,
+            "a rejected duplicate must not be appended"
+        );
+    }
+
+    #[tokio::test]
+    async fn rss_feed_mutations_reject_unknown_label() {
+        let (_dir, state) = test_state().await;
+        let label = "ghost".to_string();
+
+        let err = update_rss_feed(
+            State(state.clone()),
+            Path(label.clone()),
+            Json(rss_feed("ghost", "foo")),
+        )
+        .await
+        .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+        let err = remove_rss_feed(State(state.clone()), Path(label.clone()))
+            .await
+            .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+
+        let err = toggle_rss_feed(State(state), Path(label)).await.expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn bulk_add_v2_rejects_unimplemented_knobs() {
+        let (dir, state) = test_state().await;
+        let path = make_torrent(dir.path());
+
+        let req = BulkV2Request {
+            torrents: vec![
+                BulkV2TorrentItem {
+                    skip_hash_check: true,
+                    ..server_item(path.clone())
+                },
+                BulkV2TorrentItem {
+                    content_layout: Some(ContentLayout::Subfolder),
+                    ..server_item(path.clone())
+                },
+                BulkV2TorrentItem {
+                    content_layout: Some(ContentLayout::NoSubfolder),
+                    ..server_item(path)
+                },
+            ],
+        };
+        let resp = bulk_add_torrents_v2(State(state.clone()), Json(req)).await;
+        assert_eq!(resp.0.added, 0);
+        assert_eq!(resp.0.merged, 0);
+        assert_eq!(resp.0.failed, 3, "errors: {:?}", resp.0.errors);
+        assert!(resp.0.errors.iter().any(|e| e.contains("skip_hash_check")));
+        assert!(resp.0.errors.iter().any(|e| e.contains("content_layout")));
+        assert!(state.download_manager.get_torrents().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn bulk_add_v2_reports_per_item_parse_failures() {
+        let (dir, state) = test_state().await;
+
+        let req = BulkV2Request {
+            torrents: vec![
+                // No source at all.
+                BulkV2TorrentItem::default(),
+                // Undecodable base64.
+                BulkV2TorrentItem {
+                    torrent_data: Some("!!!not base64!!!".to_string()),
+                    ..Default::default()
+                },
+                // Magnet with no info hash.
+                BulkV2TorrentItem {
+                    magnet: Some("magnet:?x=1".to_string()),
+                    ..Default::default()
+                },
+                // A server path that isn't there.
+                server_item(
+                    dir.path()
+                        .join("absent.torrent")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            ],
+        };
+        let resp = bulk_add_torrents_v2(State(state.clone()), Json(req)).await;
+        assert_eq!(resp.0.added, 0);
+        assert_eq!(resp.0.merged, 0);
+        assert_eq!(resp.0.failed, 4, "errors: {:?}", resp.0.errors);
+        assert_eq!(resp.0.errors.len(), 4);
+        assert!(state.download_manager.get_torrents().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn import_qbittorrent_without_bt_backup_fails() {
+        let (_dir, state) = test_state().await;
+        let empty = tempfile::tempdir().unwrap();
+
+        let err = import_qbittorrent(
+            State(state),
+            Json(ImportRequest {
+                path: Some(empty.path().to_string_lossy().into_owned()),
+            }),
+        )
+        .await
+        .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(err.1.contains("BT_backup"), "got: {}", err.1);
+    }
+
+    #[tokio::test]
+    async fn test_smtp_rejects_unconfigured_settings() {
+        let err = test_smtp(Json(crate::config::SmtpConfig::default()))
+            .await
+            .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn login_submit_rejects_a_wrong_password() {
+        let (dir, mut state) = test_state().await;
+        state.auth = AuthState::new(Some("hunter2".to_string()), dir.path().join("jwt2.key"));
+
+        let resp = login_submit(
+            State(state.clone()),
+            Json(LoginRequest {
+                password: "wrong".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            resp.headers().get(header::SET_COOKIE).is_none(),
+            "a failed login must not hand out a session cookie"
+        );
+
+        let resp = login_submit(
+            State(state),
+            Json(LoginRequest {
+                password: "hunter2".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(header::SET_COOKIE).is_some());
+    }
+
+    #[tokio::test]
+    async fn refresh_metadata_unknown_hash_is_not_found() {
+        let (_dir, state) = test_state().await;
+        let err = refresh_torrent_metadata(State(state), Path("6".repeat(40)))
+            .await
+            .expect_err("handler must fail");
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn login_page_redirects_when_auth_is_disabled() {
+        let (_dir, state) = test_state().await;
+        assert!(!state.auth.is_enabled());
+        let resp = login_page(State(state)).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            resp.headers().get(header::LOCATION).unwrap(),
+            "/",
+            "with no password configured the login page must bounce to the UI"
+        );
     }
 }

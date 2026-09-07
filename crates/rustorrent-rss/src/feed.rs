@@ -281,4 +281,84 @@ mod tests {
             "[Group] Long Show - 1071-1090 (1080p) [ABCDEF12].mkv"
         ));
     }
+
+    fn test_feed(url: &str, search: &str) -> FeedConfig {
+        FeedConfig {
+            url: url.to_string(),
+            search: search.to_string(),
+            category: "Anime".to_string(),
+            enabled: true,
+            search_description: false,
+            exclude_batch: false,
+        }
+    }
+
+    fn seen_state(dir: &std::path::Path) -> SeenState {
+        SeenState::load(&dir.join("seen.json")).expect("fresh state loads")
+    }
+
+    #[tokio::test]
+    async fn fetch_and_match_rejects_an_invalid_regex_before_any_request() {
+        // `Config::validate` catches this at startup, but a hot-reloaded or
+        // directly-constructed feed can still reach here — this is the last
+        // guard, and it must fail before the network call.
+        let dir = tempfile::tempdir().unwrap();
+        let mut seen = seen_state(dir.path());
+        let client = reqwest::Client::new();
+        let cfg = test_feed("http://127.0.0.1:1/never-contacted", "[");
+
+        let err = fetch_and_match(&client, "bad", &cfg, &mut seen)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{:#}", err).contains("Invalid regex"),
+            "unexpected error: {:#}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_and_match_errors_cleanly_on_a_non_rss_body() {
+        // Trackers routinely serve HTML maintenance pages in place of a feed.
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/rss"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_string("<html><body>maintenance</body></html>"),
+            )
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut seen = seen_state(dir.path());
+        let client = reqwest::Client::new();
+        let cfg = test_feed(&format!("{}/rss", server.uri()), "Show");
+
+        let err = fetch_and_match(&client, "html", &cfg, &mut seen)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{:#}", err).contains("Failed to parse RSS feed"),
+            "unexpected error: {:#}",
+            err
+        );
+    }
+
+    #[tokio::test]
+    async fn download_torrent_errors_on_a_non_2xx_status() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/gone.torrent"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let url = format!("{}/gone.torrent", server.uri());
+        let err = download_torrent(&client, &url).await.unwrap_err();
+        let msg = format!("{:#}", err);
+        assert!(msg.contains("HTTP 404"), "unexpected error: {}", msg);
+        assert!(msg.contains(&url), "the URL must be in the message: {}", msg);
+    }
 }

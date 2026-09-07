@@ -481,3 +481,198 @@ fn url_encode_bytes(bytes: &[u8]) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HASH_40: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn client() -> TrackerClient {
+        TrackerClient::new(HASH_40.to_string(), vec![])
+    }
+
+    /// Build a BEP 15 announce (action=1) response with the given transaction
+    /// ID, interval/leechers/seeders and a single 6-byte compact peer.
+    fn udp_announce_datagram(txn: u32) -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend_from_slice(&1u32.to_be_bytes()); // action: announce
+        d.extend_from_slice(&txn.to_be_bytes());
+        d.extend_from_slice(&1800u32.to_be_bytes()); // interval
+        d.extend_from_slice(&3u32.to_be_bytes()); // leechers
+        d.extend_from_slice(&7u32.to_be_bytes()); // seeders
+        d.extend_from_slice(&[10, 0, 0, 1]); // peer IP
+        d.extend_from_slice(&6881u16.to_be_bytes()); // peer port
+        d
+    }
+
+    #[test]
+    fn parse_udp_response_rejects_transaction_id_mismatch() {
+        let c = client();
+        let expected: u32 = 0x1234_5678;
+        let spoofed = udp_announce_datagram(0xDEAD_BEEF);
+
+        let err = c
+            .parse_udp_response(&spoofed, expected)
+            .expect_err("a datagram echoing the wrong transaction ID must be rejected");
+        assert!(
+            err.to_string().contains("transaction ID mismatch"),
+            "unexpected error: {err}"
+        );
+
+        // Not vacuous: the identical datagram with the matching txn parses and
+        // yields the peer, so the rejection above is due to the txn alone.
+        let good = udp_announce_datagram(expected);
+        let resp = c.parse_udp_response(&good, expected).expect("matching txn must parse");
+        assert_eq!(resp.interval, 1800);
+        assert_eq!(resp.incomplete, 3);
+        assert_eq!(resp.complete, 7);
+        assert_eq!(resp.peers, vec!["10.0.0.1:6881".parse::<SocketAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn parse_udp_response_rejects_short_datagram() {
+        let c = client();
+        // Fewer than the 8 bytes of action + transaction ID.
+        let err = c.parse_udp_response(&[0u8; 7], 1).expect_err("must reject a truncated header");
+        assert!(err.to_string().contains("too short"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn parse_udp_response_surfaces_tracker_error_message() {
+        let c = client();
+        let txn: u32 = 42;
+        let mut d = Vec::new();
+        d.extend_from_slice(&3u32.to_be_bytes()); // action: error
+        d.extend_from_slice(&txn.to_be_bytes());
+        d.extend_from_slice(b"torrent not registered");
+
+        let err = c.parse_udp_response(&d, txn).expect_err("action=3 is an error response");
+        let msg = err.to_string();
+        // The tracker's own message must survive — not be masked by a length check.
+        assert!(msg.contains("torrent not registered"), "unexpected error: {msg}");
+        assert!(!msg.contains("too short"), "error message was masked by a length check: {msg}");
+    }
+
+    #[test]
+    fn parse_udp_response_rejects_unknown_action() {
+        let c = client();
+        let txn: u32 = 9;
+        let mut d = Vec::new();
+        d.extend_from_slice(&7u32.to_be_bytes()); // action: not connect/announce/scrape/error
+        d.extend_from_slice(&txn.to_be_bytes());
+        d.extend_from_slice(&[0u8; 12]);
+
+        let err = c.parse_udp_response(&d, txn).expect_err("unknown action must be rejected");
+        assert!(err.to_string().contains("Unexpected action: 7"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn parse_udp_response_rejects_truncated_announce_body() {
+        let c = client();
+        let txn: u32 = 11;
+        let mut d = Vec::new();
+        d.extend_from_slice(&1u32.to_be_bytes()); // action: announce
+        d.extend_from_slice(&txn.to_be_bytes());
+        d.extend_from_slice(&[0u8; 8]); // only 16 bytes total — seeders field missing
+
+        let err = c
+            .parse_udp_response(&d, txn)
+            .expect_err("an announce body shorter than the 20-byte header must be rejected");
+        assert!(err.to_string().contains("too short"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn parse_tracker_response_rejects_non_dictionary_bodies() {
+        let c = client();
+
+        assert!(c.parse_tracker_response(b"").is_err(), "empty body must be rejected");
+
+        let err = c.parse_tracker_response(b"l4:spame").expect_err("a bencoded list is not a response");
+        assert!(err.to_string().contains("Expected dictionary"), "unexpected error: {err}");
+
+        let err = c.parse_tracker_response(b"i42e").expect_err("a bencoded integer is not a response");
+        assert!(err.to_string().contains("Expected dictionary"), "unexpected error: {err}");
+
+        // Not vacuous: a minimal well-formed dictionary does parse.
+        let ok = c
+            .parse_tracker_response(b"d8:intervali900e5:peers0:e")
+            .expect("a minimal valid dict must parse");
+        assert_eq!(ok.interval, 900);
+        assert!(ok.peers.is_empty());
+    }
+
+    #[test]
+    fn parse_tracker_response_captures_failure_and_warning() {
+        let c = client();
+
+        let failed = c
+            .parse_tracker_response(b"d14:failure reason17:torrent not founde")
+            .expect("a failure dict is still a well-formed response");
+        assert_eq!(failed.failure_reason.as_deref(), Some("torrent not found"));
+
+        // A warning is advisory only: it must not be reported as a failure.
+        let warned = c
+            .parse_tracker_response(b"d15:warning message12:seeding onlye")
+            .expect("a warning dict must parse");
+        assert_eq!(warned.warning_message.as_deref(), Some("seeding only"));
+        assert!(warned.failure_reason.is_none(), "a warning must not be treated as a failure");
+    }
+
+    #[test]
+    fn parse_tracker_response_skips_bad_compact_peers() {
+        let c = client();
+
+        // Three chunks: a good peer, a zero-port peer, and a 4-byte trailing
+        // fragment. Only the first is usable.
+        let mut peers = Vec::new();
+        peers.extend_from_slice(&[10, 0, 0, 1, 0x1A, 0xE1]); // 10.0.0.1:6881
+        peers.extend_from_slice(&[10, 0, 0, 2, 0x00, 0x00]); // zero port
+        peers.extend_from_slice(&[10, 0, 0, 3]); // truncated chunk
+
+        let mut body = format!("d5:peers{}:", peers.len()).into_bytes();
+        body.extend_from_slice(&peers);
+        body.push(b'e');
+
+        let resp = c.parse_tracker_response(&body).expect("compact peers must parse");
+        assert_eq!(resp.peers, vec!["10.0.0.1:6881".parse::<SocketAddr>().unwrap()]);
+    }
+
+    #[tokio::test]
+    async fn announce_single_rejects_bad_urls_without_network_io() {
+        let c = client();
+
+        let err = c
+            .announce_single("wss://tracker.example.com/announce", AnnounceEvent::Started)
+            .await
+            .expect_err("websocket trackers are not supported");
+        assert!(
+            err.to_string().contains("Unsupported tracker protocol"),
+            "unexpected error: {err}"
+        );
+
+        let err = c
+            .announce_single("not a tracker url", AnnounceEvent::Started)
+            .await
+            .expect_err("an unparseable URL must fail fast");
+        assert!(err.to_string().contains("Invalid tracker URL"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn build_http_announce_url_rejects_non_hex_info_hash() {
+        // A 32-char base32 magnet hash is not hex-decodable.
+        let c = TrackerClient::new("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".to_string(), vec![]);
+        let base = Url::parse("http://tracker.example.com/announce").unwrap();
+
+        let err = c
+            .build_http_announce_url(&base, AnnounceEvent::Started)
+            .expect_err("a base32 info hash cannot be percent-encoded as 20 raw bytes");
+        assert!(
+            err.to_string().contains("Invalid info hash"),
+            "unexpected error: {err}"
+        );
+
+        // Not vacuous: a 40-char hex hash builds a URL.
+        assert!(client().build_http_announce_url(&base, AnnounceEvent::Started).is_ok());
+    }
+}

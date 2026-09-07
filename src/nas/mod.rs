@@ -83,7 +83,83 @@ impl NasConfig {
         if self.mount_point.as_os_str().is_empty() {
             return Err("Mount point is required".to_string());
         }
-        
+
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_remote_config() -> NasConfig {
+        NasConfig {
+            name: "My NAS".to_string(),
+            storage_type: StorageType::Smb,
+            host: "192.168.1.10".to_string(),
+            share: "downloads".to_string(),
+            username: None,
+            password: None,
+            mount_point: PathBuf::from("/mnt/nas"),
+            auto_mount: false,
+            default_save_path: PathBuf::from("Downloads"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_empty_name() {
+        let config = NasConfig {
+            name: String::new(),
+            ..valid_remote_config()
+        };
+        assert_eq!(config.validate(), Err("Name cannot be empty".to_string()));
+    }
+
+    #[test]
+    fn validate_rejects_empty_host_for_non_local() {
+        let config = NasConfig {
+            host: String::new(),
+            ..valid_remote_config()
+        };
+        assert_eq!(
+            config.validate(),
+            Err("Host address is required".to_string())
+        );
+    }
+
+    #[test]
+    fn validate_rejects_empty_share_for_non_local() {
+        let config = NasConfig {
+            share: String::new(),
+            ..valid_remote_config()
+        };
+        assert_eq!(
+            config.validate(),
+            Err("Share name is required".to_string())
+        );
+    }
+
+    #[test]
+    fn validate_rejects_empty_mount_point() {
+        let config = NasConfig {
+            mount_point: PathBuf::new(),
+            ..valid_remote_config()
+        };
+        assert_eq!(
+            config.validate(),
+            Err("Mount point is required".to_string())
+        );
+    }
+
+    #[test]
+    fn validate_local_storage_type_ok_with_empty_host_and_share() {
+        let config = NasConfig {
+            storage_type: StorageType::Local,
+            host: String::new(),
+            share: String::new(),
+            mount_point: PathBuf::from("/mnt/local"),
+            ..valid_remote_config()
+        };
+        assert!(config.validate().is_ok());
     }
 }

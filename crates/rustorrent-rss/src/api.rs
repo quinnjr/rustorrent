@@ -100,3 +100,98 @@ pub async fn ensure_authenticated(client: &reqwest::Client, api_url: &str, passw
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn submit_torrent_errors_on_a_non_2xx_non_409_response() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/torrents"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let err = submit_torrent(&client, &server.uri(), b"data".to_vec(), "Anime")
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("API returned HTTP 500"), "unexpected error: {}", msg);
+        assert!(msg.contains("boom"), "the server's body must be surfaced: {}", msg);
+    }
+
+    #[tokio::test]
+    async fn submit_torrent_treats_409_as_success() {
+        // A 409 means the torrent is already in Rustorrent — the RSS scanner
+        // must treat that as a benign duplicate, not a delivery failure.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/torrents"))
+            .respond_with(ResponseTemplate::new(409).set_body_string("already added"))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let resp = submit_torrent(&client, &server.uri(), b"data".to_vec(), "Anime")
+            .await
+            .expect("409 must not be an error");
+        assert_eq!(resp.message.as_deref(), Some("Already exists"));
+        assert!(resp.info_hash.is_none());
+    }
+
+    #[tokio::test]
+    async fn submit_torrent_falls_back_to_the_raw_body_when_success_is_not_json() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/torrents"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>proxy</html>"))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let resp = submit_torrent(&client, &server.uri(), b"data".to_vec(), "Anime")
+            .await
+            .expect("a 2xx must not error even when the body is not JSON");
+        assert_eq!(resp.message.as_deref(), Some("<html>proxy</html>"));
+        assert!(resp.info_hash.is_none());
+    }
+
+    #[tokio::test]
+    async fn ensure_authenticated_fails_open_on_a_rejected_login() {
+        // Documented contract: a wrong password only logs a warning. The
+        // function returns unit either way, so a bad `api_password` is not
+        // surfaced here — every later submit fails its own auth check instead.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/auth/status"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/login"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("Invalid password"))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        ensure_authenticated(&client, &server.uri(), "wrong").await;
+    }
+
+    #[tokio::test]
+    async fn health_check_is_false_when_the_api_is_unhealthy() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/stats"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        assert!(!health_check(&client, &server.uri()).await);
+    }
+}
