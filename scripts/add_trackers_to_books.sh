@@ -74,20 +74,27 @@ remote() { ssh -o ConnectTimeout=10 "$HOST" "$@"; }
 # Push the payload to the NAS so we don't have to re-quote it through ssh.
 ssh "$HOST" "cat > /tmp/trackers_payload.json" <<<"$TRACKERS_JSON"
 
-remote bash -s <<REMOTE_SH
+# Pass BASE/PASS to the remote shell as an environment prefix rather than
+# interpolating them into the heredoc body: with a *quoted* delimiter
+# (<<'REMOTE_SH') the shell performs no parameter expansion on the body at
+# all, so the admin password is never substituted into (and can never leak
+# via a `set -x` trace, this script's own output, or shell history of) the
+# script text itself. `%q` shell-quotes each value so the assignment is safe
+# even if the password contains spaces or shell metacharacters.
+remote_env=$(printf 'BASE=%q PASS=%q' "$BASE" "$PASS")
+
+remote "$remote_env bash -s" <<'REMOTE_SH'
 set -euo pipefail
-BASE="$BASE"
-PASS="$PASS"
 
-J=\$(mktemp)
-trap "rm -f \$J" EXIT
+J=$(mktemp)
+trap "rm -f $J" EXIT
 
-curl -sf -c "\$J" -H "Content-Type: application/json" \
-  -d "{\"password\":\"\$PASS\"}" "\$BASE/api/login" >/dev/null
+curl -sf -c "$J" -H "Content-Type: application/json" \
+  -d "{\"password\":\"$PASS\"}" "$BASE/api/login" >/dev/null
 
-torrents_json=\$(curl -sf -b "\$J" "\$BASE/api/torrents")
+torrents_json=$(curl -sf -b "$J" "$BASE/api/torrents")
 
-mapfile -t TARGETS < <(echo "\$torrents_json" | python3 -c '
+mapfile -t TARGETS < <(echo "$torrents_json" | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
 for t in data:
@@ -96,8 +103,8 @@ for t in data:
         print("\t".join([t["info_hash"], cat, t["name"]]))
 ')
 
-total=\${#TARGETS[@]}
-echo "==> \$total torrents matched (Books, Books/*)"
+total=${#TARGETS[@]}
+echo "==> $total torrents matched (Books, Books/*)"
 
 if (( total == 0 )); then
     exit 0
@@ -107,30 +114,30 @@ added_total=0
 ok=0
 fail=0
 i=0
-for line in "\${TARGETS[@]}"; do
-    i=\$((i + 1))
-    hash=\$(echo "\$line" | cut -f1)
-    cat=\$(echo "\$line"  | cut -f2)
-    name=\$(echo "\$line" | cut -f3)
-    resp=\$(curl -s -b "\$J" -H "Content-Type: application/json" \
+for line in "${TARGETS[@]}"; do
+    i=$((i + 1))
+    hash=$(echo "$line" | cut -f1)
+    cat=$(echo "$line"  | cut -f2)
+    name=$(echo "$line" | cut -f3)
+    resp=$(curl -s -b "$J" -H "Content-Type: application/json" \
         --data @/tmp/trackers_payload.json \
         -w "\nHTTP_STATUS:%{http_code}" \
-        "\$BASE/api/torrents/\$hash/trackers" || true)
-    code=\$(echo "\$resp" | sed -n 's/^HTTP_STATUS://p')
-    body=\$(echo "\$resp" | sed '/^HTTP_STATUS:/d')
-    if [[ "\$code" == "200" ]]; then
-        added=\$(echo "\$body" | python3 -c 'import json,sys; print(json.load(sys.stdin)["added"])' 2>/dev/null || echo 0)
-        added_total=\$((added_total + added))
-        ok=\$((ok + 1))
+        "$BASE/api/torrents/$hash/trackers" || true)
+    code=$(echo "$resp" | sed -n 's/^HTTP_STATUS://p')
+    body=$(echo "$resp" | sed '/^HTTP_STATUS:/d')
+    if [[ "$code" == "200" ]]; then
+        added=$(echo "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin)["added"])' 2>/dev/null || echo 0)
+        added_total=$((added_total + added))
+        ok=$((ok + 1))
         if (( i % 25 == 0 )) || (( i == total )); then
-            echo "  [\$i/\$total] ok=\$ok fail=\$fail added=\$added_total"
+            echo "  [$i/$total] ok=$ok fail=$fail added=$added_total"
         fi
     else
-        fail=\$((fail + 1))
-        echo "  FAIL [\$code] \$cat / \$name (\$hash)"
+        fail=$((fail + 1))
+        echo "  FAIL [$code] $cat / $name ($hash)"
     fi
 done
 
-echo "==> done. ok=\$ok fail=\$fail added_total=\$added_total"
+echo "==> done. ok=$ok fail=$fail added_total=$added_total"
 rm -f /tmp/trackers_payload.json
 REMOTE_SH

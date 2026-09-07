@@ -201,7 +201,7 @@
                 class="px-3 py-1.5 rounded text-blue-400 hover:bg-blue-500/20 transition text-xs font-medium"
                 onclick={() => verifyTorrent($selectedHash!)}
               >
-                Verify & Seed
+                Verify
               </button>
               <button
                 type="button"

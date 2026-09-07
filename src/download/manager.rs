@@ -15,7 +15,7 @@ use crate::db::AppDatabase;
 use crate::scanner::hash_verifier::PieceVerification;
 use crate::scanner::{CompletionStatus, FileChecker, HashVerifier, ScanOptions};
 use crate::torrent::piece::PieceManager;
-use crate::torrent::{FilePriority, ManagedTorrent, TorrentMetadata, TorrentStatus};
+use crate::torrent::{FileInfo, FilePriority, ManagedTorrent, TorrentMetadata, TorrentStatus};
 
 /// Normalise an info hash string.
 ///
@@ -535,15 +535,24 @@ impl DownloadManager {
         // The download engine will do proper piece verification when
         // it actually starts a session for a queued torrent.
         if dl_state != DownloadState::Seeding {
-            let dir = final_save_path.join(&metadata.name);
-            let single = final_save_path.join(&torrent.name);
+            // The names are untrusted; probe where the data would actually
+            // have been written (see `safe_name_path`).
+            let dir = final_save_path.join(safe_name_path(&metadata.name));
+            let single = final_save_path.join(safe_name_path(&torrent.name));
             if dir.is_dir() || single.is_file() {
                 tracing::debug!(
                     "Restored torrent {} found on disk — promoting to Seeding",
                     info_hash,
                 );
                 torrent.save_path = final_save_path.clone();
+                // `mark_already_complete` stamps `completed_at` with "now";
+                // keep the persisted timestamp when the record already had
+                // one (e.g. a completed torrent restored as Paused/Error).
+                let persisted_completed_at = torrent.completed_at;
                 torrent.mark_already_complete();
+                if persisted_completed_at.is_some() {
+                    torrent.completed_at = persisted_completed_at;
+                }
                 status = TorrentStatus::Seeding;
                 dl_state = DownloadState::Seeding;
             }
@@ -774,6 +783,16 @@ impl DownloadManager {
     ) -> Result<()> {
         let mut tasks = self.tasks.write().await;
         let task = tasks.get_mut(info_hash).context("Torrent not found")?;
+
+        // Bulk-restored torrents have their file list stripped; silently
+        // dropping the priorities here would report success while changing
+        // nothing. Surface it so the caller can hydrate and retry.
+        if task.torrent.metadata.files.is_empty() {
+            anyhow::bail!(
+                "No file list loaded for {} — cannot set file priorities",
+                info_hash,
+            );
+        }
 
         for (idx, priority) in &priorities {
             if let Some(file) = task.torrent.metadata.files.get_mut(*idx) {
@@ -1021,115 +1040,42 @@ impl DownloadManager {
 
     /// Move a completed torrent's files from the current save path to
     /// `dest`, updating `task.torrent.save_path` on success.
+    ///
+    /// Performs blocking filesystem work; callers on the async runtime that
+    /// hold the tasks lock should use [`DownloadManager::move_torrent_files_offloaded`]
+    /// instead.
     fn move_torrent_files(task: &mut DownloadTask, dest: &PathBuf) {
-        let src = &task.torrent.save_path;
-        let name = &task.torrent.metadata.name;
-        let is_single = task.torrent.metadata.is_single_file;
-
-        if let Err(e) = std::fs::create_dir_all(dest) {
-            tracing::error!(
-                "Failed to create destination directory {}: {}",
-                dest.display(),
-                e
-            );
-            return;
-        }
-
-        let from = if is_single {
-            super::resolve_file_path(
-                src,
-                name,
-                &task
-                    .torrent
-                    .metadata
-                    .files
-                    .first()
-                    .map(|f| f.path.clone())
-                    .unwrap_or_else(|| std::path::PathBuf::from(name)),
-                true,
-            )
-        } else {
-            src.join(name)
-        };
-
-        if !from.exists() {
-            tracing::warn!(
-                "Cannot move torrent {}: source {} does not exist, updating path only",
-                name,
-                from.display()
-            );
+        let req = MoveRequest::from_task(task);
+        if move_torrent_data(&req, dest) {
             task.torrent.save_path = dest.clone();
-            return;
         }
+    }
 
-        let to = if is_single {
-            super::resolve_file_path(
-                dest,
-                name,
-                &task
-                    .torrent
-                    .metadata
-                    .files
-                    .first()
-                    .map(|f| f.path.clone())
-                    .unwrap_or_else(|| std::path::PathBuf::from(name)),
-                true,
-            )
-        } else {
-            dest.join(name)
+    /// Async counterpart of [`Self::move_torrent_files`]: snapshots the task
+    /// under a short read lock, runs the (blocking) move on a blocking thread,
+    /// then re-acquires the write lock only to record the new save path.
+    ///
+    /// Returns `true` when the torrent's `save_path` now points at `dest`.
+    async fn move_torrent_files_offloaded(&self, info_hash: &str, dest: PathBuf) -> bool {
+        let req = {
+            let tasks = self.tasks.read().await;
+            match tasks.get(info_hash) {
+                Some(task) => MoveRequest::from_task(task),
+                None => return false,
+            }
         };
 
-        if let Some(parent) = to.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        let dest_for_move = dest.clone();
+        let moved = tokio::task::spawn_blocking(move || move_torrent_data(&req, &dest_for_move))
+            .await
+            .unwrap_or(false);
 
-        if let Err(e) = std::fs::rename(&from, &to) {
-            tracing::warn!(
-                "rename failed ({} → {}), trying copy: {}",
-                from.display(),
-                to.display(),
-                e
-            );
-            if from.is_dir() {
-                match copy_dir_recursive(&from, &to) {
-                    Ok(_) => {
-                        let _ = std::fs::remove_dir_all(&from);
-                    }
-                    Err(e2) => {
-                        tracing::error!(
-                            "Failed to move {} → {}: {}",
-                            from.display(),
-                            to.display(),
-                            e2
-                        );
-                        return;
-                    }
-                }
-            } else {
-                match std::fs::copy(&from, &to) {
-                    Ok(_) => {
-                        let _ = std::fs::remove_file(&from);
-                    }
-                    Err(e2) => {
-                        tracing::error!(
-                            "Failed to move {} → {}: {}",
-                            from.display(),
-                            to.display(),
-                            e2
-                        );
-                        return;
-                    }
-                }
+        if moved {
+            if let Some(task) = self.tasks.write().await.get_mut(info_hash) {
+                task.torrent.save_path = dest;
             }
         }
-
-        tracing::info!(
-            "Moved torrent {} from {} → {}",
-            task.torrent.name,
-            src.display(),
-            dest.display()
-        );
-        task.torrent.save_path = dest.clone();
+        moved
     }
 
     /// Quick recheck of torrent files (size-based, no hash verification).
@@ -1140,7 +1086,7 @@ impl DownloadManager {
         // release the lock so the (blocking, potentially NAS-bound) disk scan
         // doesn't stall every other torrent and API request. Mirrors the
         // `spawn_blocking` offload that `add_torrent` already uses.
-        let (metadata, save_path) = {
+        let (metadata, save_path, display_name) = {
             let mut tasks = self.tasks.write().await;
             let task = tasks.get_mut(info_hash).context("Torrent not found")?;
             task.state = DownloadState::Checking;
@@ -1148,6 +1094,7 @@ impl DownloadManager {
             (
                 task.torrent.metadata.clone(),
                 task.torrent.save_path.clone(),
+                task.torrent.name.clone(),
             )
         };
 
@@ -1159,7 +1106,12 @@ impl DownloadManager {
         // named after the torrent exists at the save path and contains
         // any files at all — if so, assume complete.
         let checker = self.file_checker.clone();
-        let scan = tokio::task::spawn_blocking(move || checker.scan(&metadata, &save_path)).await;
+        let scan_metadata = metadata.clone();
+        let scan_save_path = save_path.clone();
+        let scan = tokio::task::spawn_blocking(move || {
+            checker.scan(&scan_metadata, &scan_save_path)
+        })
+        .await;
 
         // If the scan task panicked, reset the torrent out of `Checking`
         // instead of leaving it stuck there until restart, then propagate.
@@ -1174,66 +1126,95 @@ impl DownloadManager {
             }
         };
 
-        let mut tasks = self.tasks.write().await;
-        let task = tasks.get_mut(info_hash).context("Torrent not found")?;
+        // No file list in metadata — try directory-based detection.  This is
+        // blocking I/O, so probe before taking the tasks write lock.  The
+        // names are untrusted, so look where the data would actually have
+        // been written (see `safe_name_path`).
+        let found_on_disk = if matches!(result.status, CompletionStatus::Missing)
+            && metadata.files.is_empty()
+        {
+            let probe_save_path = save_path.clone();
+            let meta_name = metadata.name.clone();
+            let torrent_name = display_name.clone();
+            tokio::task::spawn_blocking(move || {
+                let dir = probe_save_path.join(safe_name_path(&meta_name));
+                if dir.is_dir() {
+                    return Some(dir);
+                }
+                let single = probe_save_path.join(safe_name_path(&torrent_name));
+                if single.is_file() {
+                    return Some(single);
+                }
+                None
+            })
+            .await
+            .unwrap_or(None)
+        } else {
+            None
+        };
 
-        match &result.status {
-            CompletionStatus::Complete | CompletionStatus::PresentUnverified => {
-                task.torrent.mark_already_complete();
-                task.state = DownloadState::Seeding;
-                task.torrent.status = TorrentStatus::Seeding;
-                // Move from incomplete dir to final path if needed
-                Self::maybe_move_completed(task);
-            }
-            CompletionStatus::Partial {
-                bytes_present,
-                bytes_total,
-                ..
-            } => {
-                task.torrent.progress = *bytes_present as f64 / *bytes_total as f64;
-                task.torrent.downloaded = *bytes_present;
-                task.state = DownloadState::Queued;
-                task.torrent.status = TorrentStatus::Queued;
-            }
-            CompletionStatus::Missing if task.torrent.metadata.files.is_empty() => {
-                // No file list in metadata — try directory-based detection.
-                // Sanitize the names so we look where the data was written.
-                let dir_name =
-                    super::sanitize_relative_path(Path::new(&task.torrent.metadata.name));
-                let single_name = super::sanitize_relative_path(Path::new(&task.torrent.name));
-                // Empty sanitized name would join to `save_path` itself (which
-                // exists) and wrongly report complete — treat as absent.
-                let dir = task.torrent.save_path.join(&dir_name);
-                let single = task.torrent.save_path.join(&single_name);
-                let dir_present = !dir_name.as_os_str().is_empty() && dir.is_dir();
-                let single_present = !single_name.as_os_str().is_empty() && single.is_file();
-                if dir_present || single_present {
-                    tracing::info!(
-                        "Recheck: no file list for {} but found on disk at {} — marking complete",
-                        task.torrent.name,
-                        if dir_present { &dir } else { &single }.display(),
-                    );
+        // Apply the scan outcome under the write lock, recording whether a
+        // move out of the incomplete directory is still owed.  The move
+        // itself is blocking, so it runs after the lock is released.
+        let needs_move = {
+            let mut tasks = self.tasks.write().await;
+            let task = tasks.get_mut(info_hash).context("Torrent not found")?;
+
+            match &result.status {
+                CompletionStatus::Complete | CompletionStatus::PresentUnverified => {
                     task.torrent.mark_already_complete();
                     task.state = DownloadState::Seeding;
                     task.torrent.status = TorrentStatus::Seeding;
-                    Self::maybe_move_completed(task);
-                } else {
+                    // Move from incomplete dir to final path if needed
+                    true
+                }
+                CompletionStatus::Partial {
+                    bytes_present,
+                    bytes_total,
+                    ..
+                } => {
+                    task.torrent.progress = *bytes_present as f64 / *bytes_total as f64;
+                    task.torrent.downloaded = *bytes_present;
+                    task.state = DownloadState::Queued;
+                    task.torrent.status = TorrentStatus::Queued;
+                    false
+                }
+                CompletionStatus::Missing if task.torrent.metadata.files.is_empty() => {
+                    if let Some(found) = &found_on_disk {
+                        tracing::info!(
+                            "Recheck: no file list for {} but found on disk at {} — marking complete",
+                            task.torrent.name,
+                            found.display(),
+                        );
+                        task.torrent.mark_already_complete();
+                        task.state = DownloadState::Seeding;
+                        task.torrent.status = TorrentStatus::Seeding;
+                        true
+                    } else {
+                        task.torrent.progress = 0.0;
+                        task.torrent.downloaded = 0;
+                        task.state = DownloadState::Queued;
+                        task.torrent.status = TorrentStatus::Queued;
+                        false
+                    }
+                }
+                CompletionStatus::Missing => {
                     task.torrent.progress = 0.0;
                     task.torrent.downloaded = 0;
                     task.state = DownloadState::Queued;
                     task.torrent.status = TorrentStatus::Queued;
+                    false
+                }
+                CompletionStatus::Error(msg) => {
+                    task.torrent.set_error(msg.clone());
+                    task.state = DownloadState::Error;
+                    false
                 }
             }
-            CompletionStatus::Missing => {
-                task.torrent.progress = 0.0;
-                task.torrent.downloaded = 0;
-                task.state = DownloadState::Queued;
-                task.torrent.status = TorrentStatus::Queued;
-            }
-            CompletionStatus::Error(msg) => {
-                task.torrent.set_error(msg.clone());
-                task.state = DownloadState::Error;
-            }
+        };
+
+        if needs_move {
+            self.maybe_move_completed_offloaded(info_hash).await;
         }
 
         let _ = self.event_tx.send(DownloadEvent::HashCheckCompleted {
@@ -1495,8 +1476,27 @@ impl DownloadManager {
                 error: None,
             };
 
-            let present_at_expected = files_present_at(&expected, &snap.name);
-            let present_at_current = files_present_at(&snap.current_save_path, &snap.name);
+            // Presence probes are blocking filesystem calls; run them off the
+            // runtime with no lock held.
+            let probe_expected = expected.clone();
+            let probe_current = snap.current_save_path.clone();
+            let probe_name = snap.name.clone();
+            let presence = tokio::task::spawn_blocking(move || {
+                (
+                    files_present_at(&probe_expected, &probe_name),
+                    files_present_at(&probe_current, &probe_name),
+                )
+            })
+            .await;
+            let (present_at_expected, present_at_current) = match presence {
+                Ok(pair) => pair,
+                Err(e) => {
+                    action.status = ReconcileStatus::Error;
+                    action.error = Some(format!("presence check failed: {e}"));
+                    report.actions.push(action);
+                    continue;
+                }
+            };
 
             if snap.current_save_path == expected {
                 if present_at_current {
@@ -1520,23 +1520,19 @@ impl DownloadManager {
                 if dry_run {
                     action.status = ReconcileStatus::WouldMove;
                 } else {
-                    let move_err = {
-                        let mut tasks = self.tasks.write().await;
-                        match tasks.get_mut(&snap.info_hash) {
-                            Some(task) => {
-                                let before = task.torrent.save_path.clone();
-                                Self::move_torrent_files(task, &expected);
-                                if task.torrent.save_path == expected {
-                                    None
-                                } else {
-                                    Some(format!(
-                                        "move did not update save_path (still {})",
-                                        before.display(),
-                                    ))
-                                }
-                            }
-                            None => Some("torrent disappeared mid-sweep".to_string()),
-                        }
+                    // The move is blocking I/O: it runs on a blocking thread
+                    // with the tasks lock released (see
+                    // `move_torrent_files_offloaded`).
+                    let move_err = if self
+                        .move_torrent_files_offloaded(&snap.info_hash, expected.clone())
+                        .await
+                    {
+                        None
+                    } else {
+                        Some(format!(
+                            "move did not update save_path (still {})",
+                            snap.current_save_path.display(),
+                        ))
                     };
                     match move_err {
                         None => action.status = ReconcileStatus::Moved,
@@ -1551,52 +1547,19 @@ impl DownloadManager {
                 action.status = ReconcileStatus::Missing;
             }
 
-            match action.status {
-                ReconcileStatus::AlreadyCorrect => report.already_correct += 1,
-                ReconcileStatus::Moved => report.moved += 1,
-                ReconcileStatus::WouldMove => report.would_move += 1,
-                ReconcileStatus::MetadataCorrected => report.metadata_corrected += 1,
-                ReconcileStatus::WouldCorrectMetadata => report.would_correct_metadata += 1,
-                ReconcileStatus::Missing => report.missing += 1,
-                ReconcileStatus::Error => report.errors += 1,
-            }
             report.actions.push(action);
         }
 
-        report.total_completed = report.actions.len();
+        // The summary counters are a pure function of `actions`; derive them
+        // once instead of tracking a parallel set of tallies.
+        report.summarize();
         report
     }
 
     /// Merge new tracker URLs into an existing task. Returns the number
     /// of trackers that were actually new.
     fn merge_trackers_inner(&self, task: &mut DownloadTask, metadata: &TorrentMetadata) -> usize {
-        let mut added = 0usize;
-        let new_trackers = metadata.all_trackers();
-        for url in &new_trackers {
-            if !task.torrent.trackers.contains(url) {
-                task.torrent.trackers.push(url.clone());
-                added += 1;
-            }
-        }
-        if added > 0 {
-            // Also update the metadata's announce list so piece
-            // verification / seeding use the expanded tracker set.
-            for url in &new_trackers {
-                if task.torrent.metadata.announce.is_none() {
-                    task.torrent.metadata.announce = Some(url.clone());
-                }
-                let dominated = task
-                    .torrent
-                    .metadata
-                    .announce_list
-                    .iter()
-                    .any(|tier| tier.contains(url));
-                if !dominated {
-                    task.torrent.metadata.announce_list.push(vec![url.clone()]);
-                }
-            }
-        }
-        added
+        merge_tracker_list(task, &metadata.all_trackers())
     }
 
     /// Merge a raw list of tracker URLs into an existing torrent.
@@ -1609,42 +1572,7 @@ impl DownloadManager {
     pub async fn merge_tracker_urls(&self, info_hash: &str, urls: &[String]) -> Option<usize> {
         let mut tasks = self.tasks.write().await;
         let task = tasks.get_mut(info_hash)?;
-
-        let mut added = 0usize;
-        for url in urls {
-            let url = url.trim();
-            if url.is_empty() || task.torrent.trackers.iter().any(|t| t == url) {
-                continue;
-            }
-            task.torrent.trackers.push(url.to_string());
-            added += 1;
-        }
-
-        if added > 0 {
-            for url in urls {
-                let url = url.trim();
-                if url.is_empty() {
-                    continue;
-                }
-                if task.torrent.metadata.announce.is_none() {
-                    task.torrent.metadata.announce = Some(url.to_string());
-                }
-                let dominated = task
-                    .torrent
-                    .metadata
-                    .announce_list
-                    .iter()
-                    .any(|tier| tier.iter().any(|t| t == url));
-                if !dominated {
-                    task.torrent
-                        .metadata
-                        .announce_list
-                        .push(vec![url.to_string()]);
-                }
-            }
-        }
-
-        Some(added)
+        Some(merge_tracker_list(task, urls))
     }
 
     /// Enrich metadata for a torrent from a parsed `.torrent` file.
@@ -1754,129 +1682,285 @@ impl DownloadManager {
     /// If a task has a `final_save_path` set (i.e. it was downloading
     /// to the incomplete directory), move the torrent's files to the
     /// final location and update the task's paths.
+    ///
+    /// Performs blocking filesystem work; callers on the async runtime that
+    /// hold the tasks lock should use
+    /// [`DownloadManager::maybe_move_completed_offloaded`] instead.
     pub(crate) fn maybe_move_completed(task: &mut DownloadTask) {
         let final_dest = match task.final_save_path.take() {
             Some(p) => p,
             None => return,
         };
 
-        let src = &task.torrent.save_path;
-        if *src == final_dest {
+        if task.torrent.save_path == final_dest {
             return;
         }
 
-        // Ensure the final directory exists
-        if let Err(e) = std::fs::create_dir_all(&final_dest) {
-            tracing::error!(
-                "Failed to create final directory {}: {}",
-                final_dest.display(),
-                e
-            );
-            // Put the final path back so we can retry later
+        let req = MoveRequest::from_task(task);
+        if move_to_final_dest(&req, &final_dest) {
+            task.torrent.save_path = final_dest;
+        } else {
+            // Put the final path back so we can retry later.
             task.final_save_path = Some(final_dest);
-            return;
         }
+    }
 
-        let name = &task.torrent.metadata.name;
-        let from = src.join(name);
-        let to = final_dest.join(name);
-
-        if !from.exists() {
-            // Might be a single-file torrent without a subdirectory
-            // In that case check individual files
-            let mut all_ok = true;
-            for file_info in &task.torrent.metadata.files {
-                let src_file = super::resolve_file_path(
-                    src,
-                    name,
-                    &file_info.path,
-                    task.torrent.metadata.is_single_file,
-                );
-                let dst_file = super::resolve_file_path(
-                    &final_dest,
-                    name,
-                    &file_info.path,
-                    task.torrent.metadata.is_single_file,
-                );
-                if src_file.exists() {
-                    if let Some(parent) = dst_file.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if let Err(e) = std::fs::rename(&src_file, &dst_file) {
-                        tracing::warn!(
-                            "rename failed ({} → {}), trying copy: {}",
-                            src_file.display(),
-                            dst_file.display(),
-                            e
-                        );
-                        match std::fs::copy(&src_file, &dst_file) {
-                            Ok(_) => {
-                                let _ = std::fs::remove_file(&src_file);
-                            }
-                            Err(e2) => {
-                                tracing::error!(
-                                    "Failed to move file {} → {}: {}",
-                                    src_file.display(),
-                                    dst_file.display(),
-                                    e2
-                                );
-                                all_ok = false;
-                            }
-                        }
-                    }
-                }
+    /// Async counterpart of [`Self::maybe_move_completed`]: takes the pending
+    /// final path under a short write lock, runs the (blocking) move on a
+    /// blocking thread with no lock held, then re-acquires the lock only to
+    /// record the outcome.
+    pub(crate) async fn maybe_move_completed_offloaded(&self, info_hash: &str) {
+        let (req, final_dest) = {
+            let mut tasks = self.tasks.write().await;
+            let Some(task) = tasks.get_mut(info_hash) else {
+                return;
+            };
+            let Some(final_dest) = task.final_save_path.take() else {
+                return;
+            };
+            if task.torrent.save_path == final_dest {
+                return;
             }
-            if all_ok {
-                tracing::info!(
-                    "Moved torrent {} from incomplete → {}",
-                    task.torrent.name,
-                    final_dest.display()
-                );
+            (MoveRequest::from_task(task), final_dest)
+        };
+
+        let req_for_move = req;
+        let dest_for_move = final_dest.clone();
+        let moved =
+            tokio::task::spawn_blocking(move || move_to_final_dest(&req_for_move, &dest_for_move))
+                .await
+                .unwrap_or(false);
+
+        if let Some(task) = self.tasks.write().await.get_mut(info_hash) {
+            if moved {
                 task.torrent.save_path = final_dest;
             } else {
+                // Put the final path back so we can retry later.
                 task.final_save_path = Some(final_dest);
             }
-            return;
-        }
-
-        // Try rename first (fast, same filesystem), fall back to copy
-        if let Err(e) = std::fs::rename(&from, &to) {
-            tracing::warn!(
-                "rename failed ({} → {}), trying recursive copy: {}",
-                from.display(),
-                to.display(),
-                e
-            );
-            match copy_dir_recursive(&from, &to) {
-                Ok(_) => {
-                    let _ = std::fs::remove_dir_all(&from);
-                    tracing::info!(
-                        "Copied+removed torrent {} from incomplete → {}",
-                        task.torrent.name,
-                        final_dest.display()
-                    );
-                    task.torrent.save_path = final_dest;
-                }
-                Err(e2) => {
-                    tracing::error!(
-                        "Failed to copy torrent {} → {}: {}",
-                        from.display(),
-                        to.display(),
-                        e2
-                    );
-                    task.final_save_path = Some(final_dest);
-                }
-            }
-        } else {
-            tracing::info!(
-                "Moved torrent {} from incomplete → {}",
-                task.torrent.name,
-                final_dest.display()
-            );
-            task.torrent.save_path = final_dest;
         }
     }
 }
+
+/// Everything the blocking move helpers need from a task, snapshotted so the
+/// filesystem work can run on a blocking thread without holding the tasks lock.
+#[derive(Debug, Clone)]
+struct MoveRequest {
+    /// User-facing torrent name — logging only.
+    display_name: String,
+    /// Metadata name: the on-disk directory/file name. Untrusted, so it is
+    /// only ever joined through `safe_name_path` / `resolve_file_path`.
+    name: String,
+    is_single: bool,
+    src: PathBuf,
+    files: Vec<FileInfo>,
+}
+
+impl MoveRequest {
+    fn from_task(task: &DownloadTask) -> Self {
+        Self {
+            display_name: task.torrent.name.clone(),
+            name: task.torrent.metadata.name.clone(),
+            is_single: task.torrent.metadata.is_single_file,
+            src: task.torrent.save_path.clone(),
+            files: task.torrent.metadata.files.clone(),
+        }
+    }
+
+    /// Path of the first file entry, falling back to the torrent name for
+    /// metadata-less (magnet) torrents.
+    fn first_entry_path(&self) -> PathBuf {
+        self.files
+            .first()
+            .map(|f| f.path.clone())
+            .unwrap_or_else(|| PathBuf::from(&self.name))
+    }
+}
+
+/// Blocking half of `DownloadManager::move_torrent_files`: move the torrent's
+/// data from `req.src` to `dest`.
+///
+/// Returns `true` when the torrent's `save_path` should now be `dest`.
+fn move_torrent_data(req: &MoveRequest, dest: &Path) -> bool {
+    if let Err(e) = std::fs::create_dir_all(dest) {
+        tracing::error!(
+            "Failed to create destination directory {}: {}",
+            dest.display(),
+            e
+        );
+        return false;
+    }
+
+    let safe_name = safe_name_path(&req.name);
+
+    let from = if req.is_single {
+        super::resolve_file_path(&req.src, &req.name, &req.first_entry_path(), true)
+    } else {
+        req.src.join(&safe_name)
+    };
+
+    if !from.exists() {
+        tracing::warn!(
+            "Cannot move torrent {}: source {} does not exist, updating path only",
+            req.name,
+            from.display()
+        );
+        return true;
+    }
+
+    let to = if req.is_single {
+        super::resolve_file_path(dest, &req.name, &req.first_entry_path(), true)
+    } else {
+        dest.join(&safe_name)
+    };
+
+    if let Some(parent) = to.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    if let Err(e) = std::fs::rename(&from, &to) {
+        tracing::warn!(
+            "rename failed ({} → {}), trying copy: {}",
+            from.display(),
+            to.display(),
+            e
+        );
+        let copied = if from.is_dir() {
+            copy_dir_recursive(&from, &to).map(|_| {
+                let _ = std::fs::remove_dir_all(&from);
+            })
+        } else {
+            std::fs::copy(&from, &to).map(|_| {
+                let _ = std::fs::remove_file(&from);
+            })
+        };
+        if let Err(e2) = copied {
+            tracing::error!(
+                "Failed to move {} → {}: {}",
+                from.display(),
+                to.display(),
+                e2
+            );
+            return false;
+        }
+    }
+
+    tracing::info!(
+        "Moved torrent {} from {} → {}",
+        req.display_name,
+        req.src.display(),
+        dest.display()
+    );
+    true
+}
+
+/// Blocking half of `DownloadManager::maybe_move_completed`: move a finished
+/// torrent's data out of the incomplete directory into `final_dest`.
+///
+/// Returns `true` when the move succeeded and `save_path` should now be
+/// `final_dest`.
+fn move_to_final_dest(req: &MoveRequest, final_dest: &Path) -> bool {
+    if let Err(e) = std::fs::create_dir_all(final_dest) {
+        tracing::error!(
+            "Failed to create final directory {}: {}",
+            final_dest.display(),
+            e
+        );
+        return false;
+    }
+
+    // The torrent name is untrusted; join it the same way the download path
+    // did (see `safe_name_path`).
+    let safe_name = safe_name_path(&req.name);
+    let from = req.src.join(&safe_name);
+    let to = final_dest.join(&safe_name);
+
+    if !from.exists() {
+        // Might be a single-file torrent without a subdirectory.
+        // In that case move the individual files.
+        let mut all_ok = true;
+        for file_info in &req.files {
+            let src_file =
+                super::resolve_file_path(&req.src, &req.name, &file_info.path, req.is_single);
+            let dst_file =
+                super::resolve_file_path(final_dest, &req.name, &file_info.path, req.is_single);
+            if !src_file.exists() {
+                continue;
+            }
+            if let Some(parent) = dst_file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(e) = std::fs::rename(&src_file, &dst_file) {
+                tracing::warn!(
+                    "rename failed ({} → {}), trying copy: {}",
+                    src_file.display(),
+                    dst_file.display(),
+                    e
+                );
+                match std::fs::copy(&src_file, &dst_file) {
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&src_file);
+                    }
+                    Err(e2) => {
+                        tracing::error!(
+                            "Failed to move file {} → {}: {}",
+                            src_file.display(),
+                            dst_file.display(),
+                            e2
+                        );
+                        all_ok = false;
+                    }
+                }
+            }
+        }
+        if all_ok {
+            tracing::info!(
+                "Moved torrent {} from incomplete → {}",
+                req.display_name,
+                final_dest.display()
+            );
+        }
+        return all_ok;
+    }
+
+    // Try rename first (fast, same filesystem), fall back to copy.
+    if let Err(e) = std::fs::rename(&from, &to) {
+        tracing::warn!(
+            "rename failed ({} → {}), trying recursive copy: {}",
+            from.display(),
+            to.display(),
+            e
+        );
+        match copy_dir_recursive(&from, &to) {
+            Ok(_) => {
+                let _ = std::fs::remove_dir_all(&from);
+                tracing::info!(
+                    "Copied+removed torrent {} from incomplete → {}",
+                    req.display_name,
+                    final_dest.display()
+                );
+                true
+            }
+            Err(e2) => {
+                tracing::error!(
+                    "Failed to copy torrent {} → {}: {}",
+                    from.display(),
+                    to.display(),
+                    e2
+                );
+                false
+            }
+        }
+    } else {
+        tracing::info!(
+            "Moved torrent {} from incomplete → {}",
+            req.display_name,
+            final_dest.display()
+        );
+        true
+    }
+}
+
 
 /// Recursively copy a directory tree.
 fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
@@ -1942,12 +2026,95 @@ pub struct ReconcileReport {
     pub actions: Vec<ReconcileAction>,
 }
 
+impl ReconcileReport {
+    /// Recompute every summary counter from `actions`.
+    fn summarize(&mut self) {
+        let count = |status: ReconcileStatus| {
+            self.actions.iter().filter(|a| a.status == status).count()
+        };
+        let already_correct = count(ReconcileStatus::AlreadyCorrect);
+        let moved = count(ReconcileStatus::Moved);
+        let would_move = count(ReconcileStatus::WouldMove);
+        let metadata_corrected = count(ReconcileStatus::MetadataCorrected);
+        let would_correct_metadata = count(ReconcileStatus::WouldCorrectMetadata);
+        let missing = count(ReconcileStatus::Missing);
+        let errors = count(ReconcileStatus::Error);
+
+        self.total_completed = self.actions.len();
+        self.already_correct = already_correct;
+        self.moved = moved;
+        self.would_move = would_move;
+        self.metadata_corrected = metadata_corrected;
+        self.would_correct_metadata = would_correct_metadata;
+        self.missing = missing;
+        self.errors = errors;
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ReconcileSnapshot {
     info_hash: String,
     name: String,
     category: Option<String>,
     current_save_path: PathBuf,
+}
+
+/// Merge `urls` into a task's tracker list, keeping the metadata announce
+/// data in sync so piece verification / seeding use the expanded set.
+///
+/// Blank URLs are ignored and duplicates are skipped. Returns the number of
+/// trackers that were actually new.
+fn merge_tracker_list(task: &mut DownloadTask, urls: &[String]) -> usize {
+    let mut added = 0usize;
+    for url in urls {
+        let url = url.trim();
+        if url.is_empty() || task.torrent.trackers.iter().any(|t| t == url) {
+            continue;
+        }
+        task.torrent.trackers.push(url.to_string());
+        added += 1;
+    }
+
+    if added > 0 {
+        for url in urls {
+            let url = url.trim();
+            if url.is_empty() {
+                continue;
+            }
+            if task.torrent.metadata.announce.is_none() {
+                task.torrent.metadata.announce = Some(url.to_string());
+            }
+            let dominated = task
+                .torrent
+                .metadata
+                .announce_list
+                .iter()
+                .any(|tier| tier.iter().any(|t| t == url));
+            if !dominated {
+                task.torrent
+                    .metadata
+                    .announce_list
+                    .push(vec![url.to_string()]);
+            }
+        }
+    }
+
+    added
+}
+
+/// Sanitize an untrusted torrent `name` into a safe relative path, falling
+/// back to `_` when nothing survives sanitization.
+///
+/// Mirrors what `resolve_file_path` does with the name so that every place
+/// that joins a torrent name onto a save path agrees on the resulting
+/// location — and so a crafted name (`../..`, `/etc`) can never escape it.
+fn safe_name_path(name: &str) -> PathBuf {
+    let safe = super::sanitize_relative_path(Path::new(name));
+    if safe.as_os_str().is_empty() {
+        PathBuf::from("_")
+    } else {
+        safe
+    }
 }
 
 /// True iff the torrent's data is present at `save_path` — either as
@@ -2099,5 +2266,70 @@ mod tests {
         );
 
         assert!(mgr.set_display_name("nope", "x".into()).await.is_err());
+    }
+
+    /// A crafted torrent name must never escape the save directory when it
+    /// is joined onto a path.
+    #[test]
+    fn safe_name_path_contains_traversal() {
+        let base = PathBuf::from("/data");
+        for hostile in ["../..", "/etc/passwd", "..", ".", "../../../etc"] {
+            let joined = base.join(safe_name_path(hostile));
+            assert!(
+                joined.starts_with("/data"),
+                "{hostile:?} escaped the save dir as {}",
+                joined.display()
+            );
+            assert!(
+                !joined
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)),
+                "{hostile:?} left a `..` component in {}",
+                joined.display()
+            );
+        }
+    }
+
+    /// A name that sanitizes away entirely must not collapse to the save
+    /// directory itself (which always exists, and would read as "complete").
+    #[test]
+    fn safe_name_path_never_empty() {
+        assert_eq!(safe_name_path(""), PathBuf::from("_"));
+        assert_eq!(safe_name_path(".."), PathBuf::from("_"));
+        assert_eq!(safe_name_path("/"), PathBuf::from("_"));
+    }
+
+    /// Ordinary names pass through unchanged.
+    #[test]
+    fn safe_name_path_keeps_normal_names() {
+        assert_eq!(
+            safe_name_path("Some.Torrent-2024"),
+            PathBuf::from("Some.Torrent-2024")
+        );
+    }
+
+    /// Bulk-restored torrents have no file list; setting priorities on one
+    /// must fail loudly rather than silently doing nothing.
+    #[tokio::test]
+    async fn set_file_priorities_errors_without_a_file_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        let mut meta = test_metadata("dd00");
+        meta.files.clear();
+        let hash = match mgr
+            .add_torrent(meta, dir.path().to_path_buf(), "test".into(), None)
+            .await
+            .unwrap()
+        {
+            AddTorrentResult::Added(h) => h,
+            other => panic!("expected Added, got {:?}", other),
+        };
+
+        assert!(
+            mgr.set_file_priorities(&hash, vec![(0, FilePriority::Skip)])
+                .await
+                .is_err(),
+            "empty file list must be reported as a failure"
+        );
     }
 }

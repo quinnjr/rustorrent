@@ -27,6 +27,11 @@ use super::dht::DhtNode;
 use super::tracker::{AnnounceEvent, TrackerClient};
 use super::{DownloadConfig, DownloadEvent};
 
+/// Largest block a peer may ask for in a single Request message (16 KiB, the
+/// de-facto BitTorrent maximum). `length` is peer-controlled, so anything
+/// bigger is rejected instead of allocated.
+pub(crate) const MAX_REQUEST_BLOCK_SIZE: usize = 16 * 1024;
+
 /// Information the engine needs about a seeding torrent.
 #[derive(Clone)]
 pub struct SeedEntry {
@@ -425,7 +430,28 @@ impl SeedingEngine {
 
         // Calculate the absolute byte offset within the torrent.
         let abs_offset = piece_index as u64 * piece_length + begin as u64;
+
+        // `length` comes straight off the wire in a peer's Request message.
+        // Refuse anything above the standard maximum block size rather than
+        // letting a remote peer dictate a multi-gigabyte allocation.
+        if length as usize > MAX_REQUEST_BLOCK_SIZE {
+            anyhow::bail!(
+                "Peer requested oversized block: {} bytes (max {})",
+                length,
+                MAX_REQUEST_BLOCK_SIZE,
+            );
+        }
         let wanted = length as usize;
+
+        // A bulk-restored torrent has an empty file list; without file
+        // entries the loop below would fall through and return zero-filled
+        // data, silently seeding garbage to peers.
+        if metadata.files.is_empty() {
+            anyhow::bail!(
+                "No file list for {} — cannot serve piece data",
+                metadata.name,
+            );
+        }
 
         tokio::task::spawn_blocking(move || {
             let mut result = vec![0u8; wanted];
@@ -460,6 +486,15 @@ impl SeedingEngine {
                     break;
                 }
                 file_offset_cursor = file_end;
+            }
+
+            if remaining > 0 {
+                anyhow::bail!(
+                    "Requested block extends past the torrent's file data \
+                     ({} of {} bytes unread)",
+                    remaining,
+                    wanted,
+                );
             }
 
             Ok(result)
@@ -929,5 +964,102 @@ impl SeedingEngine {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::torrent::{FileInfo, FilePriority};
+
+    fn seed_entry(files: Vec<FileInfo>, total_size: u64) -> SeedEntry {
+        let metadata = TorrentMetadata {
+            info_hash: "a".repeat(40),
+            name: "Test Torrent".to_string(),
+            total_size,
+            piece_length: 16384,
+            num_pieces: 1,
+            piece_hashes: Arc::new(vec![[0u8; 20]]),
+            files,
+            is_single_file: true,
+            announce: None,
+            announce_list: vec![],
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            is_private: false,
+        };
+        SeedEntry {
+            info_hash: metadata.info_hash.clone(),
+            info_hash_bytes: [0u8; 20],
+            metadata: Arc::new(metadata),
+            save_path: PathBuf::from("/nonexistent"),
+            trackers: vec![],
+            total_size,
+            uploaded: Arc::new(RwLock::new(0)),
+            peer_count: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// A peer-supplied Request length above the 16 KiB maximum must be
+    /// rejected outright rather than driving a huge allocation.
+    #[tokio::test]
+    async fn rejects_oversized_request_length() {
+        let entry = seed_entry(
+            vec![FileInfo {
+                path: PathBuf::from("file.bin"),
+                size: 16384,
+                start_piece: 0,
+                end_piece: 0,
+                start_offset: 0,
+                priority: FilePriority::Normal,
+            }],
+            16384,
+        );
+        let err = SeedingEngine::read_piece_data(&entry, 0, 0, 1 << 30)
+            .await
+            .expect_err("oversized request must be rejected");
+        assert!(
+            err.to_string().contains("oversized"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A block exactly at the maximum size is not rejected by the cap
+    /// (it fails later, on the missing file, not on the length check).
+    #[tokio::test]
+    async fn allows_max_sized_request() {
+        let entry = seed_entry(
+            vec![FileInfo {
+                path: PathBuf::from("file.bin"),
+                size: 16384,
+                start_piece: 0,
+                end_piece: 0,
+                start_offset: 0,
+                priority: FilePriority::Normal,
+            }],
+            16384,
+        );
+        let err = SeedingEngine::read_piece_data(&entry, 0, 0, MAX_REQUEST_BLOCK_SIZE as u32)
+            .await
+            .expect_err("no file on disk");
+        assert!(
+            !err.to_string().contains("oversized"),
+            "max-size request must pass the length cap: {err}"
+        );
+    }
+
+    /// Torrents restored without a file list must not serve zero-filled
+    /// garbage to peers.
+    #[tokio::test]
+    async fn rejects_request_without_file_list() {
+        let entry = seed_entry(Vec::new(), 16384);
+        let err = SeedingEngine::read_piece_data(&entry, 0, 0, 1024)
+            .await
+            .expect_err("empty file list must be an error");
+        assert!(
+            err.to_string().contains("No file list"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -44,6 +44,12 @@ export async function createCategory(name: string): Promise<void> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name }),
   });
+  // Match api()/sse.ts: an expired session must redirect to /login rather
+  // than surface as a stray "failed to create category" error.
+  if (res.status === 401) {
+    window.location.href = "/login";
+    throw new Error("Session expired");
+  }
   if (!res.ok && res.status !== 409) {
     throw new Error((await res.text()) || "Failed to create category");
   }

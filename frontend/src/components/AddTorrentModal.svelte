@@ -3,7 +3,7 @@
   import { get } from "svelte/store";
   import { config } from "../lib/stores";
   import { parseTorrentFile, parseMagnetName } from "../lib/bencode";
-  import { pushDialog, submitAll } from "../lib/addDialogs";
+  import { pushDialog, submitDialogs } from "../lib/addDialogs";
   import type { TorrentSource, ScanPreviewResponse } from "../lib/types";
 
   export let open = false;
@@ -128,15 +128,18 @@
     }
 
     // Open one stacked dialog per torrent, prefilled with the preset category.
+    const pushedIds: number[] = [];
     for (const source of sources) {
-      pushDialog(source, presetCategory ? { category: presetCategory } : {});
+      pushedIds.push(pushDialog(source, presetCategory ? { category: presetCategory } : {}));
     }
 
     // Quick-add: when the add dialog is disabled globally, submit immediately
     // with defaults instead of showing the dialogs. Any that fail stay open
-    // so the error is visible.
+    // so the error is visible. Only submit the dialogs just pushed here —
+    // never dialogs already on the stack from an earlier add that failed and
+    // is still waiting on the user (submitDialogs, not submitAll).
     if (get(config)?.show_add_dialog === false) {
-      submitAll();
+      submitDialogs(pushedIds);
     }
 
     handleClose();

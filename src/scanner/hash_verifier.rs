@@ -69,6 +69,30 @@ impl HashVerifier {
         }
     }
     
+    /// Iterate, in file order, over the files overlapping the byte range
+    /// `[piece_start, piece_end)`, yielding `(file_info, file_offset,
+    /// file_end)`. Starts from the first candidate found via binary search
+    /// rather than scanning from file 0. Shared by `piece_overlaps_skipped`
+    /// and `read_piece_data`, which both need this same "which files does
+    /// this piece span" walk — previously duplicated between them.
+    fn overlapping_files(
+        &self,
+        piece_start: u64,
+        piece_end: u64,
+    ) -> impl Iterator<Item = (&FileInfo, u64, u64)> {
+        let start_idx = self.first_overlapping_file(piece_start);
+        self.files
+            .iter()
+            .enumerate()
+            .skip(start_idx)
+            .take_while(move |(i, _)| self.file_starts[*i] < piece_end)
+            .filter_map(move |(i, f)| {
+                let file_offset = self.file_starts[i];
+                let file_end = file_offset.saturating_add(f.size);
+                (file_end > piece_start).then_some((f, file_offset, file_end))
+            })
+    }
+
     /// Whether the piece overlaps any file marked `Skip` (not downloaded).
     fn piece_overlaps_skipped(&self, piece_index: usize) -> bool {
         let piece_start = piece_index as u64 * self.piece_length;
@@ -76,18 +100,8 @@ impl HashVerifier {
             return false;
         }
         let piece_end = piece_start.saturating_add(self.piece_length).min(self.total_size);
-        let start_idx = self.first_overlapping_file(piece_start);
-        for (i, f) in self.files.iter().enumerate().skip(start_idx) {
-            let file_offset = self.file_starts[i];
-            if file_offset >= piece_end {
-                break;
-            }
-            let file_end = file_offset.saturating_add(f.size);
-            if file_end > piece_start && f.priority == FilePriority::Skip {
-                return true;
-            }
-        }
-        false
+        self.overlapping_files(piece_start, piece_end)
+            .any(|(f, _, _)| f.priority == FilePriority::Skip)
     }
 
     /// Verify a single piece
@@ -161,42 +175,30 @@ impl HashVerifier {
         let mut data = vec![0u8; piece_size];
         let mut data_offset = 0usize;
 
-        // Start from the first file the piece overlaps (binary search) rather
-        // than scanning the whole list from offset 0 for every piece.
-        let start_idx = self.first_overlapping_file(piece_start);
-        for (i, file_info) in self.files.iter().enumerate().skip(start_idx) {
-            let file_offset = self.file_starts[i];
-            if file_offset >= piece_end {
-                break;
-            }
-            let file_end = file_offset.saturating_add(file_info.size);
+        for (file_info, file_offset, file_end) in self.overlapping_files(piece_start, piece_end) {
+            // Calculate read boundaries within this file
+            let read_start = piece_start.saturating_sub(file_offset);
 
-            // Check if this file overlaps with the piece
-            if file_end > piece_start {
-                // Calculate read boundaries within this file
-                let read_start = piece_start.saturating_sub(file_offset);
+            let read_end = if piece_end < file_end {
+                piece_end - file_offset
+            } else {
+                file_info.size
+            };
 
-                let read_end = if piece_end < file_end {
-                    piece_end - file_offset
-                } else {
-                    file_info.size
-                };
+            let read_len = (read_end - read_start) as usize;
 
-                let read_len = (read_end - read_start) as usize;
+            // Read from file
+            let file_path = crate::download::resolve_file_path(
+                &self.base_path, &self.torrent_name, &file_info.path, self.is_single_file,
+            );
 
-                // Read from file
-                let file_path = crate::download::resolve_file_path(
-                    &self.base_path, &self.torrent_name, &file_info.path, self.is_single_file,
-                );
+            let mut file = File::open(&file_path)
+                .with_context(|| format!("Failed to open: {}", file_path.display()))?;
 
-                let mut file = File::open(&file_path)
-                    .with_context(|| format!("Failed to open: {}", file_path.display()))?;
+            file.seek(SeekFrom::Start(read_start))?;
+            file.read_exact(&mut data[data_offset..data_offset + read_len])?;
 
-                file.seek(SeekFrom::Start(read_start))?;
-                file.read_exact(&mut data[data_offset..data_offset + read_len])?;
-
-                data_offset += read_len;
-            }
+            data_offset += read_len;
         }
 
         Ok(data)

@@ -458,17 +458,19 @@ pub struct BulkV2TorrentItem {
     pub sequential: bool,
     #[serde(default)]
     pub first_last_first: bool,
-    /// Accepted for forward-compat with the add dialog; enforcement (content
-    /// layout, hash-check skip) lands with the engine work.
+    /// Content layout on disk. Only `Original` is implemented; any other value
+    /// is rejected rather than silently ignored (see [`bulk_add_torrents_v2`]).
     #[serde(default)]
     pub content_layout: Option<ContentLayout>,
+    /// Skip the initial hash check. Not implemented by the download engine, so
+    /// a `true` value is rejected rather than silently ignored.
     #[serde(default)]
     pub skip_hash_check: bool,
 }
 
-/// How to lay a torrent's content out on disk. Staged: accepted and validated
-/// at the API boundary, but not yet enforced by the download engine. Mirrors
-/// the frontend `ContentLayout` union.
+/// How to lay a torrent's content out on disk. Only `Original` is supported;
+/// the other variants are parsed so the API can return a clear error instead
+/// of silently ignoring them. Mirrors the frontend `ContentLayout` union.
 #[derive(Debug, Clone, Copy, Deserialize, Default, PartialEq, Eq)]
 pub enum ContentLayout {
     #[default]
@@ -495,6 +497,26 @@ pub async fn bulk_add_torrents_v2(
     let mut errors = Vec::new();
 
     for item in &req.torrents {
+        // These two knobs have no engine support yet. Accepting and ignoring
+        // them would silently give the caller behaviour they didn't ask for, so
+        // reject the item instead.
+        if item.skip_hash_check {
+            errors.push(
+                "skip_hash_check is not supported: existing data is always hash-checked"
+                    .to_string(),
+            );
+            failed += 1;
+            continue;
+        }
+        if !matches!(item.content_layout, None | Some(ContentLayout::Original)) {
+            errors.push(
+                "content_layout is not supported: only \"Original\" layout is available"
+                    .to_string(),
+            );
+            failed += 1;
+            continue;
+        }
+
         let category = item.category.as_deref().filter(|s| !s.is_empty());
         let tags: Vec<String> = item
             .tags
@@ -616,6 +638,7 @@ pub async fn bulk_add_torrents_v2(
                 // `Some(false)` must actively PAUSE — a torrent merely left in
                 // Queued is auto-promoted to Downloading by the orchestration
                 // tick, so "add paused" wouldn't hold (in memory or on restart).
+                let mut pause_failed = false;
                 if item.auto_start.unwrap_or(auto_start) {
                     // A failed start is user-recoverable (they click play), so
                     // warn-only is fine.
@@ -628,10 +651,18 @@ pub async fn bulk_add_torrents_v2(
                     // it to the caller instead of silently reporting success.
                     tracing::warn!("Failed to pause {}: {}", hash, e);
                     errors.push(format!("Added {} but failed to pause it: {}", hash, e));
+                    pause_failed = true;
                 }
                 persist_torrent_state(&state, &hash).await;
                 maybe_register_seeding(&state, &hash).await;
-                added += 1;
+                // The torrent exists either way, but a request that asked for
+                // "add paused" and didn't get it is not a success — count it as
+                // failed so the tallies agree with `errors`.
+                if pause_failed {
+                    failed += 1;
+                } else {
+                    added += 1;
+                }
             }
             Ok(AddTorrentResult::Merged {
                 info_hash,
@@ -849,6 +880,10 @@ pub async fn verify_torrent(
 /// Status/progress/path are left untouched.  Callers typically follow
 /// up with a POST /verify to check the restored metadata against the
 /// on-disk files.
+/// Ceiling on the peer-discovery + ut_metadata exchange performed by
+/// [`refresh_torrent_metadata`].
+const METADATA_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 pub async fn refresh_torrent_metadata(
     State(state): State<AppState>,
     Path(hash): Path<String>,
@@ -913,10 +948,27 @@ pub async fn refresh_torrent_metadata(
         state.dht.clone(),
     ));
 
-    let new_meta = fetcher.fetch().await.ok_or((
-        StatusCode::GATEWAY_TIMEOUT,
-        "No peer provided valid metadata within the timeout".to_string(),
-    ))?;
+    // Peer discovery + the ut_metadata exchange are unbounded network work;
+    // without a ceiling a single request can pin a connection (and its handler
+    // task) indefinitely.
+    let new_meta = match tokio::time::timeout(METADATA_REFRESH_TIMEOUT, fetcher.fetch()).await {
+        Ok(Some(meta)) => meta,
+        Ok(None) => {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "No peer provided valid metadata within the timeout".to_string(),
+            ));
+        }
+        Err(_) => {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                format!(
+                    "Metadata fetch did not complete within {}s",
+                    METADATA_REFRESH_TIMEOUT.as_secs()
+                ),
+            ));
+        }
+    };
 
     let num_pieces = new_meta.num_pieces;
     let total_size = new_meta.total_size;
@@ -954,6 +1006,15 @@ pub async fn refresh_torrent_metadata(
     })))
 }
 
+/// Result of the blocking DB sweep performed by [`scan_missing_metadata`].
+struct ScanResult {
+    total: usize,
+    healthy: usize,
+    broken_recoverable: Vec<serde_json::Value>,
+    broken_unrecoverable: Vec<serde_json::Value>,
+    unreadable: Vec<String>,
+}
+
 /// Scan the DB for torrents with stripped piece_hashes.
 ///
 /// Returns three buckets: `broken_recoverable` (empty piece_hashes +
@@ -964,69 +1025,93 @@ pub async fn refresh_torrent_metadata(
 pub async fn scan_missing_metadata(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let states = state
-        .db
-        .load_torrent_states()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let total = states.len();
     let dht_available = state.dht.is_some();
+    let db = state.db.clone();
 
-    // load_torrent_states uses the bulk deserializer which strips
-    // piece_hashes to save memory — re-read each record individually
-    // to inspect real state.  Trackers live on the bulk struct so
-    // they survive, but piece_hashes require the full load.
-    let mut broken_recoverable = Vec::new();
-    let mut broken_unrecoverable = Vec::new();
-    let mut healthy = 0usize;
-    let mut unreadable = Vec::new();
+    // Every step below is synchronous redb work (a full table scan plus a
+    // multi-MB deserialize per broken record) — it must not run on an async
+    // executor thread or it stalls every other request.
+    let scan = tokio::task::spawn_blocking(move || -> anyhow::Result<ScanResult> {
+        let states = db.load_torrent_states()?;
+        let total = states.len();
 
-    // Cheap one-pass probe of piece-hash presence. Only the (typically few)
-    // records that lack hashes get a full deserialize below; the healthy
-    // majority never pays the multi-MB parse cost.
-    let presence: std::collections::HashMap<String, bool> = state
-        .db
-        .scan_piece_hash_presence()
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .into_iter()
-        .collect();
+        // load_torrent_states uses the bulk deserializer which strips
+        // piece_hashes to save memory — re-read each record individually
+        // to inspect real state.  Trackers live on the bulk struct so
+        // they survive, but piece_hashes require the full load.
+        let mut broken_recoverable = Vec::new();
+        let mut broken_unrecoverable = Vec::new();
+        let mut healthy = 0usize;
+        let mut unreadable = Vec::new();
 
-    for st in &states {
-        if presence.get(&st.info_hash).copied().unwrap_or(false) {
-            healthy += 1;
-            continue;
-        }
+        // Cheap one-pass probe of piece-hash presence. Only the (typically few)
+        // records that lack hashes get a full deserialize below; the healthy
+        // majority never pays the multi-MB parse cost.
+        let presence: std::collections::HashMap<String, bool> =
+            db.scan_piece_hash_presence()?.into_iter().collect();
 
-        // No piece hashes — load the full record only for these to inspect
-        // metadata trackers for the recoverable/unrecoverable classification.
-        let metadata_has_trackers = match state.db.load_torrent_state(&st.info_hash) {
-            Ok(Some(full)) => full
-                .metadata
-                .as_ref()
-                .map(|m| !m.all_trackers().is_empty())
-                .unwrap_or(false),
-            Ok(None) => {
-                unreadable.push(st.info_hash.clone());
+        for st in &states {
+            if presence.get(&st.info_hash).copied().unwrap_or(false) {
+                healthy += 1;
                 continue;
             }
-            Err(e) => {
-                tracing::warn!("scan: failed to load {}: {}", st.info_hash, e);
-                unreadable.push(st.info_hash.clone());
-                continue;
-            }
-        };
 
-        let has_trackers = !st.trackers.is_empty() || metadata_has_trackers;
-        let entry = serde_json::json!({
-            "info_hash": st.info_hash,
-            "name": st.name,
-            "trackers": st.trackers.len(),
-        });
-        if has_trackers || dht_available {
-            broken_recoverable.push(entry);
-        } else {
-            broken_unrecoverable.push(entry);
+            // No piece hashes — load the full record only for these to inspect
+            // metadata trackers for the recoverable/unrecoverable classification.
+            let metadata_has_trackers = match db.load_torrent_state(&st.info_hash) {
+                Ok(Some(full)) => full
+                    .metadata
+                    .as_ref()
+                    .map(|m| !m.all_trackers().is_empty())
+                    .unwrap_or(false),
+                Ok(None) => {
+                    unreadable.push(st.info_hash.clone());
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!("scan: failed to load {}: {}", st.info_hash, e);
+                    unreadable.push(st.info_hash.clone());
+                    continue;
+                }
+            };
+
+            let has_trackers = !st.trackers.is_empty() || metadata_has_trackers;
+            let entry = serde_json::json!({
+                "info_hash": st.info_hash,
+                "name": st.name,
+                "trackers": st.trackers.len(),
+            });
+            if has_trackers || dht_available {
+                broken_recoverable.push(entry);
+            } else {
+                broken_unrecoverable.push(entry);
+            }
         }
-    }
+
+        Ok(ScanResult {
+            total,
+            healthy,
+            broken_recoverable,
+            broken_unrecoverable,
+            unreadable,
+        })
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Scan task panicked: {}", e),
+        )
+    })?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let ScanResult {
+        total,
+        healthy,
+        broken_recoverable,
+        broken_unrecoverable,
+        unreadable,
+    } = scan;
 
     Ok(Json(serde_json::json!({
         "total": total,
@@ -1067,15 +1152,20 @@ pub async fn reconcile_save_paths(
     if !dry_run {
         // Persist any torrents that were actually touched so the new
         // save_paths survive a restart.  Dry-run mode never mutates
-        // anything, so there's nothing to persist.
-        for action in &report.actions {
-            if matches!(
-                action.status,
-                ReconcileStatus::Moved | ReconcileStatus::MetadataCorrected
-            ) {
-                persist_torrent_state(&state, &action.info_hash).await;
-            }
-        }
+        // anything, so there's nothing to persist.  One transaction for the
+        // whole sweep instead of an fsync per moved torrent.
+        let touched: Vec<String> = report
+            .actions
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.status,
+                    ReconcileStatus::Moved | ReconcileStatus::MetadataCorrected
+                )
+            })
+            .map(|a| a.info_hash.clone())
+            .collect();
+        persist_torrent_states(&state, &touched).await;
     }
 
     tracing::info!(
@@ -1113,6 +1203,35 @@ async fn persist_torrent_state(state: &AppState, info_hash: &str) {
         if let Err(e) = state.db.save_torrent_state(&torrent_state) {
             tracing::warn!("Failed to persist torrent state for {}: {}", info_hash, e);
         }
+    }
+}
+
+/// Helper: persist several torrents' current state in one transaction.
+///
+/// Same final-save-path rule as [`persist_torrent_state`], but a single
+/// committed write instead of one fsync per torrent — meaningfully faster for
+/// the bulk paths (imports, reconcile sweeps).
+async fn persist_torrent_states(state: &AppState, info_hashes: &[String]) {
+    if info_hashes.is_empty() {
+        return;
+    }
+    let mut batch = Vec::with_capacity(info_hashes.len());
+    for info_hash in info_hashes {
+        if let Some(torrent) = state.download_manager.get_torrent(info_hash).await {
+            let save_path = state
+                .download_manager
+                .get_final_save_path(info_hash)
+                .await
+                .unwrap_or_else(|| torrent.save_path.clone());
+            let completed = torrent.progress >= 1.0;
+            batch.push(TorrentState::from_managed(&torrent, save_path, completed));
+        }
+    }
+    if batch.is_empty() {
+        return;
+    }
+    if let Err(e) = state.db.save_torrent_states(&batch) {
+        tracing::warn!("Failed to persist {} torrent state(s): {}", batch.len(), e);
     }
 }
 
@@ -1300,6 +1419,10 @@ pub async fn import_qbittorrent(
         )
     })?;
 
+    // Collect the touched hashes and flush them in one transaction after the
+    // loop rather than fsyncing once per imported torrent.
+    let mut to_persist: Vec<String> = Vec::new();
+
     for (qbt, parsed) in result.torrents.iter().zip(parsed_all) {
         let metadata = match parsed {
             Some(Ok(md)) => Some(md),
@@ -1349,7 +1472,7 @@ pub async fn import_qbittorrent(
                 .await
             {
                 Ok(AddTorrentResult::Added(hash)) => {
-                    persist_torrent_state(&state, &hash).await;
+                    to_persist.push(hash);
                     imported += 1;
                 }
                 Ok(AddTorrentResult::Merged {
@@ -1357,7 +1480,7 @@ pub async fn import_qbittorrent(
                     new_trackers,
                 }) => {
                     if new_trackers > 0 {
-                        persist_torrent_state(&state, &info_hash).await;
+                        to_persist.push(info_hash);
                     }
                     merged += 1;
                 }
@@ -1367,6 +1490,8 @@ pub async fn import_qbittorrent(
             }
         }
     }
+
+    persist_torrent_states(&state, &to_persist).await;
 
     Ok(Json(ImportResponse {
         imported,
@@ -1548,7 +1673,9 @@ fn validate_category_paths(
     let has_traversal = |s: &str| Path::new(s).components().any(|c| c == Component::ParentDir);
 
     if let Some(sub) = save_subpath.filter(|s| !s.is_empty()) {
-        if sub.contains('\\') || has_traversal(sub) || Path::new(sub).is_absolute() {
+        // Identical predicate to a category name: relative, no traversal, no
+        // backslashes — reuse the helper instead of restating it.
+        if validate_category_name(sub).is_err() {
             return Err((
                 StatusCode::BAD_REQUEST,
                 "save_subpath must be a relative path without '..'".to_string(),
@@ -1761,21 +1888,40 @@ pub async fn remove_category(
     let mut batch: Vec<TorrentState> = Vec::new();
     for t in &torrents {
         if t.category.as_deref() == Some(name.as_str()) {
-            let _ = state
+            // `save_path` may currently point at the incomplete directory; the
+            // torrent's *final* destination is what must be kept and persisted,
+            // otherwise a restart would resume from the staging path.
+            let final_path = state
                 .download_manager
-                .set_category(&t.info_hash, None, t.save_path.clone())
-                .await;
+                .get_final_save_path(&t.info_hash)
+                .await
+                .unwrap_or_else(|| t.save_path.clone());
+
+            if let Err(e) = state
+                .download_manager
+                .set_category(&t.info_hash, None, final_path.clone())
+                .await
+            {
+                tracing::warn!("Failed to clear category on {}: {}", t.info_hash, e);
+            }
 
             // Build the updated persisted record from the in-memory torrent
             // (piece_hashes are merged back on write for stripped records),
             // and flush all of them in a single transaction below.
-            let mut ts = TorrentState::from_managed(t, t.save_path.clone(), t.progress >= 1.0);
+            let mut ts = TorrentState::from_managed(t, final_path, t.progress >= 1.0);
             ts.category = None;
             batch.push(ts);
         }
     }
     if !batch.is_empty() {
-        let _ = state.db.save_torrent_states(&batch);
+        if let Err(e) = state.db.save_torrent_states(&batch) {
+            tracing::warn!(
+                "Failed to persist {} torrent(s) after removing category \"{}\": {}",
+                batch.len(),
+                name,
+                e
+            );
+        }
     }
 
     Ok(Json(serde_json::json!({
@@ -1827,11 +1973,30 @@ pub async fn set_torrent_category(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    // Persist the change
-    if let Ok(Some(mut ts)) = state.db.get_torrent_state(&hash) {
-        ts.category = category.clone();
-        ts.save_path = new_save_path.clone();
-        let _ = state.db.save_torrent_state(&ts);
+    // Persist the change. A missing or unreadable record means the new
+    // category would silently vanish on restart, so never swallow it.
+    match state.db.get_torrent_state(&hash) {
+        Ok(Some(mut ts)) => {
+            ts.category = category.clone();
+            ts.save_path = new_save_path.clone();
+            if let Err(e) = state.db.save_torrent_state(&ts) {
+                tracing::warn!("Failed to persist category change for {}: {}", hash, e);
+            }
+        }
+        Ok(None) => {
+            // No persisted record yet — write one from live state instead of
+            // dropping the change on the floor.
+            tracing::warn!(
+                "No persisted record for {} when setting category; writing one from live state",
+                hash
+            );
+            persist_torrent_state(&state, &hash).await;
+        }
+        Err(e) => tracing::warn!(
+            "Could not read persisted record for {} (category change not saved): {}",
+            hash,
+            e
+        ),
     }
 
     Ok(Json(serde_json::json!({
@@ -1907,11 +2072,28 @@ pub async fn edit_torrent(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
 
-    // Persist
-    if let Ok(Some(mut ts)) = state.db.get_torrent_state(&hash) {
-        ts.category = category.clone();
-        ts.save_path = save_path.clone();
-        let _ = state.db.save_torrent_state(&ts);
+    // Persist. Skipping this silently would leave the edit in memory only, so
+    // report every branch that fails to write.
+    match state.db.get_torrent_state(&hash) {
+        Ok(Some(mut ts)) => {
+            ts.category = category.clone();
+            ts.save_path = save_path.clone();
+            if let Err(e) = state.db.save_torrent_state(&ts) {
+                tracing::warn!("Failed to persist edit for {}: {}", hash, e);
+            }
+        }
+        Ok(None) => {
+            tracing::warn!(
+                "No persisted record for {} when editing; writing one from live state",
+                hash
+            );
+            persist_torrent_state(&state, &hash).await;
+        }
+        Err(e) => tracing::warn!(
+            "Could not read persisted record for {} (edit not saved): {}",
+            hash,
+            e
+        ),
     }
 
     Ok(Json(serde_json::json!({
@@ -1928,6 +2110,28 @@ pub struct AddTrackersRequest {
     pub trackers: Vec<String>,
 }
 
+/// Validate a tracker announce URL.
+///
+/// Accepts only the schemes BitTorrent trackers actually speak (`http`,
+/// `https`, `udp`) and requires a parseable URL with a host.
+fn validate_tracker_url(url: &str) -> Result<(), String> {
+    let parsed =
+        url::Url::parse(url).map_err(|e| format!("Invalid tracker URL \"{}\": {}", url, e))?;
+    match parsed.scheme() {
+        "http" | "https" | "udp" => {}
+        other => {
+            return Err(format!(
+                "Unsupported tracker scheme \"{}\" in \"{}\" (expected http, https or udp)",
+                other, url
+            ));
+        }
+    }
+    if parsed.host_str().unwrap_or("").is_empty() {
+        return Err(format!("Tracker URL \"{}\" has no host", url));
+    }
+    Ok(())
+}
+
 /// Merge a list of tracker URLs into a torrent's announce list.
 ///
 /// Returns `{ added, total }` — the number of newly inserted URLs and
@@ -1942,9 +2146,28 @@ pub async fn add_torrent_trackers(
     Path(hash): Path<String>,
     Json(req): Json<AddTrackersRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Reject junk before it is merged into the announce list and persisted —
+    // an unparseable or non-tracker URL would otherwise fail forever on every
+    // announce cycle.
+    let mut trackers: Vec<String> = Vec::with_capacity(req.trackers.len());
+    for raw in &req.trackers {
+        let url = raw.trim();
+        if url.is_empty() {
+            continue;
+        }
+        validate_tracker_url(url).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        trackers.push(url.to_string());
+    }
+    if trackers.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "No tracker URLs provided".to_string(),
+        ));
+    }
+
     let added = state
         .download_manager
-        .merge_tracker_urls(&hash, &req.trackers)
+        .merge_tracker_urls(&hash, &trackers)
         .await
         .ok_or((StatusCode::NOT_FOUND, "Torrent not found".to_string()))?;
 
@@ -2250,6 +2473,18 @@ mod tests {
     }
 
     #[test]
+    fn validate_tracker_url_accepts_bittorrent_schemes_only() {
+        assert!(validate_tracker_url("http://tracker.example/announce").is_ok());
+        assert!(validate_tracker_url("https://tracker.example:443/announce").is_ok());
+        assert!(validate_tracker_url("udp://tracker.example:6969/announce").is_ok());
+        assert!(validate_tracker_url("ftp://tracker.example/announce").is_err());
+        assert!(validate_tracker_url("javascript:alert(1)").is_err());
+        assert!(validate_tracker_url("not a url").is_err());
+        assert!(validate_tracker_url("").is_err());
+        assert!(validate_tracker_url("http://").is_err());
+    }
+
+    #[test]
     fn validate_category_name_rejects_traversal_and_absolute() {
         assert!(validate_category_name("Movies").is_ok());
         assert!(validate_category_name("Movies/HD").is_ok());
@@ -2292,6 +2527,7 @@ mod tests {
             seeding_engine,
             dht: None,
             auth,
+            shutdown_rx: crate::web::inert_shutdown(),
         };
         (dir, state)
     }

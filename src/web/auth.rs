@@ -129,20 +129,31 @@ impl AuthState {
 }
 
 /// Load the HS256 secret from `path`, or generate + persist a new one.
+///
+/// An existing file is only trusted when it is a *regular* file (never a
+/// symlink), owned by the current effective uid, and at least 32 bytes long.
+/// Anything else is refused and regenerated — a secret an attacker can read
+/// or replace lets them forge admin tokens.
 fn load_or_create_secret(path: &PathBuf) -> Vec<u8> {
-    if let Ok(data) = std::fs::read(path) {
-        if data.len() >= 32 {
-            tracing::debug!("Loaded JWT secret from {}", path.display());
-            // Tighten permissions on an existing secret that a previous version
-            // (or an attacker pre-creating the path) may have left world-readable.
-            tighten_secret_perms(path);
-            return data;
+    match read_existing_secret(path) {
+        Ok(Some(secret)) => return secret,
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(
+                "Refusing existing JWT secret at {} ({}) — regenerating",
+                path.display(),
+                e
+            );
+            // The path is untrustworthy: unlink it so the `create_new` below
+            // cannot be defeated by a pre-created file or symlink.
+            if let Err(e) = std::fs::remove_file(path) {
+                tracing::warn!(
+                    "Could not remove untrusted JWT secret {}: {}",
+                    path.display(),
+                    e
+                );
+            }
         }
-        tracing::warn!(
-            "JWT secret file {} is too short ({} bytes), regenerating",
-            path.display(),
-            data.len()
-        );
     }
 
     // Generate a new 32-byte random secret.
@@ -157,7 +168,13 @@ fn load_or_create_secret(path: &PathBuf) -> Vec<u8> {
         let _ = std::fs::create_dir_all(parent);
     }
     match write_secret_file(path, &secret) {
-        Ok(()) => tracing::info!("Generated new JWT secret at {}", path.display()),
+        Ok(()) => {
+            // `create_new` + `.mode(0600)` already lands the right bits, but a
+            // restrictive umask/ACL or a non-Unix filesystem can still leave it
+            // wrong — verify and tighten after writing.
+            tighten_secret_perms(path);
+            tracing::info!("Generated new JWT secret at {}", path.display());
+        }
         Err(e) => tracing::warn!(
             "Failed to persist JWT secret to {} (tokens will not survive restart): {}",
             path.display(),
@@ -168,7 +185,63 @@ fn load_or_create_secret(path: &PathBuf) -> Vec<u8> {
     secret
 }
 
+/// Read and validate a pre-existing secret file.
+///
+/// - `Ok(None)`   — no file exists; the caller should generate one.
+/// - `Ok(Some(_))` — the file is trustworthy and its contents are returned.
+/// - `Err(_)`     — the file exists but is unusable (symlink, not a regular
+///   file, wrong owner, too short); the caller must regenerate.
+fn read_existing_secret(path: &PathBuf) -> Result<Option<Vec<u8>>, String> {
+    // `symlink_metadata` does NOT follow symlinks, so a planted link is
+    // detected instead of silently traversed.
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot stat: {}", e)),
+    };
+
+    if meta.file_type().is_symlink() {
+        return Err("path is a symlink".to_string());
+    }
+    if !meta.is_file() {
+        return Err("path is not a regular file".to_string());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: `geteuid` is always safe — it takes no arguments and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(format!(
+                "owned by uid {} but we run as uid {}",
+                meta.uid(),
+                euid
+            ));
+        }
+        if meta.nlink() > 1 {
+            return Err(format!("has {} hard links", meta.nlink()));
+        }
+    }
+
+    // Permissions may be too loose (an older version wrote 0644, or the umask
+    // was permissive) — that is recoverable, so tighten rather than refuse.
+    tighten_secret_perms(path);
+
+    let data = std::fs::read(path).map_err(|e| format!("cannot read: {}", e))?;
+    if data.len() < 32 {
+        return Err(format!("too short ({} bytes)", data.len()));
+    }
+
+    tracing::debug!("Loaded JWT secret from {}", path.display());
+    Ok(Some(data))
+}
+
 /// Write the secret file with mode 0600 on Unix (owner read/write only).
+///
+/// Uses `create_new` + `O_NOFOLLOW` so an attacker cannot win the race by
+/// pre-creating the path (or a symlink to somewhere else) and thereby learn
+/// or control the signing key.
 fn write_secret_file(path: &PathBuf, secret: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -176,15 +249,22 @@ fn write_secret_file(path: &PathBuf, secret: &[u8]) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         let mut file = std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(path)?;
-        file.write_all(secret)
+        file.write_all(secret)?;
+        file.sync_all()
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(path, secret)
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        file.write_all(secret)?;
+        file.sync_all()
     }
 }
 
@@ -194,11 +274,20 @@ fn tighten_secret_perms(path: &PathBuf) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(path) {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if !meta.is_file() {
+                return;
+            }
             let mode = meta.permissions().mode() & 0o777;
             if mode != 0o600 {
-                if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
-                    tracing::warn!("Could not tighten permissions on JWT secret {}: {}", path.display(), e);
+                if let Err(e) =
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                {
+                    tracing::warn!(
+                        "Could not tighten permissions on JWT secret {}: {}",
+                        path.display(),
+                        e
+                    );
                 } else {
                     tracing::info!("Tightened JWT secret {} to mode 0600", path.display());
                 }
@@ -206,7 +295,9 @@ fn tighten_secret_perms(path: &PathBuf) {
         }
     }
     #[cfg(not(unix))]
-    { let _ = path; }
+    {
+        let _ = path;
+    }
 }
 
 /// Current Unix timestamp in seconds.
@@ -285,5 +376,89 @@ pub async fn require_auth(
             .header(header::LOCATION, "/login")
             .body(Body::empty())
             .unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_and_reloads_a_stable_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jwt_secret.key");
+
+        let first = load_or_create_secret(&path);
+        assert_eq!(first.len(), 32);
+        // A second load must reuse the persisted key so tokens survive restarts.
+        assert_eq!(first, load_or_create_secret(&path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_secret_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jwt_secret.key");
+        load_or_create_secret(&path);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loose_permissions_are_tightened_on_load() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jwt_secret.key");
+        std::fs::write(&path, vec![7u8; 32]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let secret = load_or_create_secret(&path);
+        assert_eq!(secret, vec![7u8; 32]);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_secret_is_refused_and_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("planted.key");
+        std::fs::write(&target, vec![9u8; 64]).unwrap();
+        let path = dir.path().join("jwt_secret.key");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let secret = load_or_create_secret(&path);
+        // The attacker-controlled bytes must NOT become the signing key, and
+        // the symlink must be gone (replaced by a real file we own).
+        assert_ne!(secret, vec![9u8; 64]);
+        assert_eq!(secret.len(), 32);
+        assert!(!std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        // The link target is left untouched.
+        assert_eq!(std::fs::read(&target).unwrap(), vec![9u8; 64]);
+    }
+
+    #[test]
+    fn short_secret_is_regenerated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jwt_secret.key");
+        std::fs::write(&path, b"tooshort").unwrap();
+
+        let secret = load_or_create_secret(&path);
+        assert_eq!(secret.len(), 32);
+        assert_eq!(std::fs::read(&path).unwrap(), secret);
+    }
+
+    #[test]
+    fn login_round_trips_a_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = AuthState::new(Some("hunter2".to_string()), dir.path().join("jwt.key"));
+        assert!(auth.is_enabled());
+        assert!(auth.login("wrong").is_none());
+        let token = auth.login("hunter2").expect("correct password");
+        let claims = auth.validate_token(&token).expect("valid token");
+        assert_eq!(claims.sub, "admin");
+        assert!(!auth.needs_refresh(&claims));
     }
 }

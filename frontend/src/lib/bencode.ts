@@ -7,23 +7,44 @@ const DECODER = new TextDecoder();
 const ENCODER = new TextEncoder();
 
 function decode(buf: Uint8Array, offset: number): [BValue, number] {
+  // Every branch below eventually indexes `buf` or slices it; on truncated
+  // or malformed input those can return -1/NaN/undefined, which — left
+  // unchecked — either loops forever (`pos` never reaches `buf[pos] === 0x65`
+  // because `pos` is NaN) or recurses on a bogus offset. Fail fast with a
+  // descriptive error instead.
+  if (!Number.isInteger(offset) || offset < 0 || offset >= buf.length) {
+    throw new Error("Malformed bencode: unexpected end of data");
+  }
   const ch = buf[offset];
 
   if (ch === 0x69) {
     // 'i' — integer
     const end = buf.indexOf(0x65, offset + 1); // 'e'
+    if (end === -1) {
+      throw new Error("Malformed bencode: unterminated integer");
+    }
     const str = DECODER.decode(buf.slice(offset + 1, end));
-    return [parseInt(str, 10), end + 1];
+    const value = parseInt(str, 10);
+    if (!Number.isFinite(value)) {
+      throw new Error(`Malformed bencode: invalid integer "${str}"`);
+    }
+    return [value, end + 1];
   }
 
   if (ch === 0x6c) {
     // 'l' — list
     const list: BValue[] = [];
     let pos = offset + 1;
-    while (buf[pos] !== 0x65) {
+    while (pos < buf.length && buf[pos] !== 0x65) {
       const [val, next] = decode(buf, pos);
+      if (!Number.isInteger(next) || next <= pos) {
+        throw new Error("Malformed bencode: list entry failed to advance");
+      }
       list.push(val);
       pos = next;
+    }
+    if (pos >= buf.length) {
+      throw new Error("Malformed bencode: unterminated list");
     }
     return [list, pos + 1];
   }
@@ -32,21 +53,45 @@ function decode(buf: Uint8Array, offset: number): [BValue, number] {
     // 'd' — dictionary
     const dict: BDict = new Map();
     let pos = offset + 1;
-    while (buf[pos] !== 0x65) {
+    while (pos < buf.length && buf[pos] !== 0x65) {
       const [key, kNext] = decode(buf, pos);
+      if (!(key instanceof Uint8Array)) {
+        throw new Error("Malformed bencode: dictionary key must be a byte string");
+      }
       const [val, vNext] = decode(buf, kNext);
-      dict.set(DECODER.decode(key as Uint8Array), val);
+      if (!Number.isInteger(vNext) || vNext <= pos) {
+        throw new Error("Malformed bencode: dictionary entry failed to advance");
+      }
+      dict.set(DECODER.decode(key), val);
       pos = vNext;
+    }
+    if (pos >= buf.length) {
+      throw new Error("Malformed bencode: unterminated dictionary");
     }
     return [dict, pos + 1];
   }
 
   // byte string: <length>:<data>
+  if (ch < 0x30 || ch > 0x39) {
+    throw new Error(
+      `Malformed bencode: unexpected byte 0x${ch.toString(16)} at offset ${offset}`,
+    );
+  }
   const colonIdx = buf.indexOf(0x3a, offset);
+  if (colonIdx === -1) {
+    throw new Error("Malformed bencode: unterminated byte string length");
+  }
   const lenStr = DECODER.decode(buf.slice(offset, colonIdx));
   const len = parseInt(lenStr, 10);
+  if (!Number.isFinite(len) || len < 0) {
+    throw new Error(`Malformed bencode: invalid byte string length "${lenStr}"`);
+  }
   const start = colonIdx + 1;
-  return [buf.slice(start, start + len), start + len];
+  const end = start + len;
+  if (end > buf.length) {
+    throw new Error("Malformed bencode: byte string exceeds buffer length");
+  }
+  return [buf.slice(start, end), end];
 }
 
 function findInfoSpan(buf: Uint8Array): [number, number] | null {
