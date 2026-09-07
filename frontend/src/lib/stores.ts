@@ -76,7 +76,8 @@ export const filterCounts = derived(
       Error: 0,
     };
     for (const t of $torrents) {
-      if (t.status === "Downloading") counts.Downloading++;
+      if (t.status === "Downloading" || t.status === "Fetching Metadata")
+        counts.Downloading++;
       else if (t.status === "Seeding") counts.Seeding++;
       else if (
         t.status === "Completed" ||
@@ -107,7 +108,8 @@ export const filteredTorrents = derived(
       list = list.filter(
         (t) =>
           t.status === $filter ||
-          (t.status === "Already Complete" && $filter === "Completed"),
+          (t.status === "Already Complete" && $filter === "Completed") ||
+          (t.status === "Fetching Metadata" && $filter === "Downloading"),
       );
     }
 

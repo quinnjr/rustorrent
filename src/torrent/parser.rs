@@ -39,6 +39,37 @@ pub(crate) fn sanitize_torrent_name(name: &str) -> String {
     }
 }
 
+/// Decode a 32-character RFC 4648 base32 info hash into its canonical
+/// 40-character hex form.
+///
+/// Magnet links in the wild carry either form, but everything downstream —
+/// the database key, `info_hash_to_bytes`, the tracker announce, the peer
+/// handshake — assumes hex. Accepting base32 without converting it (as this
+/// used to) produced a torrent that could never announce, never handshake and
+/// never fetch metadata, with no error anywhere.
+pub(crate) fn base32_info_hash_to_hex(value: &str) -> Option<String> {
+    if value.len() != 32 {
+        return None;
+    }
+    let mut bits: u32 = 0;
+    let mut nbits: u32 = 0;
+    let mut out = Vec::with_capacity(20);
+    for c in value.chars() {
+        let v: u32 = match c.to_ascii_uppercase() {
+            ch @ 'A'..='Z' => ch as u32 - 'A' as u32,
+            ch @ '2'..='7' => ch as u32 - '2' as u32 + 26,
+            _ => return None,
+        };
+        bits = (bits << 5) | v;
+        nbits += 5;
+        if nbits >= 8 {
+            nbits -= 8;
+            out.push(((bits >> nbits) & 0xFF) as u8);
+        }
+    }
+    (out.len() == 20).then(|| hex::encode(out))
+}
+
 /// Reject nonsensical or hostile piece lengths before any piece math.
 fn validate_piece_length(piece_length: u64) -> Result<()> {
     if piece_length == 0 || piece_length > MAX_PIECE_LENGTH {
@@ -115,11 +146,15 @@ impl TorrentParser {
         // torrent under an unusable identifier.
         let is_hex40 = info_hash.len() == 40
             && info_hash.bytes().all(|b| b.is_ascii_hexdigit());
-        let is_base32 = info_hash.len() == 32
-            && info_hash.bytes().all(|b| b.is_ascii_alphanumeric());
-        if !is_hex40 && !is_base32 {
+        let info_hash = if is_hex40 {
+            info_hash
+        } else if let Some(hex) = base32_info_hash_to_hex(&info_hash) {
+            // Normalise to hex immediately: a base32 hash that reaches the
+            // rest of the system is unusable everywhere it is needed.
+            hex
+        } else {
             anyhow::bail!("Unsupported magnet info hash format: {}", info_hash);
-        }
+        };
 
         // `dn` is attacker-controlled and ends up in filesystem paths, so
         // sanitize it before it enters the metadata.
@@ -527,5 +562,53 @@ mod tests {
             // Empty torrent: count check is skipped.
             assert!(validate_hash_count(100, 0, 0).is_ok());
         }
+    }
+
+    #[test]
+    fn base32_magnet_hash_is_normalised_to_hex() {
+        // "MFRGGZDFMZTWQ2LKNNWG23TPOBYQ====" style hashes appear in the wild.
+        // Everything downstream (the DB key, info_hash_to_bytes, the tracker
+        // announce, the peer handshake) assumes hex, so the conversion must
+        // happen at parse time or the torrent silently never works.
+        let hex = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+        let bytes = hex::decode(hex).unwrap();
+
+        // Encode those 20 bytes as RFC 4648 base32 by hand.
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let mut bits: u32 = 0;
+        let mut nbits: u32 = 0;
+        let mut b32 = String::new();
+        for byte in &bytes {
+            bits = (bits << 8) | *byte as u32;
+            nbits += 8;
+            while nbits >= 5 {
+                nbits -= 5;
+                b32.push(ALPHABET[((bits >> nbits) & 0x1F) as usize] as char);
+            }
+        }
+        assert_eq!(b32.len(), 32);
+
+        let parsed = TorrentParser::parse_magnet(&format!("magnet:?xt=urn:btih:{}", b32))
+            .expect("a base32 magnet must parse");
+        assert_eq!(parsed.info_hash, hex, "base32 must be normalised to hex");
+
+        // Lower-case base32 is equally acceptable in a URI.
+        let parsed_lower =
+            TorrentParser::parse_magnet(&format!("magnet:?xt=urn:btih:{}", b32.to_lowercase()))
+                .expect("lower-case base32 must parse");
+        assert_eq!(parsed_lower.info_hash, hex);
+    }
+
+    #[test]
+    fn magnet_hashes_that_are_neither_hex40_nor_base32_are_rejected() {
+        for bad in [
+            "magnet:?xt=urn:btih:tooshort",
+            "magnet:?xt=urn:btih:01234567890123456789012345678901234567890",
+            "magnet:?xt=urn:btmh:1220abcdef",
+        ] {
+            assert!(TorrentParser::parse_magnet(bad).is_err(), "must reject {}", bad);
+        }
+        // '1', '8' and '9' are not in the base32 alphabet.
+        assert!(TorrentParser::parse_magnet("magnet:?xt=urn:btih:11111111111111111111111111111111").is_err());
     }
 }

@@ -24,6 +24,11 @@ pub enum CompletionStatus {
     },
     /// No files present
     Missing,
+    /// Nothing could be checked because the torrent has no file list yet —
+    /// a magnet waiting on BEP 9 metadata, or a record whose file list was
+    /// stripped during a bulk restore. Distinct from `Complete`: "nothing to
+    /// check" is not "everything is here".
+    Unknown,
     /// Error during scan
     Error(String),
 }
@@ -42,6 +47,7 @@ impl std::fmt::Display for CompletionStatus {
                 write!(f, "Partial ({}/{} files, {}%)", present, total, percent)
             }
             Self::Missing => write!(f, "Missing"),
+            Self::Unknown => write!(f, "Unknown (no file list)"),
             Self::Error(msg) => write!(f, "Error: {}", msg),
         }
     }

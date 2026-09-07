@@ -8,6 +8,9 @@
   export let selected: boolean;
 
   const isPaused = () => torrent.status === "Paused";
+  // No pieces exist yet while metadata is still being fetched, so a hash
+  // verification pass has nothing to check.
+  const isFetchingMetadata = () => torrent.status === "Fetching Metadata";
 </script>
 
 <tr
@@ -103,8 +106,11 @@
       </button>
       <button
         type="button"
-        class="p-1.5 rounded text-gray-400 hover:text-gray-200 transition"
-        title="Verify"
+        class="p-1.5 rounded transition {isFetchingMetadata()
+          ? 'text-gray-600 cursor-not-allowed'
+          : 'text-gray-400 hover:text-gray-200'}"
+        title={isFetchingMetadata() ? "Verify (unavailable until metadata is fetched)" : "Verify"}
+        disabled={isFetchingMetadata()}
         on:click|stopPropagation={() => verifyTorrent(torrent.info_hash)}
       >
         <i class="fa-solid fa-magnifying-glass"></i>

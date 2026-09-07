@@ -115,15 +115,39 @@ async fn main() -> anyhow::Result<()> {
             // keep their (bad) key so a later run can retry them.
             let mut bad_hashes: Vec<String> = Vec::new();
             let mut unmigrated_hashes: Vec<String> = Vec::new();
+            let mut normalized_records = 0usize;
 
             for state in torrent_states {
                 let needs_fix = state.info_hash.len() == 80;
                 match download_manager.restore_torrent(&state).await {
-                    Ok(()) => {
+                    Ok(outcome) => {
                         restored += 1;
                         if needs_fix {
                             hashes_fixed += 1;
                             bad_hashes.push(state.info_hash.clone());
+                        }
+                        // An older build stamped completion on metadata-less
+                        // magnets. `restore_torrent` corrects the in-memory
+                        // copy; rewrite the row so the correction sticks
+                        // instead of being re-read (and re-applied) forever.
+                        if outcome.normalized_bogus_completion {
+                            if let Some(t) = download_manager.get_torrent(&state.info_hash).await {
+                                let save_path = download_manager
+                                    .get_final_save_path(&state.info_hash)
+                                    .await
+                                    .unwrap_or_else(|| t.save_path.clone());
+                                let corrected =
+                                    config::TorrentState::from_managed(&t, save_path, false);
+                                if let Err(e) = database.save_torrent_state(&corrected) {
+                                    tracing::warn!(
+                                        "Failed to rewrite normalised record for {}: {}",
+                                        state.info_hash,
+                                        e,
+                                    );
+                                } else {
+                                    normalized_records += 1;
+                                }
+                            }
                         }
                         tracing::debug!("  {} ({})", state.name, state.info_hash);
                     }
@@ -142,6 +166,12 @@ async fn main() -> anyhow::Result<()> {
                      left untouched in the database (will retry next start): {}",
                     unmigrated_hashes.len(),
                     unmigrated_hashes.join(", ")
+                );
+            }
+            if normalized_records > 0 {
+                tracing::info!(
+                    "Cleared bogus completion on {} metadata-less torrent(s) in the database",
+                    normalized_records,
                 );
             }
             tracing::info!("Restored {}/{} torrent(s) into download manager", restored, total);
