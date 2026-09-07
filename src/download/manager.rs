@@ -270,16 +270,18 @@ impl DownloadManager {
             );
         }
 
+        // `FileChecker::scan` now reports a torrent with no file list as
+        // `CompletionStatus::Unknown` rather than `Complete`, so scanning a
+        // metadata-less magnet is safe and simply tells us nothing. Use
+        // `should_skip_download()` for the "already on disk" decision instead
+        // of re-spelling the predicate here.
         let checker = self.file_checker.clone();
         let meta_c = metadata.clone();
         let sp_c = save_path.clone();
         let scan_result = tokio::task::spawn_blocking(move || checker.scan(&meta_c, &sp_c))
             .await
             .expect("spawn_blocking panicked");
-        let already_complete = matches!(
-            &scan_result.status,
-            CompletionStatus::Complete | CompletionStatus::PresentUnverified
-        );
+        let already_complete = scan_result.should_skip_download();
 
         // Decide where to actually download: incomplete dir or final path
         let incomplete_dir = self.incomplete_path.read().await.clone();
@@ -393,7 +395,7 @@ impl DownloadManager {
     /// database record.  If the state contains full `metadata`, hash
     /// verification is possible later.  The torrent keeps whatever status
     /// it had when it was persisted (Seeding, Completed, Downloading, etc.).
-    pub async fn restore_torrent(&self, state: &TorrentState) -> Result<()> {
+    pub async fn restore_torrent(&self, state: &TorrentState) -> Result<RestoreOutcome> {
         // Normalise info hash — earlier imports may have double-hex-encoded
         // the hash, producing 80-char strings instead of 40.
         let info_hash = normalize_info_hash(&state.info_hash);
@@ -402,7 +404,7 @@ impl DownloadManager {
         {
             let tasks = self.tasks.read().await;
             if tasks.contains_key(&info_hash) {
-                return Ok(());
+                return Ok(RestoreOutcome::default());
             }
         }
 
@@ -472,6 +474,14 @@ impl DownloadManager {
         // Ensure the metadata's info_hash is also normalised
         metadata.info_hash = normalize_info_hash(&metadata.info_hash);
 
+        // Whatever the persisted flags claim, a record with no piece
+        // metadata is not complete (older builds stamped completion on
+        // magnets because an empty file list used to scan as `Complete`).
+        // Correct it here, before it decides the download path — otherwise a
+        // recovered magnet silently bypasses the configured incomplete
+        // directory and downloads straight into the library.
+        let is_completed = is_completed && !metadata.needs_metadata();
+
         let final_save_path = state.save_path.clone();
 
         // If the torrent is NOT complete and an incomplete path is
@@ -528,13 +538,65 @@ impl DownloadManager {
             _ => (TorrentStatus::Downloading, DownloadState::Downloading),
         };
 
+        // A torrent restored without piece metadata cannot be downloaded,
+        // verified or seeded — only re-fetched over BEP 9. Judge that from
+        // the metadata actually being restored (`metadata`, the stub built
+        // above), not from the persisted `state.metadata` Option: the stub
+        // sets `total_size` from `state.downloaded`, so a record that
+        // round-trips once with progress on it would otherwise stop matching
+        // and be stranded forever.
+        //
+        // The reroute is an allowlist, not a "everything except Paused"
+        // denylist: a deliberately terminal state must survive a restart.
+        // `Error` in particular is where the previous build parked every
+        // magnet it gave up on, and resurrecting that whole backlog at once
+        // on upgrade would flood the fetch pipeline.
+        let mut normalized = false;
+        let metadata_missing = metadata.needs_metadata();
+        let reroute_for_metadata = metadata_missing
+            && matches!(
+                dl_state,
+                DownloadState::Queued
+                    | DownloadState::Downloading
+                    | DownloadState::Seeding
+                    | DownloadState::FetchingMetadata
+            );
+
+        if reroute_for_metadata {
+            status = TorrentStatus::FetchingMetadata;
+            dl_state = DownloadState::Queued;
+
+            // Older builds stamped a bogus completion on metadata-less
+            // magnets (an empty file list used to scan as `Complete`).
+            // Overriding only the status would leave the row rendering as
+            // "Fetching Metadata — 100% — completed <date>", and the next
+            // persist would compute `completed = progress >= 1.0` and write
+            // the corruption straight back. Normalise the progress fields
+            // too; `needs_repersist` tells the caller to rewrite the record.
+            if torrent.progress > 0.0 || torrent.completed_at.is_some() || torrent.downloaded > 0 {
+                tracing::info!(
+                    "Normalising bogus completion on metadata-less torrent {} ({})",
+                    torrent.name,
+                    info_hash,
+                );
+                torrent.progress = 0.0;
+                torrent.downloaded = 0;
+                torrent.completed_at = None;
+                normalized = true;
+            }
+        }
+
         // Lightweight check for non-complete torrents: does the content
         // directory / file already exist on disk?  Full per-file
         // scanning is skipped during bulk restore to keep memory low
         // (the file list is stripped from bulk-loaded metadata).
         // The download engine will do proper piece verification when
         // it actually starts a session for a queued torrent.
-        if dl_state != DownloadState::Seeding {
+        //
+        // Skipped entirely for a metadata-less torrent: the probe ends in
+        // `mark_already_complete()`, which would undo the reroute above and
+        // re-mark the magnet as a 100% seed on every single restart.
+        if dl_state != DownloadState::Seeding && !metadata_missing {
             // The names are untrusted; probe where the data would actually
             // have been written (see `safe_name_path`).
             let dir = final_save_path.join(safe_name_path(&metadata.name));
@@ -591,7 +653,9 @@ impl DownloadManager {
             );
         }
 
-        Ok(())
+        Ok(RestoreOutcome {
+            normalized_bogus_completion: normalized,
+        })
     }
 
     /// Start downloading a torrent.
@@ -613,9 +677,20 @@ impl DownloadManager {
             return Ok(());
         }
 
-        task.state = DownloadState::Downloading;
-        task.torrent.status = TorrentStatus::Downloading;
+        // A torrent whose metadata has not arrived has no pieces to
+        // download. Putting it in `Downloading` makes the engine reject it;
+        // it belongs in the metadata-fetch pipeline instead. `requeue_...`
+        // leaves a task that is already fetching untouched, so re-issuing
+        // Start on a magnet mid-fetch no longer kills its live fetcher.
+        if task.torrent.metadata.needs_metadata() {
+            requeue_for_metadata_fetch(&mut task.torrent, &mut task.state);
+        } else {
+            task.state = DownloadState::Downloading;
+            task.torrent.status = TorrentStatus::Downloading;
+        }
 
+        // Emitted for every kind of torrent, magnets included: event-driven
+        // subscribers must not have to special-case one status.
         let _ = self
             .event_tx
             .send(DownloadEvent::DownloadStarted(info_hash.to_string()));
@@ -640,8 +715,14 @@ impl DownloadManager {
         let task = tasks.get_mut(info_hash).context("Torrent not found")?;
 
         if task.state == DownloadState::Paused {
-            task.state = DownloadState::Downloading;
-            task.torrent.status = TorrentStatus::Downloading;
+            if task.torrent.metadata.needs_metadata() {
+                // Still waiting on metadata — resume into the fetch
+                // pipeline, not into `Downloading` (see `start`).
+                requeue_for_metadata_fetch(&mut task.torrent, &mut task.state);
+            } else {
+                task.state = DownloadState::Downloading;
+                task.torrent.status = TorrentStatus::Downloading;
+            }
         }
 
         Ok(())
@@ -1130,8 +1211,8 @@ impl DownloadManager {
         // blocking I/O, so probe before taking the tasks write lock.  The
         // names are untrusted, so look where the data would actually have
         // been written (see `safe_name_path`).
-        let found_on_disk = if matches!(result.status, CompletionStatus::Missing)
-            && metadata.files.is_empty()
+        let found_on_disk = if matches!(result.status, CompletionStatus::Unknown)
+            && !metadata.needs_metadata()
         {
             let probe_save_path = save_path.clone();
             let meta_name = metadata.name.clone();
@@ -1179,8 +1260,21 @@ impl DownloadManager {
                     task.torrent.status = TorrentStatus::Queued;
                     false
                 }
-                CompletionStatus::Missing if task.torrent.metadata.files.is_empty() => {
-                    if let Some(found) = &found_on_disk {
+                CompletionStatus::Unknown => {
+                    if task.torrent.metadata.needs_metadata() {
+                        // A magnet whose metadata has not arrived: there is
+                        // nothing on disk to judge it by. Rechecking one used
+                        // to scan an empty file list, read the old
+                        // `Complete` verdict and mark it seeded at 100% —
+                        // re-creating by hand exactly the corruption the
+                        // restore path exists to undo. Send it back to the
+                        // metadata fetcher instead.
+                        requeue_for_metadata_fetch(&mut task.torrent, &mut task.state);
+                        false
+                    } else if let Some(found) = &found_on_disk {
+                        // Metadata is known but the file list was stripped by
+                        // a bulk restore; the content directory being present
+                        // is the only evidence available.
                         tracing::info!(
                             "Recheck: no file list for {} but found on disk at {} — marking complete",
                             task.torrent.name,
@@ -2102,6 +2196,34 @@ fn merge_tracker_list(task: &mut DownloadTask, urls: &[String]) -> usize {
     added
 }
 
+/// What `DownloadManager::restore_torrent` had to do to a persisted record.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestoreOutcome {
+    /// The record claimed completion (progress/`completed_at`/`downloaded`)
+    /// for a torrent that has no piece metadata — an artefact of an older
+    /// build. The in-memory copy was corrected and the database row should be
+    /// rewritten so the correction survives the next restart.
+    pub normalized_bogus_completion: bool,
+}
+
+/// Park a task in the BEP 9 metadata-fetch pipeline.
+///
+/// `DownloadState::Queued` is the only state the download engine's metadata
+/// promotion step polls; `TorrentStatus::FetchingMetadata` is what the UI
+/// shows. Setting `DownloadState::FetchingMetadata` here instead would strand
+/// the task: no step of the orchestration loop looks at that state unless a
+/// fetcher for it is already registered, which is never true after a restart.
+///
+/// A task already mid-fetch is left alone — re-queueing it makes the engine
+/// tear down the live fetcher and emit a failure the user never had.
+pub(crate) fn requeue_for_metadata_fetch(torrent: &mut ManagedTorrent, state: &mut DownloadState) {
+    if *state == DownloadState::FetchingMetadata {
+        return;
+    }
+    *state = DownloadState::Queued;
+    torrent.status = TorrentStatus::FetchingMetadata;
+}
+
 /// Sanitize an untrusted torrent `name` into a safe relative path, falling
 /// back to `_` when nothing survives sanitization.
 ///
@@ -2184,6 +2306,269 @@ mod tests {
             creation_date: None,
             is_private: false,
         }
+    }
+
+    /// A magnet before its BEP 9 metadata arrives: no files, no pieces.
+    fn magnet_metadata(info_hash: &str) -> TorrentMetadata {
+        TorrentMetadata {
+            name: "Magnet Torrent".to_string(),
+            total_size: 0,
+            piece_length: 0,
+            num_pieces: 0,
+            piece_hashes: Arc::new(vec![]),
+            files: vec![],
+            is_single_file: false,
+            ..test_metadata(info_hash)
+        }
+    }
+
+    /// A persisted record for a magnet, as older builds wrote it: no piece
+    /// metadata, but stamped complete because an empty file list used to
+    /// scan as `Complete`.
+    fn bogus_complete_magnet_state(info_hash: &str, save_path: &std::path::Path) -> TorrentState {
+        TorrentState {
+            info_hash: info_hash.to_string(),
+            name: "Magnet Torrent".to_string(),
+            save_path: save_path.to_path_buf(),
+            torrent_file: None,
+            added_at: 1_700_000_000,
+            completed: true,
+            downloaded: 0,
+            uploaded: 0,
+            category: None,
+            tags: vec![],
+            metadata: Some(magnet_metadata(info_hash)),
+            trackers: vec!["udp://tracker.example:6969/announce".to_string()],
+            status: Some("Already Complete".to_string()),
+            progress: Some(1.0),
+            completed_at: Some(1_700_000_500),
+            sequential: false,
+            first_last_first: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn magnet_added_with_an_incomplete_dir_downloads_into_it() {
+        // The add path's incomplete-dir branch is only reachable for a
+        // torrent that is NOT already complete — which a magnet became only
+        // after the scan stopped calling an empty file list "Complete". A
+        // manager with no incomplete_path (the old test setup) exercises
+        // neither branch.
+        let root = tempfile::tempdir().unwrap();
+        let library = root.path().join("library");
+        let incomplete = root.path().join("incomplete");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&incomplete).unwrap();
+
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.set_incomplete_path(Some(incomplete.clone())).await;
+        mgr.add_torrent(
+            magnet_metadata("ab01"),
+            library.clone(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("ab01").unwrap();
+        assert_eq!(task.torrent.save_path, incomplete, "must download into the incomplete dir");
+        assert_eq!(
+            task.final_save_path.as_ref(),
+            Some(&library),
+            "the library path must be remembered as the move destination",
+        );
+        assert_eq!(task.state, DownloadState::Queued);
+        assert_ne!(task.torrent.status, TorrentStatus::Seeding);
+    }
+
+    #[tokio::test]
+    async fn restoring_a_bogus_complete_magnet_normalises_and_requeues_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        let state = bogus_complete_magnet_state("ba01", dir.path());
+
+        let outcome = mgr.restore_torrent(&state).await.unwrap();
+        assert!(
+            outcome.normalized_bogus_completion,
+            "the caller must be told to rewrite the corrupt row",
+        );
+
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("ba01").unwrap();
+        // `Queued` is the only state the metadata fetcher polls; the display
+        // status is what the UI shows.
+        assert_eq!(task.state, DownloadState::Queued);
+        assert_eq!(task.torrent.status, TorrentStatus::FetchingMetadata);
+        assert_eq!(task.torrent.progress, 0.0);
+        assert_eq!(task.torrent.downloaded, 0);
+        assert!(task.torrent.completed_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn restoring_a_magnet_does_not_promote_it_from_an_on_disk_directory() {
+        // The restore probe marks a torrent complete when a directory
+        // matching its name exists. For a metadata-less magnet that probe is
+        // meaningless — and it used to undo the requeue on every restart.
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("Magnet Torrent")).unwrap();
+
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        let mut state = bogus_complete_magnet_state("ca01", root.path());
+        state.status = Some("Queued".to_string());
+        state.completed = false;
+        state.progress = Some(0.0);
+        state.completed_at = None;
+
+        mgr.restore_torrent(&state).await.unwrap();
+
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("ca01").unwrap();
+        assert_eq!(task.state, DownloadState::Queued);
+        assert_eq!(task.torrent.status, TorrentStatus::FetchingMetadata);
+        assert_ne!(task.torrent.status, TorrentStatus::Seeding);
+    }
+
+    #[tokio::test]
+    async fn restoring_preserves_deliberately_terminal_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+
+        // Error: where the previous build parked every magnet it gave up on.
+        // Resurrecting that whole backlog on upgrade would flood the fetch
+        // pipeline on the first tick after a restart.
+        let mut errored = bogus_complete_magnet_state("da01", dir.path());
+        errored.status = Some("Error".to_string());
+        errored.completed = false;
+        errored.progress = Some(0.0);
+        errored.completed_at = None;
+        mgr.restore_torrent(&errored).await.unwrap();
+
+        // Paused: an explicit user choice.
+        let mut paused = bogus_complete_magnet_state("db01", dir.path());
+        paused.status = Some("Paused".to_string());
+        paused.completed = false;
+        paused.progress = Some(0.0);
+        paused.completed_at = None;
+        mgr.restore_torrent(&paused).await.unwrap();
+
+        let tasks = mgr.tasks.read().await;
+        assert_eq!(tasks.get("da01").unwrap().state, DownloadState::Error);
+        assert_eq!(tasks.get("db01").unwrap().state, DownloadState::Paused);
+    }
+
+    #[tokio::test]
+    async fn starting_a_magnet_mid_fetch_leaves_the_live_fetcher_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(magnet_metadata("ea01"), dir.path().to_path_buf(), "test".into(), None)
+            .await
+            .unwrap();
+
+        // Simulate the engine having promoted it and spawned a fetcher.
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("ea01").unwrap();
+            task.state = DownloadState::FetchingMetadata;
+            task.torrent.status = TorrentStatus::FetchingMetadata;
+        }
+
+        mgr.start("ea01").await.unwrap();
+
+        // Resetting to Queued here would make the engine's cleanup step tear
+        // the fetcher down and emit a failure the user never had.
+        let tasks = mgr.tasks.read().await;
+        assert_eq!(
+            tasks.get("ea01").unwrap().state,
+            DownloadState::FetchingMetadata,
+        );
+    }
+
+    #[tokio::test]
+    async fn rechecking_a_magnet_requeues_it_instead_of_marking_it_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(magnet_metadata("fa01"), dir.path().to_path_buf(), "test".into(), None)
+            .await
+            .unwrap();
+
+        mgr.recheck("fa01").await.unwrap();
+
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("fa01").unwrap();
+        assert_ne!(task.torrent.status, TorrentStatus::Seeding, "one Recheck click must not fake completion");
+        assert_eq!(task.torrent.status, TorrentStatus::FetchingMetadata);
+        assert_eq!(task.state, DownloadState::Queued);
+        assert_eq!(task.torrent.progress, 0.0);
+    }
+
+    #[tokio::test]
+    async fn metadata_less_magnet_is_not_marked_complete_on_add() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(
+            magnet_metadata("bb00"),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // `FileChecker::scan` calls an empty file list "complete"; a magnet
+        // must not inherit that verdict, or it flips to Seeding at 100% and
+        // the metadata fetcher never sees it.
+        let t = mgr.get_torrent("bb00").await.unwrap();
+        assert_ne!(t.status, TorrentStatus::Seeding);
+        assert_ne!(t.status, TorrentStatus::AlreadyComplete);
+        assert_eq!(t.progress, 0.0);
+        assert!(t.completed_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn starting_a_metadata_less_magnet_queues_it_for_metadata_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(
+            magnet_metadata("cc00"),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        mgr.start("cc00").await.unwrap();
+
+        // Downloading would make the engine error it out ("no piece
+        // metadata available"); Queued is what the metadata fetcher polls.
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("cc00").unwrap();
+        assert_eq!(task.state, DownloadState::Queued);
+        assert_eq!(task.torrent.status, TorrentStatus::FetchingMetadata);
+    }
+
+    #[tokio::test]
+    async fn resuming_a_metadata_less_magnet_queues_it_for_metadata_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(
+            magnet_metadata("dd00"),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        mgr.pause("dd00").await.unwrap();
+
+        mgr.resume("dd00").await.unwrap();
+
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("dd00").unwrap();
+        assert_eq!(task.state, DownloadState::Queued);
+        assert_eq!(task.torrent.status, TorrentStatus::FetchingMetadata);
     }
 
     /// Add a torrent and return its info hash.

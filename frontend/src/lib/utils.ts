@@ -44,6 +44,8 @@ export function getStatusClass(s: string): string {
   switch (s) {
     case "Downloading":
       return "bg-blue-500/20 text-blue-400";
+    case "Fetching Metadata":
+      return "bg-cyan-500/20 text-cyan-400";
     case "Seeding":
       return "bg-green-500/20 text-green-400";
     case "Completed":

@@ -103,6 +103,22 @@ where
 }
 
 impl TorrentMetadata {
+    /// True while the real metadata has not arrived yet.
+    ///
+    /// A magnet link starts life with only an info hash: no piece hashes, no
+    /// file list, no size. Such a torrent cannot be downloaded, verified,
+    /// scanned or seeded — it can only be handed to the BEP 9 metadata
+    /// fetcher, which needs nothing but the info hash. Records restored from
+    /// the database with a stripped/absent metadata blob look the same and
+    /// are recovered the same way.
+    ///
+    /// This is the single definition of "metadata-less"; do not re-spell it
+    /// as `num_pieces == 0 && total_size == 0` or `files.is_empty()` at call
+    /// sites — those variants disagree with each other.
+    pub fn needs_metadata(&self) -> bool {
+        self.num_pieces == 0
+    }
+
     /// Get all tracker URLs flattened
     pub fn all_trackers(&self) -> Vec<String> {
         let mut trackers = Vec::new();

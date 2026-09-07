@@ -41,7 +41,8 @@ export type TorrentStatus =
   | "Paused"
   | "Error"
   | "Checking"
-  | "Queued";
+  | "Queued"
+  | "Fetching Metadata";
 
 export type SortColumn = keyof Pick<
   TorrentInfo,

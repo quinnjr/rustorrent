@@ -123,8 +123,16 @@ impl FileChecker {
             file_statuses.push((file_path, status));
         }
 
-        let status = if files_total == 0 {
-            // All files skipped or no files — treat as complete.
+        let status = if metadata.files.is_empty() {
+            // Nothing to check: the torrent has no file list yet (a magnet
+            // before its BEP 9 metadata arrives, or a record whose files were
+            // stripped by a bulk restore). Reporting `Complete` here — as this
+            // did — made every fresh magnet look 100% done on disk, which
+            // flipped it straight to Seeding and starved the metadata fetcher.
+            CompletionStatus::Unknown
+        } else if files_total == 0 {
+            // A real file list in which every file is explicitly skipped:
+            // genuinely complete, because there is nothing left to fetch.
             CompletionStatus::Complete
         } else if files_present == 0 {
             CompletionStatus::Missing
@@ -411,5 +419,37 @@ mod tests {
 
         let (_, status) = &result.file_statuses[0];
         assert!(matches!(status, FileStatus::Missing), "expected Missing, got {:?}", status);
+    }
+
+    #[test]
+    fn test_no_file_list_scans_as_unknown_not_complete() {
+        // A magnet before BEP 9 metadata (and a bulk-restored record whose
+        // files were stripped) has an empty file list. Reporting `Complete`
+        // for that — "nothing to check" read as "everything is here" — is
+        // what made every fresh magnet flip to Seeding at 100% and starve
+        // the metadata fetcher.
+        let dir = TempDir::new().unwrap();
+        let mut metadata = single_file_metadata(100);
+        metadata.files.clear();
+        metadata.num_pieces = 0;
+        metadata.total_size = 0;
+
+        let result = FileChecker::with_default_options().scan(&metadata, dir.path());
+        assert!(matches!(result.status, CompletionStatus::Unknown), "got {:?}", result.status);
+        assert!(!result.should_skip_download(), "an unknown torrent must not skip downloading");
+    }
+
+    #[test]
+    fn test_all_files_skipped_is_still_complete() {
+        // The sibling case must keep its old verdict: a real file list in
+        // which the user skipped everything genuinely has nothing left to
+        // fetch.
+        let dir = TempDir::new().unwrap();
+        let mut metadata = single_file_metadata(100);
+        metadata.files[0].priority = FilePriority::Skip;
+
+        let result = FileChecker::with_default_options().scan(&metadata, dir.path());
+        assert_eq!(result.status, CompletionStatus::Complete);
+        assert!(result.should_skip_download());
     }
 }
