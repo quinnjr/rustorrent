@@ -85,9 +85,20 @@ fn build_stream(
     async_stream::stream! {
         let mut event_rx = state.event_tx.subscribe();
         let mut stats_rx = state.stats_rx.clone();
+        let mut shutdown_rx = state.shutdown_rx.clone();
 
         loop {
             tokio::select! {
+                // End the stream as soon as the process starts shutting down —
+                // an SSE response that never completes would otherwise hold
+                // axum's graceful shutdown open indefinitely.
+                // The `wait_for` guard isn't `Send`, so drop it inside the
+                // block — the stream itself must stay `Send` for axum.
+                _ = async { let _ = shutdown_rx.wait_for(|started| *started).await; } => {
+                    tracing::debug!("SSE stream closing: server is shutting down");
+                    break;
+                }
+
                 event = event_rx.recv() => {
                     match event {
                         Ok(download_event) => {

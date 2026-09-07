@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { categories } from "../lib/stores";
   import { createCategory as createCategoryApi } from "../lib/data";
   import {
@@ -7,15 +7,22 @@
     removeDialog,
     bringToFront,
     resolveSavePath,
+    patchDialog,
+    patchDialogSettings,
   } from "../lib/addDialogs";
   import { formatSize } from "../lib/utils";
   import FilePriorityTree from "./FilePriorityTree.svelte";
-  import type { AddDialogState, ContentLayout } from "../lib/types";
+  import type { AddDialogState, AddSettings, ContentLayout, FilePriorityLevel } from "../lib/types";
 
+  // `dialog` is a snapshot from the `addDialogs` store, not a bindable prop:
+  // every edit below goes through `patchDialog`/`patchDialogSettings` so the
+  // store (a plain object, not `$state`) actually sees a new object/array and
+  // re-renders. Mutating nested fields on a bound `dialog` in place (the
+  // previous approach) never invalidated the store.
   interface Props {
     dialog: AddDialogState;
   }
-  let { dialog = $bindable() }: Props = $props();
+  let { dialog }: Props = $props();
 
   const cats = $derived($categories);
   const isMagnet = $derived(dialog.source.kind === "magnet");
@@ -39,18 +46,22 @@
     "w-full bg-surface-700 border border-gray-600/40 rounded px-2 py-1 text-xs text-gray-200 focus:outline-none focus:border-blue-500/50 transition";
 
   // Tracks the last machine-resolved save path so a category change only
-  // re-prefills a path the user hasn't hand-edited.
-  let lastResolved = dialog.settings.savePath;
+  // re-prefills a path the user hasn't hand-edited. Deliberately a one-time
+  // snapshot of the initial value (not a derived/effect) — `untrack` marks
+  // that intentional.
+  let lastResolved = untrack(() => dialog.settings.savePath);
 
   // On category change, re-prefill the save path only when it is still a
   // resolved value (empty or equal to the last resolution) — never clobber a
   // path the user typed.
-  function onCategoryChange() {
-    const resolved = resolveSavePath(dialog.settings.category);
+  function onCategoryChange(category: string) {
+    const resolved = resolveSavePath(category);
+    const patch: Partial<AddSettings> = { category };
     if (!dialog.settings.savePath || dialog.settings.savePath === lastResolved) {
-      dialog.settings.savePath = resolved;
+      patch.savePath = resolved;
     }
     lastResolved = resolved;
+    patchDialogSettings(dialog.id, patch);
   }
 
   async function createCategory() {
@@ -59,8 +70,7 @@
     newCatError = "";
     try {
       await createCategoryApi(trimmed);
-      dialog.settings.category = trimmed;
-      onCategoryChange();
+      onCategoryChange(trimmed);
       creatingCategory = false;
       newCatName = "";
     } catch (e) {
@@ -92,10 +102,12 @@
   }
   function onPointerMove(e: PointerEvent) {
     if (!dragging) return;
-    dialog.pos = {
-      x: Math.max(0, e.clientX - dragDX),
-      y: Math.max(0, e.clientY - dragDY),
-    };
+    patchDialog(dialog.id, {
+      pos: {
+        x: Math.max(0, e.clientX - dragDX),
+        y: Math.max(0, e.clientY - dragDY),
+      },
+    });
   }
   function onPointerUp() {
     dragging = false;
@@ -151,7 +163,8 @@
         type="text"
         class={inputClass}
         placeholder={dialog.source.name}
-        bind:value={dialog.settings.rename}
+        value={dialog.settings.rename}
+        oninput={(e) => patchDialogSettings(dialog.id, { rename: e.currentTarget.value })}
       />
     </div>
 
@@ -161,7 +174,21 @@
         type="text"
         class={inputClass}
         placeholder="Default"
-        bind:value={dialog.settings.savePath}
+        value={dialog.settings.savePath}
+        oninput={(e) => patchDialogSettings(dialog.id, { savePath: e.currentTarget.value })}
+      />
+    </div>
+
+    <div>
+      <label class="block text-[10px] text-gray-400 mb-1"
+        >Tags <span class="text-gray-600">(comma-separated)</span></label
+      >
+      <input
+        type="text"
+        class={inputClass}
+        placeholder="movies, 1080p"
+        value={dialog.settings.tags}
+        oninput={(e) => patchDialogSettings(dialog.id, { tags: e.currentTarget.value })}
       />
     </div>
 
@@ -204,8 +231,8 @@
         <div class="flex items-center gap-1">
           <select
             class="{selectClass} flex-1"
-            bind:value={dialog.settings.category}
-            onchange={onCategoryChange}
+            value={dialog.settings.category}
+            onchange={(e) => onCategoryChange(e.currentTarget.value)}
           >
             <option value="">None</option>
             {#each cats as cat}
@@ -226,7 +253,14 @@
 
     <div>
       <label class="block text-[10px] text-gray-400 mb-1">Content Layout</label>
-      <select class={selectClass} bind:value={dialog.settings.contentLayout}>
+      <select
+        class={selectClass}
+        value={dialog.settings.contentLayout}
+        onchange={(e) =>
+          patchDialogSettings(dialog.id, {
+            contentLayout: e.currentTarget.value as ContentLayout,
+          })}
+      >
         {#each LAYOUTS as l}
           <option value={l.value}>{l.label}</option>
         {/each}
@@ -235,19 +269,39 @@
 
     <div class="grid grid-cols-2 gap-x-3 gap-y-1.5">
       <label class="flex items-center gap-2 text-[11px] text-gray-300 cursor-pointer">
-        <input type="checkbox" class="accent-blue-500 w-3 h-3" bind:checked={dialog.settings.startPaused} />
+        <input
+          type="checkbox"
+          class="accent-blue-500 w-3 h-3"
+          checked={dialog.settings.startPaused}
+          onchange={(e) => patchDialogSettings(dialog.id, { startPaused: e.currentTarget.checked })}
+        />
         Start paused
       </label>
       <label class="flex items-center gap-2 text-[11px] text-gray-300 cursor-pointer">
-        <input type="checkbox" class="accent-blue-500 w-3 h-3" bind:checked={dialog.settings.skipHashCheck} />
+        <input
+          type="checkbox"
+          class="accent-blue-500 w-3 h-3"
+          checked={dialog.settings.skipHashCheck}
+          onchange={(e) => patchDialogSettings(dialog.id, { skipHashCheck: e.currentTarget.checked })}
+        />
         Skip hash check
       </label>
       <label class="flex items-center gap-2 text-[11px] text-gray-300 cursor-pointer">
-        <input type="checkbox" class="accent-blue-500 w-3 h-3" bind:checked={dialog.settings.sequential} />
+        <input
+          type="checkbox"
+          class="accent-blue-500 w-3 h-3"
+          checked={dialog.settings.sequential}
+          onchange={(e) => patchDialogSettings(dialog.id, { sequential: e.currentTarget.checked })}
+        />
         Sequential download
       </label>
       <label class="flex items-center gap-2 text-[11px] text-gray-300 cursor-pointer">
-        <input type="checkbox" class="accent-blue-500 w-3 h-3" bind:checked={dialog.settings.firstLastFirst} />
+        <input
+          type="checkbox"
+          class="accent-blue-500 w-3 h-3"
+          checked={dialog.settings.firstLastFirst}
+          onchange={(e) => patchDialogSettings(dialog.id, { firstLastFirst: e.currentTarget.checked })}
+        />
         First &amp; last pieces first
       </label>
     </div>
@@ -260,7 +314,11 @@
     {:else if hasTree && dialog.source.files}
       <div>
         <label class="block text-[10px] text-gray-400 mb-1">Files</label>
-        <FilePriorityTree files={dialog.source.files} bind:priorities={dialog.priorities} />
+        <FilePriorityTree
+          files={dialog.source.files}
+          priorities={dialog.priorities}
+          onchange={(next: FilePriorityLevel[]) => patchDialog(dialog.id, { priorities: next })}
+        />
       </div>
     {:else if dialog.source.totalSize}
       <p class="text-[10px] text-gray-500">

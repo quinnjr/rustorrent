@@ -155,23 +155,28 @@ impl FileChecker {
     
     /// Check a single file
     fn check_file(&self, path: &Path, file_info: &FileInfo) -> FileStatus {
-        // Fetch metadata with a single syscall (avoids an exists()+metadata()
-        // TOCTOU). When symlinks are not to be followed, use lstat so a
-        // symlink pointing at some right-sized unrelated file isn't accepted
-        // as the torrent's data.
-        let metadata = if self.options.follow_symlinks {
-            fs::metadata(path)
-        } else {
-            fs::symlink_metadata(path)
-        };
-        let metadata = match metadata {
+        // Always resolve through symlinks (`fs::metadata`, not
+        // `symlink_metadata`) to determine whether the torrent's data file is
+        // present and its real size. `self.options.follow_symlinks` controls
+        // whether `WalkDir` descends into symlinked *directories* while
+        // searching for candidate download locations (see `scan_directory`)
+        // — an unrelated concern about traversal loops/escaping the search
+        // root. A data file that is itself a symlink (e.g. the user relocated
+        // the actual data and left a symlink in its place) is a completely
+        // normal, valid setup and must resolve to its target's metadata; using
+        // `symlink_metadata` here made every symlinked data file `is_file()`
+        // false (lstat reports the link itself, a distinct file type), which
+        // was reported as `Error("Not a regular file")`, then treated as
+        // effectively missing and re-downloaded.
+        let metadata = match fs::metadata(path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileStatus::Missing,
             Err(e) => return FileStatus::Error(e.to_string()),
         };
 
-        // A symlink here (only reachable when follow_symlinks is false) is not
-        // the actual file.
+        // Still not a regular file even after following symlinks (e.g. it
+        // resolves to a directory or a broken/dangling link) — genuinely not
+        // usable as the torrent's data.
         if !metadata.is_file() {
             return FileStatus::Error("Not a regular file".to_string());
         }
@@ -298,7 +303,113 @@ impl BatchScanner {
             progress(i, total, &torrent.name);
             results.push(self.checker.scan(torrent, base_path));
         }
-        
+
         results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    fn single_file_metadata(size: u64) -> TorrentMetadata {
+        TorrentMetadata {
+            info_hash: "abc123".to_string(),
+            name: "test-torrent".to_string(),
+            total_size: size,
+            piece_length: 16384,
+            num_pieces: 1,
+            piece_hashes: Arc::new(vec![[0u8; 20]]),
+            files: vec![FileInfo {
+                path: PathBuf::from("data.bin"),
+                size,
+                start_piece: 0,
+                end_piece: 0,
+                start_offset: 0,
+                priority: FilePriority::Normal,
+            }],
+            is_single_file: true,
+            announce: None,
+            announce_list: vec![],
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            is_private: false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlinked_data_file_is_present_not_error() {
+        // A data file that is itself a symlink to the real file (e.g. the
+        // user relocated storage and left a symlink behind) must resolve
+        // through the link and be reported Present — even with
+        // `follow_symlinks: false` (the default / `quick()` options used in
+        // production), since that flag governs directory-traversal only.
+        // Before the fix, `check_file` used `symlink_metadata` whenever
+        // `follow_symlinks` was false, so `is_file()` was false for the link
+        // itself and every symlinked data file came back
+        // `Error("Not a regular file")` — treated as Missing and
+        // re-downloaded.
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+
+        let real_dir = dir.path().join("real-storage");
+        fs::create_dir_all(&real_dir).unwrap();
+        let content = b"this is the torrent's actual data";
+        let real_file = real_dir.join("actual-data.bin");
+        fs::File::create(&real_file)
+            .unwrap()
+            .write_all(content)
+            .unwrap();
+
+        let base_path = dir.path().join("downloads");
+        fs::create_dir_all(&base_path).unwrap();
+        symlink(&real_file, base_path.join("data.bin")).unwrap();
+
+        let metadata = single_file_metadata(content.len() as u64);
+        let checker = FileChecker::with_default_options();
+        assert!(!checker.options.follow_symlinks, "test assumes the default (non-following) option");
+
+        let result = checker.scan(&metadata, &base_path);
+
+        let (_, status) = &result.file_statuses[0];
+        assert!(
+            matches!(status, FileStatus::Present),
+            "expected Present for a symlinked data file, got {:?}",
+            status
+        );
+        assert!(
+            matches!(
+                result.status,
+                CompletionStatus::PresentUnverified | CompletionStatus::Complete
+            ),
+            "expected the torrent to be considered present, got {:?}",
+            result.status
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_dangling_symlink_is_missing() {
+        // A symlink whose target doesn't exist must still resolve to Missing
+        // (not, say, panic or report Present via stale link metadata).
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let base_path = dir.path().join("downloads");
+        fs::create_dir_all(&base_path).unwrap();
+        symlink(dir.path().join("nonexistent-target"), base_path.join("data.bin")).unwrap();
+
+        let metadata = single_file_metadata(10);
+        let checker = FileChecker::with_default_options();
+        let result = checker.scan(&metadata, &base_path);
+
+        let (_, status) = &result.file_statuses[0];
+        assert!(matches!(status, FileStatus::Missing), "expected Missing, got {:?}", status);
     }
 }

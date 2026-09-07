@@ -66,6 +66,7 @@ function defaultSettings(): AddSettings {
     savePath: "",
     category: "",
     rename: "",
+    tags: "",
     contentLayout: "Original",
     startPaused: cfg ? !cfg.auto_start : false,
     skipHashCheck: false,
@@ -135,8 +136,22 @@ function rememberSavePath(path: string): void {
   }
 }
 
-function patchDialog(id: number, patch: Partial<AddDialogState>): void {
+/**
+ * Merge `patch` into one dialog's top-level fields (e.g. `pos`, `priorities`,
+ * `submitting`). This is the only supported way to mutate a dialog — the
+ * store holds plain objects, so mutating `dialog.pos.x` or `dialog.priorities[i]`
+ * in place (via a two-way `bind:`) never produces a new array/object reference
+ * and Svelte's store subscription never notices the change.
+ */
+export function patchDialog(id: number, patch: Partial<AddDialogState>): void {
   addDialogs.update((d) => d.map((x) => (x.id === id ? { ...x, ...patch } : x)));
+}
+
+/** Merge `patch` into one dialog's `settings` (see {@link patchDialog}). */
+export function patchDialogSettings(id: number, patch: Partial<AddSettings>): void {
+  addDialogs.update((d) =>
+    d.map((x) => (x.id === id ? { ...x, settings: { ...x.settings, ...patch } } : x)),
+  );
 }
 
 /**
@@ -150,6 +165,10 @@ export async function submitDialog(
   dialog: AddDialogState,
   refresh = true,
 ): Promise<boolean> {
+  // In-flight guard: a stale snapshot (e.g. a double-click racing ahead of
+  // the store update, or two callers submitting the same dialog) must not
+  // fire the request twice.
+  if (dialog.submitting) return false;
   patchDialog(dialog.id, { submitting: true, error: null });
   try {
     const item = await buildPayload(dialog);
@@ -194,6 +213,20 @@ export async function submitAll(): Promise<void> {
   fetchTorrents();
 }
 
+/**
+ * Submit only the dialogs in `ids` (e.g. the ones a quick-add just pushed).
+ * Unlike {@link submitAll}, this never touches other dialogs already on the
+ * stack — in particular it won't re-submit an older dialog that previously
+ * failed and is still open waiting for the user to retry or cancel it.
+ */
+export async function submitDialogs(ids: number[]): Promise<void> {
+  if (ids.length === 0) return;
+  const wanted = new Set(ids);
+  const snapshot = get(addDialogs).filter((d) => wanted.has(d.id));
+  await Promise.all(snapshot.map((dialog) => submitDialog(dialog, false)));
+  fetchTorrents();
+}
+
 /** Encode a File to raw base64 (no data-URL prefix). */
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -233,6 +266,12 @@ export async function buildPayload(
 
   const rename = settings.rename.trim();
   if (rename) item.rename = rename;
+
+  const tags = settings.tags
+    .split(",")
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
+  if (tags.length > 0) item.tags = tags;
 
   item.auto_start = !settings.startPaused;
   item.content_layout = settings.contentLayout;

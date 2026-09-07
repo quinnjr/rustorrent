@@ -110,26 +110,39 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!("Restoring {} torrent(s) from database", total);
             let mut restored = 0usize;
             let mut hashes_fixed = 0usize;
+            // Old keys that were successfully re-restored under a corrected
+            // hash — only these may be pruned. Records we could not restore
+            // keep their (bad) key so a later run can retry them.
             let mut bad_hashes: Vec<String> = Vec::new();
+            let mut unmigrated_hashes: Vec<String> = Vec::new();
 
             for state in torrent_states {
                 let needs_fix = state.info_hash.len() == 80;
-                if needs_fix {
-                    bad_hashes.push(state.info_hash.clone());
-                }
                 match download_manager.restore_torrent(&state).await {
                     Ok(()) => {
                         restored += 1;
                         if needs_fix {
                             hashes_fixed += 1;
+                            bad_hashes.push(state.info_hash.clone());
                         }
                         tracing::debug!("  {} ({})", state.name, state.info_hash);
                     }
                     Err(e) => {
+                        if needs_fix {
+                            unmigrated_hashes.push(state.info_hash.clone());
+                        }
                         tracing::warn!("  Failed to restore {}: {}", state.info_hash, e);
                     }
                 }
                 // `state` is dropped here, freeing its metadata
+            }
+            if !unmigrated_hashes.is_empty() {
+                tracing::warn!(
+                    "Migration: {} double-hex-encoded record(s) could not be restored and were \
+                     left untouched in the database (will retry next start): {}",
+                    unmigrated_hashes.len(),
+                    unmigrated_hashes.join(", ")
+                );
             }
             tracing::info!("Restored {}/{} torrent(s) into download manager", restored, total);
 
@@ -159,12 +172,29 @@ async fn main() -> anyhow::Result<()> {
                 // Only prune the old (bad) keys once the corrected records are
                 // safely persisted.
                 if saved_ok {
+                    // Never delete a key we just wrote a corrected record under.
+                    let written: std::collections::HashSet<&str> =
+                        batch.iter().map(|s| s.info_hash.as_str()).collect();
+                    let mut pruned = 0usize;
                     for old_hash in &bad_hashes {
-                        if let Err(e) = database.remove_torrent_state(old_hash) {
-                            tracing::warn!("Migration: failed to remove stale hash {}: {}", old_hash, e);
+                        if written.contains(old_hash.as_str()) {
+                            continue;
+                        }
+                        match database.remove_torrent_state(old_hash) {
+                            Ok(()) => pruned += 1,
+                            Err(e) => tracing::warn!(
+                                "Migration: failed to remove stale hash {} (record kept): {}",
+                                old_hash,
+                                e
+                            ),
                         }
                     }
-                    tracing::info!("Database migration complete — {} hash(es) corrected", hashes_fixed);
+                    tracing::info!(
+                        "Database migration complete — {} hash(es) corrected, {} stale key(s) pruned, {} left for retry",
+                        hashes_fixed,
+                        pruned,
+                        unmigrated_hashes.len()
+                    );
                 } else {
                     tracing::warn!(
                         "Migration incomplete — leaving old records in place to avoid data loss; will retry next start"
@@ -511,6 +541,8 @@ async fn main() -> anyhow::Result<()> {
         seeding_engine: seeding_engine.clone(),
         dht: dht_node.clone(),
         auth: auth_state,
+        // Replaced by `start_server` with a receiver wired to the real signal.
+        shutdown_rx: web::inert_shutdown(),
     };
 
     // ── Webhook notifications ───────────────────────────────────────

@@ -200,15 +200,33 @@ async fn main() -> ExitCode {
         }
     }
 
-    // Signal handler for graceful shutdown
-    let shutdown = tokio::signal::ctrl_c();
-    tokio::pin!(shutdown);
-
     let poll_interval = tokio::time::Duration::from_secs(cfg.poll_interval);
 
-    // Immediately run the first poll
-    if let Err(e) = poll_cycle(&client, &cfg, &mut seen, args.dry_run, api_password.as_deref()).await {
-        tracing::error!("Poll cycle error: {:#}", e);
+    // Immediately run the first poll. Race it against SIGINT/SIGTERM so a
+    // shutdown signal during a (potentially long) first poll still exits
+    // promptly; the seen-state is flushed unconditionally below regardless
+    // of which branch wins, since items are also flushed as they're marked
+    // during the cycle (see `poll_cycle`).
+    let mut shutdown_requested = false;
+    tokio::select! {
+        result = poll_cycle(&client, &cfg, &mut seen, args.dry_run, api_password.as_deref()) => {
+            if let Err(e) = result {
+                tracing::error!("Poll cycle error: {:#}", e);
+            }
+        }
+        _ = shutdown_signal() => {
+            tracing::info!("Shutdown signal received during initial poll");
+            shutdown_requested = true;
+        }
+    }
+
+    if let Err(e) = seen.flush() {
+        tracing::error!("Failed to flush seen state: {:#}", e);
+    }
+
+    if shutdown_requested {
+        tracing::info!("Shutting down");
+        return ExitCode::SUCCESS;
     }
 
     if args.once {
@@ -223,15 +241,51 @@ async fn main() -> ExitCode {
                 if let Err(e) = poll_cycle(&client, &cfg, &mut seen, args.dry_run, api_password.as_deref()).await {
                     tracing::error!("Poll cycle error: {:#}", e);
                 }
+                if let Err(e) = seen.flush() {
+                    tracing::error!("Failed to flush seen state: {:#}", e);
+                }
             }
-            _ = &mut shutdown => {
-                tracing::info!("Shutting down");
+            _ = shutdown_signal() => {
+                tracing::info!("Shutdown signal received, flushing seen state and shutting down");
+                if let Err(e) = seen.flush() {
+                    tracing::error!("Failed to flush seen state on shutdown: {:#}", e);
+                }
                 break;
             }
         }
     }
 
     ExitCode::SUCCESS
+}
+
+/// Resolves when either SIGINT (Ctrl-C, all platforms) or SIGTERM (unix
+/// only — sent by `systemctl stop`, `docker stop`, process managers, etc.)
+/// is received. Used to trigger a prompt, flush-before-exit shutdown so a
+/// signal arriving mid-cycle never loses already-submitted items.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!("Failed to install SIGTERM handler: {}", e);
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 /// Run one complete poll cycle across all enabled feeds.
@@ -257,7 +311,7 @@ async fn poll_cycle(
             continue;
         }
 
-        let items = match feed::fetch_and_match(client, label, feed_config).await {
+        let items = match feed::fetch_and_match(client, label, feed_config, seen).await {
             Ok(items) => items,
             Err(e) => {
                 tracing::warn!(feed = label, "Failed to fetch/parse feed: {:#}", e);
@@ -285,7 +339,9 @@ async fn poll_cycle(
                     item.torrent_url,
                     item.category
                 );
-                // Still mark as seen in dry-run so repeated dry-runs don't re-report
+                // Still mark as seen in dry-run so repeated dry-runs don't re-report.
+                // Flushed immediately (not deferred to end-of-cycle) so a
+                // SIGTERM/SIGINT mid-cycle can never lose it.
                 seen.mark_seen_deferred(state::SeenItem {
                     id: item.id,
                     title: item.title,
@@ -293,6 +349,9 @@ async fn poll_cycle(
                     category: item.category,
                     seen_at: Utc::now(),
                 });
+                if let Err(e) = seen.flush() {
+                    tracing::warn!("Failed to persist seen state: {:#}", e);
+                }
                 total_new += 1;
                 continue;
             }
@@ -332,8 +391,10 @@ async fn poll_cycle(
                         );
                     }
 
-                    // Mark as seen only after successful submission (flushed
-                    // once at the end of the cycle).
+                    // Mark as seen only after successful submission, and
+                    // flush immediately: a SIGTERM/SIGINT arriving mid-cycle
+                    // must never lose track of an item that was already
+                    // submitted, or it would be re-downloaded on next start.
                     seen.mark_seen_deferred(state::SeenItem {
                         id: item.id,
                         title: item.title,
@@ -341,6 +402,9 @@ async fn poll_cycle(
                         category: item.category,
                         seen_at: Utc::now(),
                     });
+                    if let Err(e) = seen.flush() {
+                        tracing::warn!("Failed to persist seen state: {:#}", e);
+                    }
                     total_new += 1;
                 }
                 Err(e) => {
@@ -353,11 +417,6 @@ async fn poll_cycle(
                 }
             }
         }
-    }
-
-    // Persist all newly-seen items once per cycle rather than per item.
-    if total_new > 0 {
-        seen.flush()?;
     }
 
     if total_new > 0 {

@@ -231,6 +231,8 @@ export interface AddSettings {
   savePath: string;
   category: string;
   rename: string;
+  /** Comma-separated tags, as typed in the add dialog's Tags field. */
+  tags: string;
   contentLayout: ContentLayout;
   startPaused: boolean;
   skipHashCheck: boolean;

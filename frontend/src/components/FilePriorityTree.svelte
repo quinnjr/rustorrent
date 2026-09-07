@@ -11,8 +11,13 @@
   interface Props {
     files: TorrentFileEntry[];
     priorities: FilePriorityLevel[];
+    /** Called with the full next `priorities` array on any change. Plain
+     *  (non-bindable) prop by design: the caller (an add-dialog store entry)
+     *  owns the array and must route every change through its own
+     *  store-level patch, or the store never notices the mutation. */
+    onchange: (priorities: FilePriorityLevel[]) => void;
   }
-  let { files, priorities = $bindable() }: Props = $props();
+  let { files, priorities, onchange }: Props = $props();
 
   const PRIORITY_OPTIONS: FilePriorityLevel[] = ["Skip", "Normal", "High", "Maximum"];
 
@@ -54,8 +59,9 @@
   }
 
   function setFilePriority(fileIndex: number, priority: FilePriorityLevel) {
-    priorities[fileIndex] = priority;
-    priorities = [...priorities];
+    const next = [...priorities];
+    next[fileIndex] = priority;
+    onchange(next);
   }
 
   function toggleFile(fileIndex: number) {
@@ -64,8 +70,9 @@
 
   /** Apply a priority to every file under a folder. */
   function setFolderPriority(node: TreeNode, priority: FilePriorityLevel) {
-    for (const idx of fileIndicesUnder(node)) priorities[idx] = priority;
-    priorities = [...priorities];
+    const next = [...priorities];
+    for (const idx of fileIndicesUnder(node)) next[idx] = priority;
+    onchange(next);
   }
 
   function toggleFolder(node: TreeNode) {
@@ -74,7 +81,7 @@
   }
 
   function setAll(priority: FilePriorityLevel) {
-    priorities = files.map(() => priority);
+    onchange(files.map(() => priority));
   }
 
   const selectClass =
@@ -92,7 +99,7 @@
   </div>
 
   <div class="max-h-56 overflow-auto text-xs">
-    {#each rows as row (row.node.path)}
+    {#each rows as row (row.node.key)}
       {@const node = row.node}
       <div
         class="flex items-center gap-1.5 px-2 py-0.5 hover:bg-surface-700/30"

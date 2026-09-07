@@ -465,6 +465,35 @@ struct HeavyMetaRef<'a> {
     files: &'a [FileInfo],
 }
 
+/// Deserialization target for reading back only the `files` field of a
+/// [`HeavyMeta`] blob. Unlike `HeavyMeta`, this doesn't allocate a
+/// `Vec<[u8; 20]>` for `piece_hashes` (potentially multi-MB): serde skips the
+/// unrecognized `piece_hashes` field with a cheap, allocation-free scan.
+/// Used to detect in-place changes to `files` (e.g. `FileInfo::priority`)
+/// that a bare presence probe like [`record_has_files`] can't see.
+#[derive(serde::Deserialize, Default)]
+struct HeavyMetaFilesOnly {
+    #[serde(default)]
+    files: Vec<FileInfo>,
+}
+
+/// Whether two `files` lists differ in content — including fields like
+/// [`FileInfo::priority`] that can change after the torrent was first
+/// stored. `FileInfo` intentionally doesn't derive `PartialEq` (it lives in
+/// `torrent::metadata`, outside this module's edit scope for this fix), so
+/// fields are compared individually here instead.
+fn files_differ(a: &[FileInfo], b: &[FileInfo]) -> bool {
+    a.len() != b.len()
+        || a.iter().zip(b.iter()).any(|(x, y)| {
+            x.path != y.path
+                || x.size != y.size
+                || x.start_piece != y.start_piece
+                || x.end_piece != y.end_piece
+                || x.start_offset != y.start_offset
+                || x.priority != y.priority
+        })
+}
+
 /// Return a copy of `state` with the heavy metadata fields cleared (the form
 /// stored in `TORRENT_TABLE`). `piece_hashes` is an `Arc`, so clearing it is
 /// cheap; `is_single_file` is intentionally kept (it's a scalar the bulk
@@ -532,16 +561,33 @@ fn write_state_split(
     let inc_has_files = !m.files.is_empty();
 
     if inc_has_hashes || inc_has_files {
-        // Incoming carries heavy data. Read the existing meta row once and use
-        // cheap byte-probes (no deserialize) to see what it already holds;
-        // only write the fields it's missing.
+        // Incoming carries heavy data. Read the existing meta row once.
+        //
+        // `piece_hashes` is genuinely immutable per info_hash, so a cheap
+        // byte-probe (no deserialize) is enough to decide whether it needs
+        // writing at all.
+        //
+        // `files` is NOT immutable — `FileInfo::priority` can change after
+        // the torrent is first saved — so a bare presence probe isn't
+        // sufficient: it would silently drop priority updates forever
+        // (`need_files` would always be false once any file data was
+        // stored once). Instead, decode just the stored `files` field
+        // (skipping the — possibly huge — `piece_hashes` field without
+        // allocating it, via `HeavyMetaFilesOnly`) and compare content.
         let existing = meta_table
             .get(info_hash.as_str())?
             .map(|v| v.value().to_vec());
         let meta_has_hashes = existing.as_deref().is_some_and(record_has_piece_hashes);
-        let meta_has_files = existing.as_deref().is_some_and(record_has_files);
         let need_hashes = inc_has_hashes && !meta_has_hashes;
-        let need_files = inc_has_files && !meta_has_files;
+        let need_files = inc_has_files
+            && match existing
+                .as_deref()
+                .and_then(|b| serde_json::from_slice::<HeavyMetaFilesOnly>(b).ok())
+            {
+                Some(stored) => files_differ(&stored.files, &m.files),
+                // No existing meta row, or it's unparseable: needs writing.
+                None => true,
+            };
 
         if need_hashes || need_files {
             match existing
@@ -1205,6 +1251,48 @@ mod tests {
             "files not clobbered by hashes-only save"
         );
         assert_eq!(loaded.piece_hashes.len(), 20);
+    }
+
+    #[test]
+    fn test_file_priority_change_is_persisted() {
+        // Unlike piece_hashes, `files` is not truly immutable: FileInfo::priority
+        // can change after the torrent is first saved (e.g. the user toggles a
+        // file to Skip). A re-save with an updated priority must overwrite the
+        // stored meta row, not be treated as a no-op just because `files` was
+        // already non-empty.
+        use crate::torrent::FilePriority;
+
+        let (_dir, db) = create_test_db();
+        db.save_torrent_state(&full_state("pri", 4)).unwrap();
+        assert_eq!(
+            db.load_torrent_state("pri")
+                .unwrap()
+                .unwrap()
+                .metadata
+                .unwrap()
+                .files[0]
+                .priority,
+            FilePriority::Normal
+        );
+
+        let mut updated = full_state("pri", 4);
+        if let Some(m) = updated.metadata.as_mut() {
+            m.files[0].priority = FilePriority::Skip;
+        }
+        db.save_torrent_state(&updated).unwrap();
+
+        let loaded = db
+            .load_torrent_state("pri")
+            .unwrap()
+            .unwrap()
+            .metadata
+            .unwrap();
+        assert_eq!(
+            loaded.files[0].priority,
+            FilePriority::Skip,
+            "priority change must be persisted, not dropped as a no-op"
+        );
+        assert_eq!(loaded.piece_hashes.len(), 4, "hashes still intact");
     }
 
     #[test]

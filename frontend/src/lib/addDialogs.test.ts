@@ -9,6 +9,7 @@ function settings(overrides: Partial<AddSettings> = {}): AddSettings {
     savePath: "",
     category: "",
     rename: "",
+    tags: "",
     contentLayout: "Original",
     startPaused: false,
     skipHashCheck: false,

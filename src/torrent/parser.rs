@@ -13,6 +13,32 @@ use super::metadata::{TorrentMetadata, FileInfo, FilePriority, TorrentFile};
 /// torrent.
 const MAX_PIECE_LENGTH: u64 = 256 * 1024 * 1024;
 
+/// Replacement used when a torrent name sanitizes down to nothing.
+const NAME_FALLBACK: &str = "_";
+
+/// Sanitize an untrusted torrent `name` into a single safe path component.
+///
+/// The name is joined into on-disk paths all over the download pipeline, so a
+/// crafted name (`../..`, `/etc`, `C:\`) must never survive parsing. Path
+/// separators and control characters are replaced, and a name consisting only
+/// of dots (`.`, `..`, `...`) or whitespace collapses to [`NAME_FALLBACK`].
+pub(crate) fn sanitize_torrent_name(name: &str) -> String {
+    let replaced: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' => '_',
+            c if (c as u32) < 0x20 || c == '\u{7f}' => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = replaced.trim();
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '.') {
+        NAME_FALLBACK.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Reject nonsensical or hostile piece lengths before any piece math.
 fn validate_piece_length(piece_length: u64) -> Result<()> {
     if piece_length == 0 || piece_length > MAX_PIECE_LENGTH {
@@ -95,8 +121,10 @@ impl TorrentParser {
             anyhow::bail!("Unsupported magnet info hash format: {}", info_hash);
         }
 
+        // `dn` is attacker-controlled and ends up in filesystem paths, so
+        // sanitize it before it enters the metadata.
         let name = params.get("dn")
-            .cloned()
+            .map(|dn| sanitize_torrent_name(dn))
             .unwrap_or_else(|| info_hash.clone());
         
         let trackers: Vec<String> = params.iter()
@@ -135,6 +163,11 @@ impl TorrentParser {
 
         // lava_torrent::Torrent::info_hash() already returns a lowercase hex string
         let info_hash = torrent.info_hash();
+
+        // The torrent name is untrusted and is joined into on-disk paths by
+        // the download/seeding engines; sanitize it once here so every
+        // consumer sees a safe single-component name.
+        let name = sanitize_torrent_name(&torrent.name);
         
         let piece_hashes: Vec<[u8; 20]> = torrent.pieces
             .iter()
@@ -169,7 +202,7 @@ impl TorrentParser {
                     // Fall back to torrent name or a generated filename.
                     if file_path.as_os_str().is_empty() {
                         if file_list.len() == 1 {
-                            file_path = PathBuf::from(&torrent.name);
+                            file_path = PathBuf::from(&name);
                         } else {
                             file_path = PathBuf::from(format!("file_{}", idx));
                         }
@@ -188,14 +221,14 @@ impl TorrentParser {
                 // If there's exactly one file whose path matches the torrent
                 // name, this is effectively a single-file torrent.
                 let is_single = file_list.len() == 1
-                    && files[0].path.to_string_lossy() == torrent.name;
+                    && files[0].path.to_string_lossy() == name;
                 (files, total, is_single)
             }
             None => {
                 // Single file torrent
                 let size = torrent.length as u64;
                 let files = vec![FileInfo {
-                    path: PathBuf::from(&torrent.name),
+                    path: PathBuf::from(&name),
                     size,
                     start_piece: 0,
                     end_piece: (size.saturating_sub(1) / piece_length) as usize,
@@ -220,7 +253,7 @@ impl TorrentParser {
         
         Ok(TorrentMetadata {
             info_hash,
-            name: torrent.name.clone(),
+            name,
             total_size,
             piece_length,
             num_pieces,
@@ -442,7 +475,11 @@ mod tests {
     }
 
     mod piece_geometry {
-        use super::super::{validate_piece_length, validate_hash_count, MAX_PIECE_LENGTH};
+        use super::super::{
+            sanitize_torrent_name, validate_hash_count, validate_piece_length, MAX_PIECE_LENGTH,
+            NAME_FALLBACK,
+        };
+        use super::super::TorrentParser;
 
         #[test]
         fn piece_length_bounds() {
@@ -451,6 +488,32 @@ mod tests {
             assert!(validate_piece_length(MAX_PIECE_LENGTH).is_ok(), "at cap ok");
             assert!(validate_piece_length(MAX_PIECE_LENGTH + 1).is_err(), "over cap rejected");
             assert!(validate_piece_length(1u64 << 60).is_err(), "exabyte rejected");
+        }
+
+        #[test]
+        fn torrent_names_are_sanitized() {
+            // Traversal attempts collapse to a harmless single component.
+            assert_eq!(sanitize_torrent_name("../.."), ".._..");
+            assert_eq!(sanitize_torrent_name("/etc/passwd"), "_etc_passwd");
+            assert_eq!(sanitize_torrent_name("..\\..\\windows"), ".._.._windows");
+            // Pure-dot and empty names fall back to the placeholder.
+            assert_eq!(sanitize_torrent_name(".."), NAME_FALLBACK);
+            assert_eq!(sanitize_torrent_name("."), NAME_FALLBACK);
+            assert_eq!(sanitize_torrent_name("   "), NAME_FALLBACK);
+            assert_eq!(sanitize_torrent_name(""), NAME_FALLBACK);
+            // Control characters are replaced.
+            assert_eq!(sanitize_torrent_name("bad\u{0}name"), "bad_name");
+            // Ordinary names survive untouched (bar surrounding whitespace).
+            assert_eq!(sanitize_torrent_name("Some.Torrent-2024"), "Some.Torrent-2024");
+            assert_eq!(sanitize_torrent_name("  Spaced Out  "), "Spaced Out");
+        }
+
+        #[test]
+        fn magnet_display_name_is_sanitized() {
+            let magnet = "magnet:?xt=urn:btih:1234567890abcdef1234567890abcdef12345678&dn=..%2F..%2Fetc";
+            let metadata = TorrentParser::parse_magnet(magnet).expect("parses");
+            assert_eq!(metadata.name, ".._.._etc");
+            assert!(!metadata.name.contains('/'));
         }
 
         #[test]

@@ -2,7 +2,7 @@
   import { createEventDispatcher } from "svelte";
   import { config, categories } from "../lib/stores";
   import { api } from "../lib/api";
-  import { fetchCategories } from "../lib/data";
+  import { fetchCategories, fetchConfig } from "../lib/data";
   import type { AppConfig, CategoryEntry, SmtpConfig, SmtpSecurity } from "../lib/types";
 
   export let open = false;
@@ -87,23 +87,50 @@
     catPaths = next;
   }
 
+  // Add an edit-buffer row for any category that doesn't have one yet, without
+  // touching rows already seeded (which may hold in-progress edits). Without
+  // this, a category that appears *after* the initial seed (e.g. created from
+  // an add-torrent dialog while Settings is open) has no entry in `catPaths`;
+  // clicking its never-touched "Save" button would then send
+  // `undefined?.trim() || null` and blow away that category's real
+  // default_save_path with null.
+  function seedMissingCatPaths(list: CategoryEntry[]) {
+    let changed = false;
+    const next = { ...catPaths };
+    for (const c of list) {
+      if (!(c.name in next)) {
+        next[c.name] = c.default_save_path ?? "";
+        changed = true;
+      }
+    }
+    if (changed) catPaths = next;
+  }
+
   // Seed the edit buffer only when the modal opens — NOT on every $categories
   // change, or an SSE-driven category refresh would clobber in-progress edits.
+  // (New categories that show up later are still picked up via
+  // seedMissingCatPaths, which never touches existing rows.)
   let catPathsSeeded = false;
   $: if (open && !catPathsSeeded) {
     initCatPaths($categories);
     catPathsSeeded = true;
   } else if (!open) {
     catPathsSeeded = false;
+  } else {
+    seedMissingCatPaths($categories);
   }
 
   async function saveCategoryPath(name: string) {
     catSaving = name;
     catError = "";
     try {
+      // Fall back to the category's current value rather than sending a bare
+      // `null` if this row was somehow never seeded.
+      const current = cats.find((c) => c.name === name)?.default_save_path ?? "";
+      const value = (catPaths[name] ?? current).trim();
       await api(`/api/categories/${encodeURIComponent(name)}`, {
         method: "PUT",
-        body: JSON.stringify({ default_save_path: catPaths[name]?.trim() || null }),
+        body: JSON.stringify({ default_save_path: value || null }),
       });
       await fetchCategories();
     } catch (e) {
@@ -175,6 +202,19 @@
   const checkboxClass =
     "rounded border-gray-600 bg-surface-700 text-blue-600 focus:ring-blue-500/20";
 
+  // Re-fetch config when the modal opens: other parts of the app (e.g. an
+  // add-torrent dialog creating a category, or an RSS feed edit) can update
+  // the backend config while this modal is closed, and the in-memory
+  // `$config` store snapshot from page load would otherwise be stale the
+  // moment this modal reads from it below.
+  let configFetchedForOpen = false;
+  $: if (open && !configFetchedForOpen) {
+    configFetchedForOpen = true;
+    fetchConfig();
+  } else if (!open) {
+    configFetchedForOpen = false;
+  }
+
   $: if (open && $config) {
     bindAddress = $config.bind_address;
     webPort = $config.web_port;
@@ -210,11 +250,15 @@
     dispatch("close");
   }
 
-  async function handleSave(e: Event) {
-    e.preventDefault();
-    if (!$config || saving) return;
-
-    const updated: AppConfig = JSON.parse(JSON.stringify($config));
+  /**
+   * Apply this modal's edited fields onto `base` and return the result. `base`
+   * should always be a config just fetched from the server — never `$config`
+   * captured earlier — so fields this modal never shows (categories, RSS,
+   * anything another part of the app changed since) round-trip untouched
+   * instead of being silently reverted to a stale snapshot.
+   */
+  function applyEdits(base: AppConfig): AppConfig {
+    const updated: AppConfig = JSON.parse(JSON.stringify(base));
     updated.bind_address = bindAddress;
     updated.web_port = Number(webPort) || 8080;
     updated.default_save_path = defaultSavePath;
@@ -233,9 +277,21 @@
       updated.download.enable_pex = enablePex;
       updated.download.seed_ratio_limit = Number(seedRatioLimit) || 0;
     }
+    return updated;
+  }
+
+  async function handleSave(e: Event) {
+    e.preventDefault();
+    if (saving) return;
 
     saving = true;
     try {
+      // Re-fetch immediately before saving too: this catches anything that
+      // changed in the time between opening the modal and clicking Save
+      // (e.g. a per-category save path saved a moment ago via the button
+      // above), so this PUT can't clobber it with the open-time snapshot.
+      const fresh = await api<AppConfig>("/api/config");
+      const updated = applyEdits(fresh);
       await api<{ message: string }>("/api/config", {
         method: "PUT",
         body: JSON.stringify(updated),
@@ -632,7 +688,7 @@
                   <details class="pt-1">
                     <summary class="cursor-pointer text-gray-400 hover:text-gray-200">Affected torrents</summary>
                     <div class="max-h-48 overflow-y-auto mt-2 space-y-1 font-mono text-[10px]">
-                      {#each reconcileReport.actions.filter((a) => a.status !== "already_correct") as a}
+                      {#each reconcileReport.actions.filter((a) => a.status !== "already_correct") as a (a.info_hash)}
                         <div class="border-l-2 border-gray-600 pl-2">
                           <div class="text-gray-300">
                             <span class="text-gray-500">[{a.status}]</span> {a.name}

@@ -3,7 +3,10 @@ import type { TorrentFileEntry, FilePriorityLevel } from "./types";
 /** A node in the file/folder tree built from torrent file paths. */
 export interface TreeNode {
   name: string;
-  /** Full slash-joined path from the torrent root. */
+  /** Full slash-joined path from the torrent root. Two file nodes MAY share
+   *  this (a torrent can legitimately list the same path twice) — use `key`,
+   *  not `path`, wherever a node needs a unique identity (e.g. Svelte's
+   *  `{#each ... (key)}`). */
   path: string;
   isFile: boolean;
   /** Index into the flat `files[]` array; only set on file nodes. */
@@ -11,10 +14,14 @@ export interface TreeNode {
   /** Aggregate byte size (own size for files, subtree sum for folders). */
   size: number;
   children: TreeNode[];
+  /** Globally unique node identity. Folders are unique by path; files also
+   *  fold in their `fileIndex` so duplicate paths don't collapse into (and
+   *  overwrite) a single node. */
+  key: string;
 }
 
-function makeNode(name: string, path: string, isFile: boolean): TreeNode {
-  return { name, path, isFile, fileIndex: -1, size: 0, children: [] };
+function makeNode(name: string, path: string, isFile: boolean, key: string): TreeNode {
+  return { name, path, isFile, fileIndex: -1, size: 0, children: [], key };
 }
 
 /**
@@ -25,7 +32,7 @@ function makeNode(name: string, path: string, isFile: boolean): TreeNode {
  * sum of their descendants. Children are sorted folders-first, then by name.
  */
 export function buildTree(files: TorrentFileEntry[]): TreeNode {
-  const root = makeNode("", "", false);
+  const root = makeNode("", "", false, "d\0");
   // Path (+ file/folder flag) → node, so child lookup is O(1) instead of a
   // linear scan of each folder's children (which made a wide directory O(n²)).
   const index = new Map<string, TreeNode>();
@@ -37,10 +44,16 @@ export function buildTree(files: TorrentFileEntry[]): TreeNode {
     parts.forEach((part, depth) => {
       pathSoFar = pathSoFar ? `${pathSoFar}/${part}` : part;
       const isFile = depth === parts.length - 1;
-      const key = `${isFile ? "f" : "d"}\0${pathSoFar}`;
+      // Folders with the same path are the same folder — dedupe on path
+      // alone. Files are different: a torrent can list the same path twice
+      // (a malformed or hand-crafted .torrent), and each entry is still a
+      // distinct file with its own index/size, so fold `fileIndex` into the
+      // key too rather than letting the second one silently overwrite the
+      // first's `fileIndex`.
+      const key = isFile ? `f\0${pathSoFar}\0${fileIndex}` : `d\0${pathSoFar}`;
       let child = index.get(key);
       if (!child) {
-        child = makeNode(part, pathSoFar, isFile);
+        child = makeNode(part, pathSoFar, isFile, key);
         node.children.push(child);
         index.set(key, child);
       }

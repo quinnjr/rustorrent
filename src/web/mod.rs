@@ -36,6 +36,25 @@ pub struct AppState {
     /// outside the engine's tick loop (e.g. metadata refresh).
     pub dht: Option<Arc<DhtNode>>,
     pub auth: AuthState,
+    /// Flips to `true` when the process begins shutting down. Long-lived
+    /// responses (the SSE stream) select on this so they terminate instead of
+    /// holding graceful shutdown open forever. `start_server` installs the real
+    /// channel; callers construct `AppState` with [`inert_shutdown`].
+    pub shutdown_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+/// A shutdown receiver that never fires.
+///
+/// Used as the placeholder in a freshly built [`AppState`]: [`start_server`]
+/// replaces it with the receiver wired to the real shutdown signal. The sender
+/// is kept alive for the process lifetime so `changed()`/`wait_for()` on the
+/// placeholder pends rather than erroring out.
+pub fn inert_shutdown() -> tokio::sync::watch::Receiver<bool> {
+    static INERT: std::sync::OnceLock<tokio::sync::watch::Sender<bool>> =
+        std::sync::OnceLock::new();
+    INERT
+        .get_or_init(|| tokio::sync::watch::channel(false).0)
+        .subscribe()
 }
 
 /// Default request-body limit for the JSON API surface.
@@ -164,10 +183,47 @@ where
 
     tracing::info!("Web UI available at http://{}", addr);
 
+    // Wire the caller's shutdown future to a watch channel so long-lived
+    // responses (the SSE stream) can observe it and end themselves. Without
+    // this, a single connected SSE client keeps `with_graceful_shutdown`
+    // waiting forever and the caller's flush/persist work never runs.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut drain_rx = shutdown_tx.subscribe();
+
+    let mut state = state;
+    state.shutdown_rx = shutdown_rx;
+
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, build_router(state))
-        .with_graceful_shutdown(shutdown)
-        .await?;
+
+    let signal = async move {
+        shutdown.await;
+        let _ = shutdown_tx.send(true);
+    };
+
+    let server = std::future::IntoFuture::into_future(
+        axum::serve(listener, build_router(state)).with_graceful_shutdown(signal),
+    );
+    tokio::pin!(server);
+
+    // Phase 1: run until either the server exits on its own or shutdown starts.
+    tokio::select! {
+        res = &mut server => return Ok(res?),
+        _ = drain_rx.wait_for(|started| *started) => {}
+    }
+
+    // Phase 2: shutdown has begun — bound the drain so a wedged connection
+    // can never block the state flush the caller performs after we return.
+    match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut server).await {
+        Ok(res) => res?,
+        Err(_) => tracing::warn!(
+            "Graceful shutdown still draining after {}s — abandoning in-flight connections",
+            SHUTDOWN_DRAIN_TIMEOUT.as_secs()
+        ),
+    }
 
     Ok(())
 }
+
+/// Upper bound on how long we wait for in-flight connections to drain after a
+/// shutdown signal before giving up and returning to the caller.
+const SHUTDOWN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);

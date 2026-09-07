@@ -51,8 +51,8 @@
 
 <svelte:window on:keydown={onKeydown} />
 
-{#each $addDialogs as dialog, i (dialog.id)}
-  <TorrentAddDialog bind:dialog={$addDialogs[i]} />
+{#each $addDialogs as dialog (dialog.id)}
+  <TorrentAddDialog {dialog} />
 {/each}
 
 {#if count > 1}

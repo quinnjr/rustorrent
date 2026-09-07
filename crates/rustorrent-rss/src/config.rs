@@ -57,8 +57,10 @@ pub struct FeedConfig {
 
     /// Skip items that look like batch/season releases (e.g. "Batch",
     /// "Complete", episode ranges like "01-12") instead of a single
-    /// episode. Default: true.
-    #[serde(default = "default_true")]
+    /// episode. Default: false — there is no UI toggle for this yet, so
+    /// defaulting to true would silently change behaviour for existing
+    /// feeds that have never heard of this setting.
+    #[serde(default)]
     pub exclude_batch: bool,
 }
 
@@ -137,7 +139,7 @@ poll_interval = 300
 # - category:           Category to assign (created automatically if needed)
 # - enabled:            Optional, defaults to true
 # - search_description: Optional, also match against item description
-# - exclude_batch:       Optional, skip batch/season releases (default: true)
+# - exclude_batch:       Optional, skip batch/season releases (default: false)
 
 [feeds.linux-isos]
 url = "https://distrowatch.com/news/torrents.xml"
@@ -287,6 +289,6 @@ mod tests {
         let feed = &config.feeds["test"];
         assert!(feed.enabled);
         assert!(!feed.search_description);
-        assert!(feed.exclude_batch);
+        assert!(!feed.exclude_batch);
     }
 }
