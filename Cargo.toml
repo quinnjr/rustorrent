@@ -95,6 +95,7 @@ mockall = "0.13"
 assert_fs = "1.1"
 predicates = "3.1"
 criterion = { version = "0.5", features = ["html_reports"] }
+tower = { version = "0.5.3", features = ["util"] }
 
 [[bench]]
 name = "piece_hashing"

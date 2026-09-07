@@ -2106,9 +2106,22 @@ impl PieceTracker {
             return false;
         }
 
+        // `offset` is peer-controlled and arrives unvalidated from the wire
+        // (`Message::Piece { begin, .. }`). The block-index check above is not
+        // enough: the final piece of a torrent is usually shorter than
+        // `blocks.len() * BLOCK_SIZE`, so an offset inside the last block but
+        // past the real buffer passes it and then panics in the slice below
+        // (and poisons the piece-tracker mutex with it). Reject anything that
+        // does not fit entirely within this piece's buffer.
         let start = offset as usize;
-        let end = (start + data.len()).min(ap.buffer.len());
-        ap.buffer[start..end].copy_from_slice(&data[..end - start]);
+        let Some(end) = start.checked_add(data.len()) else {
+            return false;
+        };
+        if end > ap.buffer.len() {
+            return false;
+        }
+
+        ap.buffer[start..end].copy_from_slice(data);
         ap.blocks[bi] = BlockReqState::Received;
 
         ap.blocks.iter().all(|s| *s == BlockReqState::Received)
@@ -2122,6 +2135,12 @@ impl PieceTracker {
     /// Verify a piece hash. Marks as Verified or resets to Missing.
     fn verify_piece(&mut self, piece_idx: usize, hash: [u8; 20]) -> bool {
         if piece_idx >= self.num_pieces {
+            return false;
+        }
+        // `num_pieces` and `piece_hashes` can disagree: bulk-restored torrents
+        // carry the piece count but an empty hash list, so bounding only
+        // against `num_pieces` would index out of range and panic here.
+        if piece_idx >= self.piece_hashes.len() {
             return false;
         }
 
@@ -2361,4 +2380,183 @@ async fn write_piece_to_disk(
         Ok(())
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::torrent::FileInfo;
+
+    fn metadata(
+        num_pieces: usize,
+        piece_length: u64,
+        total_size: u64,
+        hashes: Vec<[u8; 20]>,
+        files: Vec<FileInfo>,
+    ) -> TorrentMetadata {
+        TorrentMetadata {
+            info_hash: "a".repeat(40),
+            name: "Test Torrent".to_string(),
+            total_size,
+            piece_length,
+            num_pieces,
+            piece_hashes: Arc::new(hashes),
+            files,
+            is_single_file: true,
+            announce: None,
+            announce_list: vec![],
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            is_private: false,
+        }
+    }
+
+    fn file(size: u64, end_piece: usize, priority: FilePriority) -> FileInfo {
+        FileInfo {
+            path: PathBuf::from("file.bin"),
+            size,
+            start_piece: 0,
+            end_piece,
+            start_offset: 0,
+            priority,
+        }
+    }
+
+    /// `offset` arrives unvalidated in a peer's `Piece` message. The final
+    /// piece of a torrent is shorter than `blocks.len() * BLOCK_SIZE`, so an
+    /// offset that passes the block-index check can still land past the real
+    /// buffer — it must be rejected, not panic (and poison the tracker mutex).
+    #[test]
+    fn receive_block_rejects_offset_past_the_piece_buffer() {
+        // One 100-byte piece with a 16 KiB piece length → exactly one block.
+        let meta = metadata(1, 16384, 100, vec![[0u8; 20]], vec![file(100, 0, FilePriority::Normal)]);
+        let mut tracker = PieceTracker::new(&meta);
+
+        let req = tracker.next_block(|_| true).expect("the only piece must be requestable");
+        assert_eq!(req.piece_idx, 0);
+        assert_eq!(req.length, 100, "the short last piece bounds the block length");
+
+        // 5000 / 16384 == 0, so the block index check passes — only the
+        // buffer-length check can catch this.
+        assert!(
+            !tracker.receive_block(0, 5000, &[0u8; 4]),
+            "an offset past the 100-byte buffer must be refused"
+        );
+
+        // Not vacuous: an in-range write is accepted and completes the piece.
+        assert!(
+            tracker.receive_block(0, 0, &[7u8; 100]),
+            "a full in-range block must complete the piece"
+        );
+    }
+
+    /// `num_pieces` and `piece_hashes` can disagree — a bulk-restored torrent
+    /// has the piece count but no hashes. Bounding only against `num_pieces`
+    /// would index out of range.
+    #[test]
+    fn verify_piece_handles_missing_piece_hashes() {
+        let meta = metadata(10, 16384, 163840, Vec::new(), vec![]);
+        let mut tracker = PieceTracker::new(&meta);
+
+        assert!(!tracker.verify_piece(0, [0u8; 20]), "no hash to compare against");
+        assert!(!tracker.verify_piece(9, [0u8; 20]));
+        assert!(!tracker.verify_piece(10, [0u8; 20]), "past num_pieces");
+        assert_eq!(tracker.verified_count, 0);
+
+        // Not vacuous: with hashes present, a matching hash still verifies.
+        let meta = metadata(1, 16384, 16384, vec![[3u8; 20]], vec![]);
+        let mut tracker = PieceTracker::new(&meta);
+        assert!(!tracker.verify_piece(0, [4u8; 20]), "wrong hash must not verify");
+        assert!(tracker.verify_piece(0, [3u8; 20]), "matching hash must verify");
+    }
+
+    #[test]
+    fn bitfield_has_all_handles_padding_bit_boundaries() {
+        // Degenerate: a zero-piece torrent is trivially "all".
+        assert!(bitfield_has_all(&[], 0));
+        // Exactly one full byte, no padding bits.
+        assert!(bitfield_has_all(&[0xFF], 8));
+        // 11 pieces: 8 in the first byte + 3 in the second (mask 0xE0).
+        assert!(bitfield_has_all(&[0xFF, 0xE0], 11));
+        // Spare padding bits may be set — the spec doesn't require them clear.
+        assert!(bitfield_has_all(&[0xFF, 0xFF], 11));
+        // 0xC0 sets only 2 of the 3 required bits.
+        assert!(!bitfield_has_all(&[0xFF, 0xC0], 11));
+        // A hole in the first byte must be caught.
+        assert!(!bitfield_has_all(&[0xEF, 0xE0], 11));
+        // Bitfield shorter than ceil(11/8) bytes.
+        assert!(!bitfield_has_all(&[0xFF], 11));
+    }
+
+    #[test]
+    fn peer_has_piece_rejects_out_of_range_indices() {
+        // An empty bitfield has nothing.
+        assert!(!peer_has_piece(&[], 0, false));
+        // An index past the end of a short bitfield must not index out of range.
+        assert!(!peer_has_piece(&[0x80], 100, false));
+        // Bit 0 is the most significant bit of byte 0.
+        assert!(peer_has_piece(&[0x80], 0, false));
+        assert!(!peer_has_piece(&[0x80], 1, false));
+        // A declared seed short-circuits, even with no bitfield received yet.
+        assert!(peer_has_piece(&[], 0, true));
+    }
+
+    /// If the resolved output path is an existing directory, opening it for
+    /// writing would fail with a confusing OS error — the guard must name the
+    /// real problem instead.
+    #[tokio::test]
+    async fn write_piece_to_disk_rejects_a_directory_target() {
+        let dir = tempfile::tempdir().unwrap();
+        // is_single + an empty file path resolves to `<save_path>/<name>`.
+        std::fs::create_dir(dir.path().join("Test Torrent")).unwrap();
+
+        let mut meta = metadata(1, 16384, 100, vec![[0u8; 20]], vec![]);
+        meta.files = vec![FileInfo {
+            path: PathBuf::new(),
+            size: 100,
+            start_piece: 0,
+            end_piece: 0,
+            start_offset: 0,
+            priority: FilePriority::Normal,
+        }];
+
+        let err = write_piece_to_disk(0, vec![0u8; 100], Arc::new(meta), dir.path())
+            .await
+            .expect_err("writing a piece onto a directory must fail");
+        assert!(
+            err.to_string().contains("is a directory"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Contract check: when every file is skipped, `PieceTracker` selects no
+    /// pieces and reports 0% forever — `is_complete()` is deliberately false.
+    /// (This differs from `FileChecker::scan`, which reports an all-skipped
+    /// torrent as Complete. Pinning the divergence so a change is deliberate.)
+    #[test]
+    fn all_files_skipped_selects_nothing_and_never_completes() {
+        let meta = metadata(
+            4,
+            16384,
+            65536,
+            vec![[0u8; 20]; 4],
+            vec![file(65536, 3, FilePriority::Skip)],
+        );
+        let tracker = PieceTracker::new(&meta);
+
+        assert_eq!(tracker.selected_count, 0, "a fully skipped torrent selects no pieces");
+        assert!(!tracker.is_complete(), "is_complete() is false with nothing selected");
+        assert_eq!(tracker.progress(), 0.0, "progress() is 0.0, not 1.0");
+
+        // Not vacuous: the same torrent with a normal-priority file selects all.
+        let meta = metadata(
+            4,
+            16384,
+            65536,
+            vec![[0u8; 20]; 4],
+            vec![file(65536, 3, FilePriority::Normal)],
+        );
+        assert_eq!(PieceTracker::new(&meta).selected_count, 4);
+    }
 }

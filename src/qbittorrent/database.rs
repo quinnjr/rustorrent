@@ -330,4 +330,46 @@ mod tests {
         assert_eq!(result.torrents.len(), 1);
         assert_eq!(result.torrents[0].name, "existing");
     }
+
+    #[test]
+    fn import_all_bails_when_bt_backup_missing() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let db = QBittorrentDatabase::new(temp_dir.path());
+
+        let err = db.import_all().unwrap_err();
+        assert!(
+            err.to_string().contains("BT_backup"),
+            "error should mention BT_backup: {err}"
+        );
+    }
+
+    #[test]
+    fn import_all_ok_with_zero_torrents_for_empty_bt_backup() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(temp_dir.path().join("BT_backup")).unwrap();
+        let db = QBittorrentDatabase::new(temp_dir.path());
+
+        let result = db.import_all().unwrap();
+        assert!(result.torrents.is_empty());
+    }
+
+    #[test]
+    fn find_torrent_file_matches_case_insensitively_and_none_when_absent() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let bt_backup = temp_dir.path().join("BT_backup");
+        std::fs::create_dir_all(&bt_backup).unwrap();
+        std::fs::write(bt_backup.join("abcdef.torrent"), b"data").unwrap();
+
+        let db = QBittorrentDatabase::new(temp_dir.path());
+
+        assert_eq!(
+            db.find_torrent_file("abcdef"),
+            Some(bt_backup.join("abcdef.torrent"))
+        );
+        assert_eq!(
+            db.find_torrent_file("ABCDEF"),
+            Some(bt_backup.join("abcdef.torrent"))
+        );
+        assert_eq!(db.find_torrent_file("nonexistent"), None);
+    }
 }

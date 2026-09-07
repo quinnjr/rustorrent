@@ -153,7 +153,12 @@ impl PieceManager {
         
         for (i, &hash) in piece_hashes.iter().enumerate() {
             let is_last = i == total_pieces - 1;
-            let length = if is_last {
+            // A zero `piece_length` reaches here only from corrupt or hostile
+            // metadata, but `total_size % piece_length` would panic with a
+            // divide-by-zero. Yield zero-length pieces instead.
+            let length = if piece_length == 0 {
+                0
+            } else if is_last {
                 let remainder = total_size % piece_length;
                 if remainder == 0 { piece_length } else { remainder }
             } else {
@@ -219,5 +224,100 @@ impl PieceManager {
         }
         
         bitfield
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha1::{Digest, Sha1};
+
+    fn hash_of(data: &[u8]) -> [u8; 20] {
+        Sha1::digest(data).into()
+    }
+
+    #[test]
+    fn zero_piece_length_does_not_panic() {
+        // Corrupt metadata (piece_length = 0) must not divide by zero.
+        let manager = PieceManager::new(0, 0, &[[0u8; 20]]);
+        assert_eq!(manager.total_pieces, 1);
+        assert_eq!(manager.pieces.len(), 1);
+        assert_eq!(manager.pieces[0].length, 0);
+        assert!(manager.pieces[0].blocks.is_empty());
+        // A zero-length piece is trivially "complete" and must not be
+        // reported as partially downloaded.
+        assert_eq!(manager.pieces[0].downloaded, 0);
+    }
+
+    #[test]
+    fn duplicate_block_counted_once() {
+        let mut piece = Piece::new(0, 3 * Piece::BLOCK_SIZE, [0u8; 20]);
+        piece.mark_received(0, Piece::BLOCK_SIZE);
+        piece.mark_received(0, Piece::BLOCK_SIZE); // duplicate from another peer
+        assert_eq!(piece.downloaded, Piece::BLOCK_SIZE);
+        assert!(!piece.is_complete(), "duplicate must not complete the piece");
+
+        piece.mark_received(Piece::BLOCK_SIZE, Piece::BLOCK_SIZE);
+        piece.mark_received(2 * Piece::BLOCK_SIZE, Piece::BLOCK_SIZE);
+        assert_eq!(piece.downloaded, 3 * Piece::BLOCK_SIZE);
+        assert!(piece.is_complete());
+    }
+
+    #[test]
+    fn verify_sets_invalid_on_hash_mismatch() {
+        let data = b"the real piece data";
+        let mut piece = Piece::new(0, data.len() as u64, [0xAA; 20]);
+        assert!(!piece.verify(data));
+        assert_eq!(piece.state, PieceState::Invalid);
+    }
+
+    #[test]
+    fn verify_sets_verified_on_hash_match() {
+        let data = b"the real piece data";
+        let mut piece = Piece::new(0, data.len() as u64, hash_of(data));
+        assert!(piece.verify(data));
+        assert_eq!(piece.state, PieceState::Verified);
+    }
+
+    #[test]
+    fn mark_verified_is_idempotent_and_bounds_checked() {
+        let mut manager = PieceManager::new(16, 32, &[[1u8; 20], [2u8; 20]]);
+        assert_eq!(manager.completion(), 0.0);
+
+        manager.mark_verified(0);
+        manager.mark_verified(0); // repeat must not double-count
+        assert_eq!(manager.verified_pieces, 1);
+
+        manager.mark_verified(99); // out of range is ignored
+        assert_eq!(manager.verified_pieces, 1);
+
+        manager.mark_verified(1);
+        assert_eq!(manager.verified_pieces, 2);
+        assert!(manager.completion() <= 1.0);
+        assert_eq!(manager.completion(), 1.0);
+    }
+
+    #[test]
+    fn completion_is_zero_not_nan_without_pieces() {
+        let manager = PieceManager::new(16384, 0, &[]);
+        assert_eq!(manager.total_pieces, 0);
+        let c = manager.completion();
+        assert!(c.is_finite(), "completion must not be NaN");
+        assert_eq!(c, 0.0);
+    }
+
+    #[test]
+    fn out_of_range_block_offsets_are_ignored() {
+        let mut piece = Piece::new(0, Piece::BLOCK_SIZE, [0u8; 20]);
+        assert_eq!(piece.blocks.len(), 1);
+
+        // Offsets past the end of the piece must be silently dropped, not panic.
+        piece.mark_requested(100 * Piece::BLOCK_SIZE);
+        assert_eq!(piece.blocks[0], BlockState::Missing);
+
+        piece.mark_received(100 * Piece::BLOCK_SIZE, Piece::BLOCK_SIZE);
+        assert_eq!(piece.downloaded, 0);
+        assert_eq!(piece.blocks[0], BlockState::Missing);
+        assert!(!piece.is_complete());
     }
 }

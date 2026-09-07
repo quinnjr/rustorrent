@@ -416,4 +416,47 @@ mod tests {
             }
         }
     }
+
+    mod legacy_piece_hashes {
+        use super::*;
+
+        /// Build the metadata JSON with `piece_hashes` replaced by `raw`.
+        fn metadata_json_with_hashes(raw: &str) -> String {
+            let mut value = serde_json::to_value(create_test_metadata()).unwrap();
+            value["piece_hashes"] = serde_json::from_str(raw).unwrap();
+            value.to_string()
+        }
+
+        #[test]
+        fn legacy_hex_string_hashes_are_accepted() {
+            let json = metadata_json_with_hashes(&format!("[\"{}\"]", "00".repeat(20)));
+            let parsed: TorrentMetadata = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.piece_hashes.len(), 1);
+            assert_eq!(parsed.piece_hashes[0], [0u8; 20]);
+        }
+
+        #[test]
+        fn non_hex_legacy_hash_is_rejected() {
+            let json = metadata_json_with_hashes("[\"zzzz\"]");
+            let err = serde_json::from_str::<TorrentMetadata>(&json).unwrap_err();
+            assert!(
+                err.to_string().to_lowercase().contains("hex")
+                    || err.to_string().to_lowercase().contains("character"),
+                "unexpected error: {}",
+                err
+            );
+        }
+
+        #[test]
+        fn wrong_length_legacy_hash_is_rejected() {
+            // Valid hex but only 2 bytes — not a SHA1 digest.
+            let json = metadata_json_with_hashes("[\"aabb\"]");
+            let err = serde_json::from_str::<TorrentMetadata>(&json).unwrap_err();
+            assert!(
+                err.to_string().contains("20 bytes"),
+                "unexpected error: {}",
+                err
+            );
+        }
+    }
 }

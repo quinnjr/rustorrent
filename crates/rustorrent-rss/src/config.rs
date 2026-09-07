@@ -291,4 +291,60 @@ mod tests {
         assert!(!feed.search_description);
         assert!(!feed.exclude_batch);
     }
+
+    fn feed(url: &str, search: &str, category: &str) -> FeedConfig {
+        FeedConfig {
+            url: url.to_string(),
+            search: search.to_string(),
+            category: category.to_string(),
+            enabled: true,
+            search_description: false,
+            exclude_batch: false,
+        }
+    }
+
+    fn config_with(label: &str, feed: FeedConfig) -> Config {
+        let mut c = Config::default();
+        c.feeds.insert(label.to_string(), feed);
+        c
+    }
+
+    #[test]
+    fn test_validate_empty_search_fails() {
+        let c = config_with("bad", feed("https://example.com/rss", "", "Test"));
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("empty search pattern"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn test_validate_empty_category_fails() {
+        let c = config_with("bad", feed("https://example.com/rss", "test", ""));
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("empty category"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn test_load_missing_file_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope").join("config.toml");
+        let err = Config::load(&missing).unwrap_err();
+        assert!(
+            format!("{:#}", err).contains("Failed to read config file"),
+            "unexpected error: {:#}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_load_malformed_toml_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "not = [valid toml").unwrap();
+        let err = Config::load(&path).unwrap_err();
+        assert!(
+            format!("{:#}", err).contains("Failed to parse config file"),
+            "unexpected error: {:#}",
+            err
+        );
+    }
 }

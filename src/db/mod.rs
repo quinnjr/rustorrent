@@ -1837,4 +1837,92 @@ mod tests {
             "hash-presence count unchanged after migration"
         );
     }
+
+    // ── Negative tests ───────────────────────────────────────────
+
+    #[test]
+    fn load_config_recovers_from_corrupt_blob_and_backs_it_up() {
+        let (_dir, db) = create_test_db();
+        {
+            let w = db.db.begin_write().unwrap();
+            {
+                let mut t = w.open_table(CONFIG_TABLE).unwrap();
+                t.insert(APP_CONFIG_KEY, b"{not json".as_slice())
+                    .unwrap();
+            }
+            w.commit().unwrap();
+        }
+
+        let config = db.load_config().unwrap();
+        assert_eq!(config.web_port, AppConfig::default().web_port, "falls back to defaults");
+
+        let r = db.db.begin_read().unwrap();
+        let t = r.open_table(CONFIG_TABLE).unwrap();
+        let backed_up = t
+            .get(APP_CONFIG_BACKUP_KEY)
+            .unwrap()
+            .expect("corrupt blob preserved under backup key")
+            .value()
+            .to_vec();
+        assert_eq!(backed_up, b"{not json".to_vec());
+    }
+
+    #[test]
+    fn load_torrent_state_errors_on_corrupt_record_but_missing_key_is_none() {
+        let (_dir, db) = create_test_db();
+        {
+            let w = db.db.begin_write().unwrap();
+            {
+                let mut t = w.open_table(TORRENT_TABLE).unwrap();
+                t.insert("corrupt", b"not json".as_slice()).unwrap();
+            }
+            w.commit().unwrap();
+        }
+
+        assert!(
+            db.load_torrent_state("corrupt").is_err(),
+            "corrupt record must surface as Err, not Ok(None)"
+        );
+        assert!(
+            db.load_torrent_state("never_written").unwrap().is_none(),
+            "a never-written key is Ok(None)"
+        );
+    }
+
+    #[test]
+    fn load_torrent_states_skips_corrupt_record_and_keeps_healthy_ones() {
+        let (_dir, db) = create_test_db();
+        db.save_torrent_state(&full_state("healthy", 3)).unwrap();
+        {
+            let w = db.db.begin_write().unwrap();
+            {
+                let mut t = w.open_table(TORRENT_TABLE).unwrap();
+                t.insert("corrupt", b"not json".as_slice()).unwrap();
+            }
+            w.commit().unwrap();
+        }
+
+        let states = db.load_torrent_states().unwrap();
+        assert_eq!(states.len(), 1, "corrupt record skipped, healthy one kept");
+        assert_eq!(states[0].info_hash, "healthy");
+    }
+
+    #[test]
+    fn open_errors_when_parent_is_a_regular_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let blocker = temp_dir.path().join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let db_path = blocker.join("test.redb");
+
+        assert!(AppDatabase::open(&db_path).is_err());
+    }
+
+    #[test]
+    fn open_errors_when_path_is_an_existing_directory() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir_path = temp_dir.path().join("a_directory");
+        std::fs::create_dir_all(&dir_path).unwrap();
+
+        assert!(AppDatabase::open(&dir_path).is_err());
+    }
 }

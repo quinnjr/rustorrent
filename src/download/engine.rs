@@ -1062,4 +1062,55 @@ mod tests {
             "unexpected error: {err}"
         );
     }
+    /// A request whose tail runs past the end of the real file data must be
+    /// refused rather than served as partially zero-filled bytes. The other
+    /// tests here use a nonexistent save_path and short-circuit on the file
+    /// open, never reaching this guard.
+    #[tokio::test]
+    async fn rejects_request_past_end_of_file_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents: Vec<u8> = (0..100u8).collect();
+        // is_single_file + path "file.bin" resolves to <save_path>/file.bin.
+        std::fs::write(dir.path().join("file.bin"), &contents).unwrap();
+
+        let mut entry = seed_entry(
+            vec![FileInfo {
+                path: PathBuf::from("file.bin"),
+                size: 100,
+                start_piece: 0,
+                end_piece: 0,
+                start_offset: 0,
+                priority: FilePriority::Normal,
+            }],
+            100,
+        );
+        entry.save_path = dir.path().to_path_buf();
+
+        let err = SeedingEngine::read_piece_data(&entry, 0, 50, 100)
+            .await
+            .expect_err("50..150 runs 50 bytes past the 100-byte file");
+        assert!(
+            err.to_string().contains("past the torrent's file data"),
+            "unexpected error: {err}"
+        );
+
+        // Not vacuous: a request fully inside the file returns the real bytes.
+        let data = SeedingEngine::read_piece_data(&entry, 0, 25, 50)
+            .await
+            .expect("an in-range request must succeed");
+        assert_eq!(data, contents[25..75].to_vec());
+    }
+
+    /// An inverted (therefore empty) port range must fail immediately with a
+    /// clear error rather than binding anything.
+    #[tokio::test]
+    async fn bind_listener_rejects_an_empty_port_range() {
+        let err = SeedingEngine::bind_listener(1, 0)
+            .await
+            .expect_err("1..=0 contains no ports");
+        assert!(
+            err.to_string().contains("No port available"),
+            "unexpected error: {err}"
+        );
+    }
 }
