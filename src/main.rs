@@ -27,7 +27,7 @@ use tokio::sync::{broadcast, Mutex, RwLock};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use download::{DownloadManager, DownloadEvent, SeedingEngine, DownloadEngine, DhtNode};
-use rustorrent_mdns::{MdnsAnnouncer, MdnsListener, CompletionAnnouncement, DiscoveryEvent};
+use rustorrent_mdns::{MdnsAnnouncer, MdnsListener, CompletionAnnouncement, DiscoveryEvent, ServerAnnouncement};
 
 /// Application name
 const APP_NAME: &str = "Rustorrent";
@@ -403,7 +403,17 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| "rustorrent".to_string());
 
     let mdns_announcer = match MdnsAnnouncer::new(&instance_id, app_config.web_port) {
-        Ok(a) => {
+        Ok(mut a) => {
+            // Advertise the server itself, not just completions, so peers can
+            // discover it even when no torrent has finished recently.
+            let announcement = ServerAnnouncement {
+                instance_id: instance_id.clone(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            };
+            match a.announce_server(&announcement) {
+                Ok(()) => tracing::info!("mDNS server advertised (instance: {})", instance_id),
+                Err(e) => tracing::warn!("mDNS server advertisement failed: {}", e),
+            }
             tracing::info!("mDNS announcer started (instance: {})", instance_id);
             Some(Arc::new(Mutex::new(a)))
         }
@@ -467,6 +477,22 @@ async fn main() -> anyhow::Result<()> {
                             tracing::debug!(
                                 prefix = %info_hash_prefix,
                                 "Peer revoked completion announcement"
+                            );
+                        }
+                        DiscoveryEvent::ServerDiscovered { announcement, host, port, addresses } => {
+                            tracing::info!(
+                                peer = %host,
+                                port = port,
+                                addrs = ?addresses,
+                                instance = %announcement.instance_id,
+                                version = %announcement.version,
+                                "Rustorrent server discovered on LAN"
+                            );
+                        }
+                        DiscoveryEvent::ServerRemoved { instance_id, .. } => {
+                            tracing::debug!(
+                                instance = %instance_id,
+                                "Rustorrent server withdrew its announcement"
                             );
                         }
                     }
