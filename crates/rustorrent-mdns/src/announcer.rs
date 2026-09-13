@@ -8,7 +8,43 @@ use std::collections::HashMap;
 
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 
-use crate::{CompletionAnnouncement, Error, Result, SERVICE_TYPE};
+use crate::{CompletionAnnouncement, Error, Result, ServerAnnouncement, SERVICE_TYPE, KIND_KEY, KIND_SERVER};
+
+/// The mDNS instance name for a server advertisement. Prefixed so it can
+/// never collide with the hex info-hash prefix of a completion instance.
+pub fn server_instance_name(instance_id: &str) -> String {
+    format!("server-{instance_id}")
+}
+
+/// TXT records for a server advertisement: the kind discriminator plus the
+/// instance id and version. Borrowed from `announcement`, so the caller must
+/// keep it alive until the `ServiceInfo` is built.
+fn server_txt(announcement: &ServerAnnouncement) -> [(&str, &str); 3] {
+    [
+        (KIND_KEY, KIND_SERVER),
+        ("inst", announcement.instance_id.as_str()),
+        ("ver", announcement.version.as_str()),
+    ]
+}
+
+/// Build the `ServiceInfo` for a server advertisement. Split out from
+/// [`MdnsAnnouncer::announce_server`] so the wire shape (name, port, TXT
+/// records) is testable without starting an mDNS daemon.
+fn build_server_service(
+    host_name: &str,
+    web_port: u16,
+    announcement: &ServerAnnouncement,
+) -> Result<ServiceInfo> {
+    ServiceInfo::new(
+        SERVICE_TYPE,
+        &server_instance_name(&announcement.instance_id),
+        host_name,
+        "", // empty → auto-detect local IPs
+        web_port,
+        &server_txt(announcement)[..],
+    )
+    .map_err(|e| Error::Registration(e.to_string()))
+}
 
 /// Broadcasts torrent completion events over mDNS-SD.
 ///
@@ -23,8 +59,10 @@ pub struct MdnsAnnouncer {
     instance_id: String,
     host_name: String,
     web_port: u16,
-    /// Tracks registered service full-names so we can unregister them
+    /// Tracks registered service full-names so we can unregister them.
     registered: HashMap<String, String>,
+    /// Full name of the persistent server advertisement, once registered.
+    server_fullname: Option<String>,
 }
 
 impl MdnsAnnouncer {
@@ -49,7 +87,52 @@ impl MdnsAnnouncer {
             host_name,
             web_port,
             registered: HashMap::new(),
+            server_fullname: None,
         })
+    }
+
+    /// Advertise this server on the local network for its process lifetime.
+    ///
+    /// Registers a single persistent instance named `server-<instance_id>`
+    /// whose TXT records carry the [`KIND_SERVER`] discriminator, instance id
+    /// and version. Unlike [`Self::announce_completion`], this is not tied to
+    /// a torrent event: peers can find the server's host and port at any time.
+    pub fn announce_server(&mut self, announcement: &ServerAnnouncement) -> Result<()> {
+        let service = build_server_service(&self.host_name, self.web_port, announcement)?;
+
+        let fullname = service.get_fullname().to_owned();
+
+        self.daemon
+            .register(service)
+            .map_err(|e| Error::Registration(e.to_string()))?;
+
+        tracing::info!(
+            instance = %self.instance_id,
+            port = self.web_port,
+            version = %announcement.version,
+            "Announced server via mDNS"
+        );
+
+        self.server_fullname = Some(fullname);
+
+        Ok(())
+    }
+
+    /// Withdraw the server advertisement (e.g. before shutdown).
+    pub fn revoke_server(&mut self) -> Result<()> {
+        if let Some(fullname) = self.server_fullname.take() {
+            self.daemon
+                .unregister(&fullname)
+                .map_err(|e| Error::Registration(e.to_string()))?;
+
+            tracing::info!(instance = %self.instance_id, "Revoked mDNS server announcement");
+        }
+        Ok(())
+    }
+
+    /// Whether a server advertisement is currently registered.
+    pub fn server_announced(&self) -> bool {
+        self.server_fullname.is_some()
     }
 
     /// Announce a completed torrent on the local network.
@@ -61,7 +144,7 @@ impl MdnsAnnouncer {
         let instance_name = format!(
             "{}-{}",
             &announcement.info_hash[..16.min(announcement.info_hash.len())],
-            &self.instance_id,
+            self.instance_id,
         );
 
         let properties = [
@@ -124,5 +207,48 @@ impl MdnsAnnouncer {
             .map_err(|e| Error::Daemon(e.to_string()))?;
         tracing::debug!("mDNS announcer shut down");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_server_service, server_instance_name, server_txt};
+    use crate::{ServerAnnouncement, KIND_KEY, KIND_SERVER};
+
+    #[test]
+    fn server_instance_name_is_prefixed_and_cannot_look_like_a_hash() {
+        assert_eq!(server_instance_name("nas-01"), "server-nas-01");
+        // A completion prefix is hex, so `server-` can never be mistaken for one.
+        assert!(server_instance_name("0123abcd").starts_with("server-"));
+    }
+
+    #[test]
+    fn server_txt_carries_the_kind_discriminator() {
+        let ann = ServerAnnouncement {
+            instance_id: "nas-01".into(),
+            version: "0.1.0".into(),
+        };
+        let txt = server_txt(&ann);
+        assert_eq!(txt[0], (KIND_KEY, KIND_SERVER));
+        assert_eq!(txt[1], ("inst", "nas-01"));
+        assert_eq!(txt[2], ("ver", "0.1.0"));
+    }
+
+    #[test]
+    fn server_service_info_has_the_expected_name_port_and_txt() {
+        let ann = ServerAnnouncement {
+            instance_id: "nas-01".into(),
+            version: "1.2.3".into(),
+        };
+        let info = build_server_service("nas-01.local.", 8080, &ann).expect("service info");
+
+        assert_eq!(
+            info.get_fullname(),
+            "server-nas-01._rustorrent._tcp.local."
+        );
+        assert_eq!(info.get_port(), 8080);
+        assert_eq!(info.get_property_val_str(KIND_KEY), Some(KIND_SERVER));
+        assert_eq!(info.get_property_val_str("inst"), Some("nas-01"));
+        assert_eq!(info.get_property_val_str("ver"), Some("1.2.3"));
     }
 }

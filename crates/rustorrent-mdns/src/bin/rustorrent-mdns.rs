@@ -64,10 +64,10 @@ fn parse_args() -> Option<Config> {
 fn print_help() {
     println!(
         "\
-rustorrent-mdns {VERSION} — Rustorrent mDNS completion listener
+rustorrent-mdns {VERSION} — Rustorrent mDNS listener
 
-Discovers torrent completion announcements broadcast by Rustorrent
-instances on the local network via mDNS-SD.
+Discovers Rustorrent servers and torrent completion announcements on the
+local network via mDNS-SD.
 
 USAGE:
     rustorrent-mdns [OPTIONS]
@@ -109,7 +109,7 @@ async fn main() -> ExitCode {
     if !config.quiet && !config.json {
         println!("┌─────────────────────────────────────────────────────────┐");
         println!("│  Rustorrent mDNS Listener v{:<28}│", VERSION);
-        println!("│  Waiting for torrent completions on the local network…  │");
+        println!("│  Discovering servers and torrent completions on LAN…    │");
         println!("│  Press Ctrl+C to stop                                   │");
         println!("└─────────────────────────────────────────────────────────┘");
         println!();
@@ -213,6 +213,47 @@ fn handle_event(event: &DiscoveryEvent, config: &Config) {
                 println!("{json}");
             } else if !config.quiet {
                 println!("  Completion withdrawn: {info_hash_prefix} ({fullname})");
+                println!();
+            }
+        }
+        DiscoveryEvent::ServerDiscovered {
+            announcement,
+            host,
+            port,
+            addresses,
+        } => {
+            if config.json {
+                let json = serde_json::json!({
+                    "event": "server",
+                    "instance_id": announcement.instance_id,
+                    "version": announcement.version,
+                    "host": host,
+                    "port": port,
+                    "addresses": addresses,
+                });
+                println!("{json}");
+            } else if !config.quiet {
+                let addrs = addresses.join(", ");
+                println!("  Rustorrent server on network");
+                println!("  ├─ Instance:  {} ({})", announcement.instance_id, host);
+                println!("  ├─ Version:   {}", announcement.version);
+                println!("  └─ Address:   {addrs}:{port}");
+                println!();
+            }
+        }
+        DiscoveryEvent::ServerRemoved {
+            instance_id,
+            fullname,
+        } => {
+            if config.json {
+                let json = serde_json::json!({
+                    "event": "server_removed",
+                    "instance_id": instance_id,
+                    "fullname": fullname,
+                });
+                println!("{json}");
+            } else if !config.quiet {
+                println!("  Server withdrawn: {instance_id} ({fullname})");
                 println!();
             }
         }
