@@ -30,6 +30,10 @@ fn server_txt(announcement: &ServerAnnouncement) -> [(&str, &str); 3] {
 /// Build the `ServiceInfo` for a server advertisement. Split out from
 /// [`MdnsAnnouncer::announce_server`] so the wire shape (name, port, TXT
 /// records) is testable without starting an mDNS daemon.
+///
+/// `enable_addr_auto` is essential: mdns-sd treats an empty IP string as an
+/// *empty* address set (not "auto-detect"), and without auto-addresses the
+/// daemon logs "no valid addrs" per interface and announces nothing.
 fn build_server_service(
     host_name: &str,
     web_port: u16,
@@ -39,11 +43,47 @@ fn build_server_service(
         SERVICE_TYPE,
         &server_instance_name(&announcement.instance_id),
         host_name,
-        "", // empty → auto-detect local IPs
+        "",
         web_port,
         &server_txt(announcement)[..],
     )
     .map_err(|e| Error::Registration(e.to_string()))
+    .map(ServiceInfo::enable_addr_auto)
+}
+
+/// Build the `ServiceInfo` for a torrent completion. Same auto-address
+/// requirement as [`build_server_service`]; split out for the same reason.
+fn build_completion_service(
+    host_name: &str,
+    web_port: u16,
+    instance_id: &str,
+    announcement: &CompletionAnnouncement,
+) -> Result<ServiceInfo> {
+    let instance_name = format!(
+        "{}-{}",
+        &announcement.info_hash[..16.min(announcement.info_hash.len())],
+        instance_id,
+    );
+    let size = announcement.total_size.to_string();
+    let ts = announcement.timestamp.to_string();
+    let properties = [
+        ("ih", announcement.info_hash.as_str()),
+        ("name", announcement.name.as_str()),
+        ("size", size.as_str()),
+        ("ts", ts.as_str()),
+        ("inst", instance_id),
+    ];
+
+    ServiceInfo::new(
+        SERVICE_TYPE,
+        &instance_name,
+        host_name,
+        "",
+        web_port,
+        &properties[..],
+    )
+    .map_err(|e| Error::Registration(e.to_string()))
+    .map(ServiceInfo::enable_addr_auto)
 }
 
 /// Broadcasts torrent completion events over mDNS-SD.
@@ -141,29 +181,8 @@ impl MdnsAnnouncer {
     /// info-hash and originating instance, with TXT records holding
     /// the full metadata.
     pub fn announce_completion(&mut self, announcement: &CompletionAnnouncement) -> Result<()> {
-        let instance_name = format!(
-            "{}-{}",
-            &announcement.info_hash[..16.min(announcement.info_hash.len())],
-            self.instance_id,
-        );
-
-        let properties = [
-            ("ih", announcement.info_hash.as_str()),
-            ("name", announcement.name.as_str()),
-            ("size", &announcement.total_size.to_string()),
-            ("ts", &announcement.timestamp.to_string()),
-            ("inst", &self.instance_id),
-        ];
-
-        let service = ServiceInfo::new(
-            SERVICE_TYPE,
-            &instance_name,
-            &self.host_name,
-            "",  // empty → auto-detect local IPs
-            self.web_port,
-            &properties[..],
-        )
-        .map_err(|e| Error::Registration(e.to_string()))?;
+        let service =
+            build_completion_service(&self.host_name, self.web_port, &self.instance_id, announcement)?;
 
         let fullname = service.get_fullname().to_owned();
 
@@ -212,8 +231,8 @@ impl MdnsAnnouncer {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_server_service, server_instance_name, server_txt};
-    use crate::{ServerAnnouncement, KIND_KEY, KIND_SERVER};
+    use super::{build_completion_service, build_server_service, server_instance_name, server_txt};
+    use crate::{CompletionAnnouncement, ServerAnnouncement, KIND_KEY, KIND_SERVER};
 
     #[test]
     fn server_instance_name_is_prefixed_and_cannot_look_like_a_hash() {
@@ -250,5 +269,28 @@ mod tests {
         assert_eq!(info.get_property_val_str(KIND_KEY), Some(KIND_SERVER));
         assert_eq!(info.get_property_val_str("inst"), Some("nas-01"));
         assert_eq!(info.get_property_val_str("ver"), Some("1.2.3"));
+        // Without auto-addresses the daemon logs "no valid addrs" and
+        // announces nothing: mdns-sd needs this to publish on any interface.
+        assert!(info.is_addr_auto(), "server ad must enable auto addresses");
+    }
+
+    #[test]
+    fn completion_service_info_enables_auto_addresses() {
+        let ann = CompletionAnnouncement {
+            info_hash: "aabbccddeeff00112233445566778899aabbccdd".into(),
+            name: "Test Torrent".into(),
+            total_size: 42,
+            timestamp: 1700000000,
+            instance_id: "nas-01".into(),
+        };
+        let info =
+            build_completion_service("nas-01.local.", 8080, "nas-01", &ann).expect("service info");
+
+        assert_eq!(
+            info.get_fullname(),
+            "aabbccddeeff0011-nas-01._rustorrent._tcp.local."
+        );
+        assert_eq!(info.get_property_val_str("ih"), Some(ann.info_hash.as_str()));
+        assert!(info.is_addr_auto(), "completion ad must enable auto addresses");
     }
 }
