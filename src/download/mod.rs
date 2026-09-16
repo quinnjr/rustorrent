@@ -8,12 +8,13 @@ pub mod engine;
 pub mod download_engine;
 
 pub use manager::{DownloadManager, AddTorrentResult, ReconcileReport, ReconcileStatus};
+pub(crate) use manager::{MoveOutcome, MoveReadiness};
 pub(crate) use manager::requeue_for_metadata_fetch;
 #[allow(unused_imports)]
 pub use manager::RestoreOutcome;
 pub(crate) use manager::normalize_info_hash;
 pub use tracker::TrackerClient;
-pub use engine::{SeedingEngine, SeedEntry};
+pub use engine::SeedingEngine;
 pub use dht::DhtNode;
 pub use download_engine::{DownloadEngine, MetadataFetcher};
 use serde::{Deserialize, Serialize};
