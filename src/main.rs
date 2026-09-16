@@ -22,15 +22,56 @@ mod webhook;
 mod email;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{broadcast, Mutex, RwLock};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use download::{DownloadManager, DownloadEvent, SeedingEngine, DownloadEngine, DhtNode};
+use download::{DownloadManager, DownloadEvent, SeedingEngine, DownloadEngine, DhtNode, ReconcileStatus};
 use rustorrent_mdns::{MdnsAnnouncer, MdnsListener, CompletionAnnouncement, DiscoveryEvent, ServerAnnouncement};
 
 /// Application name
 const APP_NAME: &str = "Rustorrent";
+
+/// How often the background location poll sweeps completed torrents.
+/// Overridable via `RUSTORRENT_LOCATION_POLL_SECS`; `0` disables the poll.
+const LOCATION_POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Delay before the first poll so startup (restore + pending-move retry)
+/// settles instead of racing it. Overridable via
+/// `RUSTORRENT_LOCATION_POLL_INITIAL_DELAY_SECS`.
+const LOCATION_POLL_INITIAL_DELAY: Duration = Duration::from_secs(60);
+
+/// Location-poll timing from the environment. Returns `None` when the poll
+/// is disabled (`RUSTORRENT_LOCATION_POLL_SECS=0`).
+fn location_poll_config() -> Option<(Duration, Duration)> {
+    fn secs(var: &str, default: u64) -> u64 {
+        match std::env::var(var) {
+            Ok(raw) => match raw.parse() {
+                Ok(v) => v,
+                Err(_) => {
+                    tracing::warn!(
+                        "{var}={raw:?} is not a number of seconds; using default {default}"
+                    );
+                    default
+                }
+            },
+            Err(_) => default,
+        }
+    }
+    let interval = secs(
+        "RUSTORRENT_LOCATION_POLL_SECS",
+        LOCATION_POLL_INTERVAL.as_secs(),
+    );
+    if interval == 0 {
+        return None;
+    }
+    let initial = secs(
+        "RUSTORRENT_LOCATION_POLL_INITIAL_DELAY_SECS",
+        LOCATION_POLL_INITIAL_DELAY.as_secs(),
+    );
+    Some((Duration::from_secs(initial), Duration::from_secs(interval)))
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -131,14 +172,10 @@ async fn main() -> anyhow::Result<()> {
                         // copy; rewrite the row so the correction sticks
                         // instead of being re-read (and re-applied) forever.
                         if outcome.normalized_bogus_completion {
-                            if let Some(t) = download_manager.get_torrent(&state.info_hash).await {
-                                let save_path = download_manager
-                                    .get_final_save_path(&state.info_hash)
-                                    .await
-                                    .unwrap_or_else(|| t.save_path.clone());
-                                let corrected =
-                                    config::TorrentState::from_managed(&t, save_path, false);
-                                if let Err(e) = database.save_torrent_state(&corrected) {
+                            if let Some(ts) =
+                                download_manager.persistable_state(&state.info_hash).await
+                            {
+                                if let Err(e) = database.save_torrent_state(&ts) {
                                     tracing::warn!(
                                         "Failed to rewrite normalised record for {}: {}",
                                         state.info_hash,
@@ -182,16 +219,11 @@ async fn main() -> anyhow::Result<()> {
                 // If the process dies mid-migration, the worst case is a
                 // duplicate record — never a lost torrent (which the old
                 // remove-then-save ordering risked).
-                let corrected = download_manager.get_torrents().await;
-                let mut batch = Vec::with_capacity(corrected.len());
-                for torrent in &corrected {
-                    let save_path = download_manager
-                        .get_final_save_path(&torrent.info_hash).await
-                        .unwrap_or_else(|| torrent.save_path.clone());
-                    let completed = torrent.progress >= 1.0;
-                    batch.push(config::TorrentState::from_managed(torrent, save_path, completed));
-                }
-                // One committed transaction instead of N serial fsyncs.
+                //
+                // One committed transaction instead of N serial fsyncs, using
+                // the same actual-location-plus-pending-move records as every
+                // other persist path.
+                let batch = download_manager.snapshot_all_states().await;
                 let saved_ok = match database.save_torrent_states(&batch) {
                     Ok(()) => true,
                     Err(e) => {
@@ -234,6 +266,28 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // ── Retry incomplete→final moves left pending ────────────────
+    // Finished torrents whose completion-time move failed (or that were
+    // restored from records predating explicit pending-move persistence)
+    // still owe their data a move into the library. The engine only moves
+    // at completion time, so drive those retries once at startup; anything
+    // still failing stays pending for the reconcile endpoint.
+    {
+        let outcome = download_manager.retry_pending_moves().await;
+        // Persist relocated torrents and cleared vanished-data moves alike:
+        // a cleared move left unflushed would resurrect from the stale row.
+        // Failures warn here (one-shot at boot); the poll and sweeps re-drive.
+        let mut settled = outcome.moved;
+        settled.extend(outcome.cleared_missing);
+        let failed = download_manager.persist_hashes(&database, &settled).await;
+        if !failed.is_empty() {
+            tracing::warn!(
+                "Startup retry: failed to persist {} settled torrent(s); sweeps will re-drive them",
+                failed.len()
+            );
+        }
+    }
+
     // ── Enrich metadata from qBittorrent BT_backup ──────────────
     // Torrents imported from qBittorrent may lack piece info
     // (num_pieces, piece_length, piece_hashes). If a BT_backup
@@ -263,15 +317,20 @@ async fn main() -> anyhow::Result<()> {
                 if torrent_path.exists() {
                     match TorrentParser::parse_file(&torrent_path) {
                         Ok(tf) => {
-                            if download_manager.enrich_metadata(&t.info_hash, &tf.metadata).await {
+                            if download_manager
+                                .enrich_metadata(&t.info_hash, &tf.metadata)
+                                .await
+                            {
                                 enriched += 1;
-                                // Re-persist with full metadata
-                                let save_path = download_manager
-                                    .get_final_save_path(&t.info_hash).await
-                                    .unwrap_or_else(|| t.save_path.clone());
-                                let mut ts = config::TorrentState::from_managed(t, save_path, t.progress >= 1.0);
-                                ts.metadata = Some(tf.metadata);
-                                enriched_batch.push(ts);
+                                // Re-persist with full metadata, recording the
+                                // actual location plus any pending move (see
+                                // persistable_state) instead of the pending
+                                // destination as the location.
+                                if let Some(ts) =
+                                    download_manager.persistable_state(&t.info_hash).await
+                                {
+                                    enriched_batch.push(ts);
+                                }
                             }
                         }
                         Err(e) => {
@@ -520,10 +579,11 @@ async fn main() -> anyhow::Result<()> {
             loop {
                 match completion_rx.recv().await {
                     Ok(DownloadEvent::DownloadCompleted(info_hash)) => {
-                        if let Some(torrent) = dm.get_torrent(&info_hash).await {
-                            let save_path = dm.get_final_save_path(&info_hash).await
-                                .unwrap_or_else(|| torrent.save_path.clone());
-                            let ts = crate::config::TorrentState::from_managed(&torrent, save_path, true);
+                        // Persist the actual post-move location plus any
+                        // still-pending move (see persistable_state) so the
+                        // correct paths — and a retryable move — survive a
+                        // restart.
+                        if let Some(ts) = dm.persistable_state(&info_hash).await {
                             if let Err(e) = db.save_torrent_state(&ts) {
                                 tracing::warn!(
                                     "Failed to persist completed state for {}: {}",
@@ -573,10 +633,7 @@ async fn main() -> anyhow::Result<()> {
                 // Deregister from the seeding engine so it stops uploading
                 // past the ratio cap and stops announcing the torrent.
                 se_ratio.remove(hash).await;
-                if let Some(torrent) = dm_ratio.get_torrent(hash).await {
-                    let save_path = dm_ratio.get_final_save_path(hash).await
-                        .unwrap_or_else(|| torrent.save_path.clone());
-                    let ts = crate::config::TorrentState::from_managed(&torrent, save_path, true);
+                if let Some(ts) = dm_ratio.persistable_state(hash).await {
                     let _ = db_ratio.save_torrent_state(&ts);
                 }
             }
@@ -621,6 +678,113 @@ async fn main() -> anyhow::Result<()> {
             state.config.clone(),
         );
         tracing::info!("Email notification listener started");
+    }
+
+    // ── Background location poll ──────────────────────────────────
+    // Every few minutes, sweep finished torrents and move any whose files
+    // are not where they belong: stuck incomplete→final moves (e.g. a
+    // storage hiccup at completion time) and wrong category folders. This
+    // is the automatic counterpart of the manual
+    // `/api/torrents/{hash}/move-to-final`, `/api/admin/retry-pending-moves`
+    // and `/api/admin/reconcile-save-paths` endpoints — transient failures
+    // heal themselves instead of stranding data in the staging directory.
+    // Sweep + persist semantics live in `reconcile_and_persist`, shared with
+    // the manual endpoint.
+    if let Some((initial_delay, poll_interval)) = location_poll_config() {
+        let dm_sweep = state.download_manager.clone();
+        let db_sweep = database.clone();
+        let cfg_sweep = state.config.clone();
+        let se_sweep = state.seeding_engine.clone();
+        let sweep_in_flight = Arc::new(AtomicBool::new(false));
+        tokio::spawn(async move {
+            /// Resets the in-flight flag on scope exit — including on panic —
+            /// so one failed sweep cannot wedge all future self-healing.
+            struct SweepGuard(Arc<AtomicBool>);
+            impl Drop for SweepGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+
+            tokio::time::sleep(initial_delay).await;
+            let mut interval = tokio::time::interval(poll_interval);
+            // A sweep longer than the interval must be followed by a full
+            // quiet interval, not an immediate burst of catch-up sweeps.
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Torrents whose post-sweep persistence failed: re-driven every
+            // tick until the DB accepts them, so memory and DB cannot
+            // silently diverge on a transient redb error.
+            let mut persist_dirty: Vec<String> = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {},
+                    _ = shutdown_signal() => {
+                        tracing::info!("Location poll stopping for shutdown");
+                        break;
+                    }
+                }
+                // Skip the tick while the previous sweep is still running
+                // rather than stacking blocking filesystem work.
+                if sweep_in_flight
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    tracing::debug!("Location poll: previous sweep still running — skipping tick");
+                    continue;
+                }
+                let _guard = SweepGuard(sweep_in_flight.clone());
+
+                let app_config = cfg_sweep.read().await.clone();
+                let (report, persist_failed) = dm_sweep
+                    .reconcile_and_persist(&db_sweep, &app_config, false)
+                    .await;
+                // Refresh seeding entries for relocated torrents: entries
+                // built at completion time still point at the old paths.
+                // Both Moved (bytes relocated) and MetadataCorrected
+                // (pointer advanced to where the bytes already were) leave
+                // a stale entry behind.
+                for action in &report.actions {
+                    if matches!(
+                        action.status,
+                        ReconcileStatus::Moved | ReconcileStatus::MetadataCorrected
+                    ) {
+                        if let Some(entry) = dm_sweep.seed_entry_for(&action.info_hash).await {
+                            se_sweep.add(entry).await;
+                        }
+                    }
+                }
+                if !persist_dirty.is_empty() {
+                    // Fold previously failed persists into this tick's retry.
+                    let mut retry_set = std::mem::take(&mut persist_dirty);
+                    retry_set.extend(persist_failed);
+                    retry_set.sort();
+                    retry_set.dedup();
+                    persist_dirty = dm_sweep.persist_hashes(&db_sweep, &retry_set).await;
+                    if !persist_dirty.is_empty() {
+                        tracing::warn!(
+                            "Location poll: still unable to persist {} torrent(s)",
+                            persist_dirty.len()
+                        );
+                    }
+                } else {
+                    persist_dirty = persist_failed;
+                }
+
+                tracing::info!(
+                    "Location poll: completed={} already_correct={} moved={} \
+                     metadata_corrected={} missing={} errors={}",
+                    report.total_completed,
+                    report.already_correct,
+                    report.moved,
+                    report.metadata_corrected,
+                    report.missing,
+                    report.errors,
+                );
+            }
+        });
+        tracing::info!("Location poll started (every {}s)", poll_interval.as_secs());
+    } else {
+        tracing::info!("Location poll disabled (RUSTORRENT_LOCATION_POLL_SECS=0)");
     }
 
     // Start web server. It runs until a shutdown signal (SIGTERM/SIGINT)
@@ -672,8 +836,60 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::time::Duration;
+
     #[test]
     fn test_app_name() {
         assert_eq!(super::APP_NAME, "Rustorrent");
+    }
+
+    /// Serializes poll-config env cases: env vars are process-global, so
+    /// parallel mutation would race.
+    static POLL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn location_poll_config_defaults_disable_and_fallback() {
+        let _guard = POLL_ENV_LOCK.lock().unwrap();
+        unsafe {
+            std::env::remove_var("RUSTORRENT_LOCATION_POLL_SECS");
+            std::env::remove_var("RUSTORRENT_LOCATION_POLL_INITIAL_DELAY_SECS");
+        }
+
+        // Unset → compiled defaults.
+        assert_eq!(
+            location_poll_config(),
+            Some((Duration::from_secs(60), Duration::from_secs(300)))
+        );
+
+        // Zero disables the poll entirely.
+        unsafe {
+            std::env::set_var("RUSTORRENT_LOCATION_POLL_SECS", "0");
+        }
+        assert_eq!(location_poll_config(), None);
+
+        // Garbage falls back to defaults (with a warn, asserted by eye).
+        unsafe {
+            std::env::set_var("RUSTORRENT_LOCATION_POLL_SECS", "bogus");
+        }
+        assert_eq!(
+            location_poll_config(),
+            Some((Duration::from_secs(60), Duration::from_secs(300)))
+        );
+
+        // Custom values honored.
+        unsafe {
+            std::env::set_var("RUSTORRENT_LOCATION_POLL_SECS", "30");
+            std::env::set_var("RUSTORRENT_LOCATION_POLL_INITIAL_DELAY_SECS", "5");
+        }
+        assert_eq!(
+            location_poll_config(),
+            Some((Duration::from_secs(5), Duration::from_secs(30)))
+        );
+
+        unsafe {
+            std::env::remove_var("RUSTORRENT_LOCATION_POLL_SECS");
+            std::env::remove_var("RUSTORRENT_LOCATION_POLL_INITIAL_DELAY_SECS");
+        }
     }
 }

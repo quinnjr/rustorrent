@@ -95,6 +95,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/torrents/{hash}/verify", post(routes::verify_torrent))
         .route(
+            "/api/torrents/{hash}/move-to-final",
+            post(routes::move_torrent_to_final),
+        )
+        .route(
             "/api/torrents/{hash}/refresh-metadata",
             post(routes::refresh_torrent_metadata),
         )
@@ -105,6 +109,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/admin/reconcile-save-paths",
             post(routes::reconcile_save_paths),
+        )
+        .route(
+            "/api/admin/retry-pending-moves",
+            post(routes::retry_pending_moves),
         )
         .route(
             "/api/torrents/{hash}/category",

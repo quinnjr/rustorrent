@@ -752,6 +752,9 @@ struct BulkTorrentState {
     pub sequential: bool,
     #[serde(default)]
     pub first_last_first: bool,
+    /// Pending post-completion destination (see `TorrentState::final_save_path`).
+    #[serde(default)]
+    pub final_save_path: Option<std::path::PathBuf>,
 }
 
 impl BulkTorrentState {
@@ -774,6 +777,7 @@ impl BulkTorrentState {
             completed_at: self.completed_at,
             sequential: self.sequential,
             first_last_first: self.first_last_first,
+            final_save_path: self.final_save_path,
         }
     }
 }
@@ -857,6 +861,7 @@ mod tests {
             completed_at: None,
             sequential: false,
             first_last_first: false,
+            final_save_path: None,
         };
 
         db.save_torrent_state(&state).unwrap();
@@ -895,6 +900,7 @@ mod tests {
             completed_at: Some(1_700_500_000),
             sequential: false,
             first_last_first: false,
+            final_save_path: None,
         };
 
         db.save_torrent_state(&state).unwrap();
@@ -930,6 +936,7 @@ mod tests {
                 completed_at: None,
                 sequential: false,
                 first_last_first: false,
+                final_save_path: None,
             };
             db.save_torrent_state(&state).unwrap();
         }
@@ -960,6 +967,7 @@ mod tests {
             completed_at: None,
             sequential: false,
             first_last_first: false,
+            final_save_path: None,
         };
 
         db.save_torrent_state(&state).unwrap();
@@ -992,6 +1000,7 @@ mod tests {
                 completed_at: None,
                 sequential: false,
                 first_last_first: false,
+                final_save_path: None,
             })
             .collect();
 
@@ -1023,6 +1032,7 @@ mod tests {
             completed_at: None,
             sequential: true,
             first_last_first: true,
+            final_save_path: None,
         };
 
         db.save_torrent_state(&with_opts).unwrap();
@@ -1118,6 +1128,7 @@ mod tests {
             completed_at: Some(1_700_500_000),
             sequential: false,
             first_last_first: false,
+            final_save_path: None,
         };
         db.save_torrent_state(&initial).unwrap();
 
@@ -1460,6 +1471,7 @@ mod tests {
             completed_at: None,
             sequential: false,
             first_last_first: false,
+            final_save_path: None,
         };
 
         db.save_torrent_state(&mk("aaaa", Some(with_hashes)))
@@ -1525,6 +1537,7 @@ mod tests {
             completed_at: None,
             sequential: false,
             first_last_first: false,
+            final_save_path: None,
         }
     }
 

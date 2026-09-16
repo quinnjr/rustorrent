@@ -561,6 +561,11 @@ fn default_download_dir() -> PathBuf {
 pub struct TorrentState {
     pub info_hash: String,
     pub name: String,
+    /// The torrent's ACTUAL current on-disk location (often the
+    /// staging/incomplete directory while a move is still owed). This is
+    /// deliberately not the final destination: persisting the pending
+    /// destination here recorded failed moves as successes. Consult
+    /// `final_save_path` for where the data still needs to go.
     pub save_path: PathBuf,
     pub torrent_file: Option<PathBuf>,
     pub added_at: i64,
@@ -593,6 +598,14 @@ pub struct TorrentState {
     /// Prioritize the first and last pieces first.
     #[serde(default)]
     pub first_last_first: bool,
+    /// Pending post-completion destination.
+    ///
+    /// Set while the torrent's data still lives in the incomplete/staging
+    /// directory and owes a move to its final `save_path`. Persisted so a
+    /// failed move can be retried after a restart instead of being recorded
+    /// as a success. Old records lack this field and deserialize to `None`.
+    #[serde(default)]
+    pub final_save_path: Option<PathBuf>,
 }
 
 impl TorrentState {
@@ -601,7 +614,14 @@ impl TorrentState {
     /// Centralizes the field-by-field mapping that was previously copy-pasted
     /// across the completion persister, ratio enforcer, migration, and route
     /// handlers — where a forgotten field (historically `completed_at`) meant
-    /// silent state loss. `save_path` should be the resolved final save path.
+    /// silent state loss.
+    ///
+    /// `save_path` must be the torrent's ACTUAL current location; a
+    /// still-owed incomplete→final move is carried separately in
+    /// `final_save_path` (left as `None` here). Prefer
+    /// `DownloadManager::persistable_state` over calling this directly —
+    /// it fills in the pending move, and persisting the pending destination
+    /// as `save_path` records failed moves as successes.
     pub fn from_managed(
         torrent: &crate::torrent::ManagedTorrent,
         save_path: PathBuf,
@@ -625,6 +645,9 @@ impl TorrentState {
             completed_at: torrent.completed_at.map(|dt| dt.timestamp()),
             sequential: torrent.sequential,
             first_last_first: torrent.first_last_first,
+            // Callers that know about a pending incomplete→final move set
+            // this after construction (see DownloadManager::persistable_state).
+            final_save_path: None,
         }
     }
 }
@@ -932,6 +955,7 @@ mod tests {
                 completed_at: None,
                 sequential: false,
                 first_last_first: false,
+                final_save_path: None,
             }
         }
 
@@ -977,6 +1001,7 @@ mod tests {
                 completed_at: None,
                 sequential: false,
                 first_last_first: false,
+                final_save_path: None,
             };
 
             let json = serde_json::to_string(&state).unwrap();
