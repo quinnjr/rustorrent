@@ -6,6 +6,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{RwLock, broadcast};
 
 use super::engine::SeedEntry;
@@ -91,7 +92,23 @@ pub struct DownloadTask {
     /// the incomplete dir and is moved here on completion.
     /// When `None`, the torrent is already at its final location.
     pub final_save_path: Option<PathBuf>,
+    /// Bumped whenever `recheck` sends an active torrent back to
+    /// `Downloading`. The engine drops sessions whose epoch no longer
+    /// matches and spawns a replacement that re-verifies the save dir,
+    /// so externally-added bytes become visible without a restart.
+    /// Memory-only: never persisted.
+    pub session_epoch: u64,
+    /// Bumped on every `recheck` entry. The apply block drops its result
+    /// when the generation moved (overlapping recheck, or remove + re-add
+    /// under the same hash mid-scan) instead of writing a stale scan into
+    /// a newer generation. Memory-only: never persisted.
+    pub scan_gen: u64,
 }
+
+/// Process-unique recheck generations: a re-added task restarts at 0,
+/// so the counter must be global — otherwise a stale scan from a prior
+/// incarnation could numerically match the new task and slip through.
+static SCAN_GEN: AtomicU64 = AtomicU64::new(0);
 
 impl DownloadTask {
     pub fn new(
@@ -140,6 +157,8 @@ impl DownloadTask {
             upload_speed: 0,
             last_activity: Utc::now(),
             final_save_path: None,
+            session_epoch: 0,
+            scan_gen: 0,
         }
     }
 
@@ -1159,23 +1178,73 @@ impl DownloadManager {
         moved
     }
 
+    /// Send a still-incomplete torrent back to `Downloading` when it was
+    /// active and untouched mid-scan, so the engine replaces its stale
+    /// session (via the bumped `session_epoch`) instead of stranding it
+    /// in `Queued`. Otherwise park it in `Queued`. A mid-scan user action
+    /// (pause/stop) always wins — except landing back on `Downloading`,
+    /// which still bumps the epoch so the engine re-verifies.
+    fn return_to_downloading(
+        task: &mut DownloadTask,
+        was_downloading: bool,
+        intervened: bool,
+    ) {
+        if intervened {
+            if was_downloading && task.state == DownloadState::Downloading {
+                task.session_epoch = task.session_epoch.wrapping_add(1);
+            }
+            return;
+        }
+        if !was_downloading {
+            task.state = DownloadState::Queued;
+            task.torrent.status = TorrentStatus::Queued;
+            return;
+        }
+        tracing::info!(
+            "Recheck: {} incomplete — bouncing live session to reconcile engine state with disk",
+            task.torrent.name,
+        );
+        task.state = DownloadState::Downloading;
+        task.torrent.status = TorrentStatus::Downloading;
+        task.session_epoch = task.session_epoch.wrapping_add(1);
+    }
+
     /// Quick recheck of torrent files (size-based, no hash verification).
     ///
     /// Use `verify()` for full SHA1 piece-by-piece hash verification.
+    ///
+    /// A `Partial`/`Missing` result on an actively-downloading torrent
+    /// returns it to `Downloading` (bumping `session_epoch` so the engine
+    /// replaces the stale session); otherwise the torrent parks in `Queued`.
     pub async fn recheck(&self, info_hash: &str) -> Result<()> {
         // Mark the torrent as Checking and snapshot what the scan needs, then
         // release the lock so the (blocking, potentially NAS-bound) disk scan
         // doesn't stall every other torrent and API request. Mirrors the
         // `spawn_blocking` offload that `add_torrent` already uses.
-        let (metadata, save_path, display_name) = {
+        let (metadata, save_path, display_name, was_downloading, scan_gen) = {
             let mut tasks = self.tasks.write().await;
             let task = tasks.get_mut(info_hash).context("Torrent not found")?;
-            task.state = DownloadState::Checking;
-            task.torrent.status = TorrentStatus::Checking;
+            let was_downloading = task.state == DownloadState::Downloading;
+            // A paused torrent stays paused through the scan: the apply
+            // block only transitions out of Checking, so leaving Paused in
+            // place is what preserves an explicit user stop across recheck
+            // (both paused-before and paused-mid-scan end up preserved).
+            if task.state != DownloadState::Paused {
+                task.state = DownloadState::Checking;
+                task.torrent.status = TorrentStatus::Checking;
+            }
+            // Generation-guard the slow scan below: an overlapping recheck
+            // or a remove + re-add under this hash moves the process-unique
+            // generation on, and the apply block drops this stale result
+            // instead of writing it into the newer generation.
+            task.scan_gen = SCAN_GEN.fetch_add(1, Ordering::Relaxed);
+            let scan_gen = task.scan_gen;
             (
                 task.torrent.metadata.clone(),
                 task.torrent.save_path.clone(),
                 task.torrent.name.clone(),
+                was_downloading,
+                scan_gen,
             )
         };
 
@@ -1196,12 +1265,21 @@ impl DownloadManager {
 
         // If the scan task panicked, reset the torrent out of `Checking`
         // instead of leaving it stuck there until restart, then propagate.
+        // A mid-scan user action still wins: record the failure message
+        // without overriding their state. Stale generations (overlapping
+        // recheck, remove + re-add) write nothing at all.
         let result = match scan {
             Ok(result) => result,
             Err(e) => {
                 if let Some(task) = self.tasks.write().await.get_mut(info_hash) {
-                    task.state = DownloadState::Error;
-                    task.torrent.set_error(format!("recheck scan failed: {e}"));
+                    if task.scan_gen == scan_gen {
+                        let msg = format!("recheck scan failed: {e}");
+                        task.torrent.error_message = Some(msg);
+                        if task.state == DownloadState::Checking {
+                            task.state = DownloadState::Error;
+                            task.torrent.status = TorrentStatus::Error;
+                        }
+                    }
                 }
                 return Err(anyhow::anyhow!("recheck scan task panicked: {e}"));
             }
@@ -1240,14 +1318,45 @@ impl DownloadManager {
         let needs_move = {
             let mut tasks = self.tasks.write().await;
             let task = tasks.get_mut(info_hash).context("Torrent not found")?;
+            // Drop stale results outright: an overlapping recheck or a
+            // remove + re-add under this hash moved the generation on, and
+            // writing this scan into the newer generation would corrupt it
+            // (phantom progress, or a Seeding flip for unverified data).
+            if task.scan_gen != scan_gen {
+                tracing::info!(
+                    "Recheck: dropping stale scan result for {} (scan gen {}, current {})",
+                    info_hash,
+                    scan_gen,
+                    task.scan_gen,
+                );
+                return Ok(());
+            }
+            // The scan ran without the lock: a pause/stop issued mid-scan
+            // must win over this stale snapshot, so transitions below only
+            // fire while the task is still in the Checking state recheck
+            // left it in. Progress counters update regardless.
+            let intervened = task.state != DownloadState::Checking;
 
             match &result.status {
                 CompletionStatus::Complete | CompletionStatus::PresentUnverified => {
-                    task.torrent.mark_already_complete();
-                    task.state = DownloadState::Seeding;
-                    task.torrent.status = TorrentStatus::Seeding;
-                    // Move from incomplete dir to final path if needed
-                    true
+                    if intervened {
+                        // The user acted mid-scan: report the complete data
+                        // honestly, but stamp nothing — AlreadyComplete would
+                        // persist and resurrect the pause as Seeding on the
+                        // next restart. The move waits for an uninterrupted
+                        // recheck.
+                        task.torrent.progress = 1.0;
+                        task.torrent.downloaded = task.torrent.metadata.total_size;
+                        task.torrent.completed_at =
+                            task.torrent.completed_at.or(Some(Utc::now()));
+                        false
+                    } else {
+                        task.torrent.mark_already_complete();
+                        task.state = DownloadState::Seeding;
+                        task.torrent.status = TorrentStatus::Seeding;
+                        // Move from incomplete dir to final path if needed
+                        true
+                    }
                 }
                 CompletionStatus::Partial {
                     bytes_present,
@@ -1256,8 +1365,7 @@ impl DownloadManager {
                 } => {
                     task.torrent.progress = *bytes_present as f64 / *bytes_total as f64;
                     task.torrent.downloaded = *bytes_present;
-                    task.state = DownloadState::Queued;
-                    task.torrent.status = TorrentStatus::Queued;
+                    Self::return_to_downloading(task, was_downloading, intervened);
                     false
                 }
                 CompletionStatus::Unknown => {
@@ -1268,8 +1376,11 @@ impl DownloadManager {
                         // `Complete` verdict and mark it seeded at 100% —
                         // re-creating by hand exactly the corruption the
                         // restore path exists to undo. Send it back to the
-                        // metadata fetcher instead.
-                        requeue_for_metadata_fetch(&mut task.torrent, &mut task.state);
+                        // metadata fetcher instead (unless the user acted
+                        // mid-scan — their state wins).
+                        if !intervened {
+                            requeue_for_metadata_fetch(&mut task.torrent, &mut task.state);
+                        }
                         false
                     } else if let Some(found) = &found_on_disk {
                         // Metadata is known but the file list was stripped by
@@ -1280,28 +1391,42 @@ impl DownloadManager {
                             task.torrent.name,
                             found.display(),
                         );
-                        task.torrent.mark_already_complete();
-                        task.state = DownloadState::Seeding;
-                        task.torrent.status = TorrentStatus::Seeding;
-                        true
+                        if intervened {
+                            task.torrent.progress = 1.0;
+                            task.torrent.downloaded = task.torrent.metadata.total_size;
+                            task.torrent.completed_at =
+                                task.torrent.completed_at.or(Some(Utc::now()));
+                            false
+                        } else {
+                            task.torrent.mark_already_complete();
+                            task.state = DownloadState::Seeding;
+                            task.torrent.status = TorrentStatus::Seeding;
+                            true
+                        }
                     } else {
                         task.torrent.progress = 0.0;
                         task.torrent.downloaded = 0;
-                        task.state = DownloadState::Queued;
-                        task.torrent.status = TorrentStatus::Queued;
+                        if !intervened {
+                            task.state = DownloadState::Queued;
+                            task.torrent.status = TorrentStatus::Queued;
+                        }
                         false
                     }
                 }
                 CompletionStatus::Missing => {
                     task.torrent.progress = 0.0;
                     task.torrent.downloaded = 0;
-                    task.state = DownloadState::Queued;
-                    task.torrent.status = TorrentStatus::Queued;
+                    Self::return_to_downloading(task, was_downloading, intervened);
                     false
                 }
                 CompletionStatus::Error(msg) => {
-                    task.torrent.set_error(msg.clone());
-                    task.state = DownloadState::Error;
+                    // Record the failure without overriding an explicit user
+                    // state: the message stays visible, the pause stays.
+                    task.torrent.error_message = Some(msg.clone());
+                    if !intervened {
+                        task.torrent.status = TorrentStatus::Error;
+                        task.state = DownloadState::Error;
+                    }
                     false
                 }
             }

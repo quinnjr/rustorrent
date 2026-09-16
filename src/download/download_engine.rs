@@ -64,6 +64,16 @@ struct DownloadSnapshot {
     save_path: PathBuf,
     trackers: Vec<String>,
     downloaded: u64,
+    /// Bumped by `recheck` when an active torrent must drop its session
+    /// (see `DownloadTask::session_epoch`).
+    epoch: u64,
+}
+
+/// True when the live session predates the task snapshot (e.g. `recheck`
+/// bounced an active torrent): the session must be evicted so a fresh one
+/// re-verifies the save dir.
+fn session_is_stale(snapshot_epoch: u64, session_epoch: u64) -> bool {
+    snapshot_epoch != session_epoch
 }
 
 /// Stats collected from a session, used to update the DownloadManager.
@@ -449,6 +459,7 @@ impl DownloadEngine {
                                 save_path: t.torrent.save_path.clone(),
                                 trackers: t.torrent.trackers.clone(),
                                 downloaded: t.torrent.downloaded,
+                                epoch: t.session_epoch,
                             },
                         ))
                     })
@@ -479,6 +490,31 @@ impl DownloadEngine {
             }
 
             let downloading_hashes: HashSet<&String> = downloading.keys().collect();
+
+            // 1b. Evict sessions whose task epoch moved (e.g. `recheck`
+            // bounced an active torrent): the replacement spawned below
+            // re-verifies the save dir. Epoch comparison — not the
+            // Downloading/Checking flap, which a fast scan can slip
+            // between ticks without any tick observing it.
+            let stale: Vec<String> = active_sessions
+                .iter()
+                .filter(|(h, s)| {
+                    downloading
+                        .get(*h)
+                        .is_some_and(|snap| session_is_stale(snap.epoch, s.epoch))
+                })
+                .map(|(h, _)| h.clone())
+                .collect();
+            for hash in stale {
+                if let Some(session) = active_sessions.remove(&hash) {
+                    tracing::info!(
+                        "Download engine: evicting stale session for {} (epoch moved)",
+                        hash
+                    );
+                    session.stop();
+                }
+                last_bytes.remove(&hash);
+            }
 
             // 2. Start sessions for newly-downloading torrents, capped
             //    per tick to avoid a resource spike on startup.
@@ -585,19 +621,23 @@ impl DownloadEngine {
                 let enable_pex = cfg.enable_pex;
                 drop(cfg);
 
-                let session = Arc::new(TorrentSession::new(
-                    hash.clone(),
-                    info_hash_bytes,
-                    metadata.clone(),
-                    snap.save_path.clone(),
-                    snap.trackers.clone(),
-                    self.peer_id,
-                    port,
-                    self.event_tx.clone(),
-                    self.http_client.clone(),
-                    self.dht.clone(),
-                    enable_pex,
-                ));
+                let session = Arc::new({
+                    let mut s = TorrentSession::new(
+                        hash.clone(),
+                        info_hash_bytes,
+                        metadata.clone(),
+                        snap.save_path.clone(),
+                        snap.trackers.clone(),
+                        self.peer_id,
+                        port,
+                        self.event_tx.clone(),
+                        self.http_client.clone(),
+                        self.dht.clone(),
+                        enable_pex,
+                    );
+                    s.epoch = snap.epoch;
+                    s
+                });
 
                 let s = session.clone();
                 let has_progress = snap.downloaded > 0;
@@ -1212,6 +1252,11 @@ struct TorrentSession {
 
     /// Shared piece download state.
     piece_tracker: Arc<StdMutex<PieceTracker>>,
+    /// Epoch of the task snapshot this session was built from. When
+    /// `recheck` bounces an active torrent it bumps the task epoch; the
+    /// orchestration loop evicts sessions whose epoch no longer matches
+    /// so a fresh session re-verifies the save dir.
+    epoch: u64,
     /// Peer addresses learned from trackers / DHT / PeX.
     known_peers: Arc<StdMutex<HashSet<SocketAddr>>>,
     /// Currently connected peer addresses (prevents duplicate connections).
@@ -1254,6 +1299,7 @@ impl TorrentSession {
             peer_id,
             listen_port,
             event_tx,
+            epoch: 0,
             piece_tracker: Arc::new(StdMutex::new(piece_tracker)),
             known_peers: Arc::new(StdMutex::new(HashSet::new())),
             connected_addrs: Arc::new(StdMutex::new(HashSet::new())),
@@ -2714,5 +2760,32 @@ mod tests {
             vec![file(65536, 3, FilePriority::Normal)],
         );
         assert_eq!(PieceTracker::new(&meta).selected_count, 4);
+    }
+
+    #[test]
+    fn session_is_stale_compares_snapshot_against_session_epoch() {
+        assert!(session_is_stale(1, 0), "bumped task must evict the old session");
+        assert!(!session_is_stale(1, 1), "matching epochs keep the session");
+        assert!(!session_is_stale(0, 0), "fresh tasks never evict");
+    }
+
+    #[test]
+    fn new_session_starts_at_epoch_zero() {
+        let (tx, _) = tokio::sync::broadcast::channel(1);
+        let meta = metadata(1, 16384, 100, vec![[0u8; 20]], vec![file(100, 0, FilePriority::Normal)]);
+        let session = TorrentSession::new(
+            "a".repeat(40),
+            [0u8; 20],
+            meta,
+            PathBuf::from("/tmp"),
+            vec![],
+            [0u8; 20],
+            6881,
+            tx,
+            reqwest::Client::new(),
+            None,
+            false,
+        );
+        assert_eq!(session.epoch, 0, "eviction must not fire before the first bounce");
     }
 }
