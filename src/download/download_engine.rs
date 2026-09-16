@@ -76,6 +76,39 @@ fn session_is_stale(snapshot_epoch: u64, session_epoch: u64) -> bool {
     snapshot_epoch != session_epoch
 }
 
+/// Evict sessions whose task epoch moved (e.g. `recheck` bounced an
+/// active torrent). Returns the evicted hashes. The caller spawns
+/// replacements, which re-verify the save dir.
+///
+/// Must run before the spawn step in the same tick: spawning first would
+/// keep the stale session (and its bitfield) alive.
+fn evict_stale_sessions(
+    active_sessions: &mut HashMap<String, Arc<TorrentSession>>,
+    downloading: &HashMap<String, DownloadSnapshot>,
+    last_bytes: &mut HashMap<String, (u64, Instant)>,
+) -> Vec<String> {
+    let stale: Vec<String> = active_sessions
+        .iter()
+        .filter(|(h, s)| {
+            downloading
+                .get(*h)
+                .is_some_and(|snap| session_is_stale(snap.epoch, s.epoch))
+        })
+        .map(|(h, _)| h.clone())
+        .collect();
+    for hash in &stale {
+        if let Some(session) = active_sessions.remove(hash) {
+            tracing::info!(
+                "Download engine: evicting stale session for {} (epoch moved)",
+                hash
+            );
+            session.stop();
+        }
+        last_bytes.remove(hash);
+    }
+    stale
+}
+
 /// Stats collected from a session, used to update the DownloadManager.
 struct SessionStats {
     verified_bytes: u64,
@@ -496,25 +529,9 @@ impl DownloadEngine {
             // re-verifies the save dir. Epoch comparison — not the
             // Downloading/Checking flap, which a fast scan can slip
             // between ticks without any tick observing it.
-            let stale: Vec<String> = active_sessions
-                .iter()
-                .filter(|(h, s)| {
-                    downloading
-                        .get(*h)
-                        .is_some_and(|snap| session_is_stale(snap.epoch, s.epoch))
-                })
-                .map(|(h, _)| h.clone())
-                .collect();
-            for hash in stale {
-                if let Some(session) = active_sessions.remove(&hash) {
-                    tracing::info!(
-                        "Download engine: evicting stale session for {} (epoch moved)",
-                        hash
-                    );
-                    session.stop();
-                }
-                last_bytes.remove(&hash);
-            }
+            // Must precede step 2: spawning before evicting would keep
+            // the stale session (and its authoritative bitfield) alive.
+            evict_stale_sessions(&mut active_sessions, &downloading, &mut last_bytes);
 
             // 2. Start sessions for newly-downloading torrents, capped
             //    per tick to avoid a resource spike on startup.
@@ -2767,6 +2784,10 @@ mod tests {
         assert!(session_is_stale(1, 0), "bumped task must evict the old session");
         assert!(!session_is_stale(1, 1), "matching epochs keep the session");
         assert!(!session_is_stale(0, 0), "fresh tasks never evict");
+        // Direction matters, not just inequality: after a session_epoch
+        // wrap the snapshot can read older, and ==/!= is the only correct
+        // comparison (a > check would keep the stale session forever).
+        assert!(session_is_stale(0, 1), "wrapped/newer session must still evict");
     }
 
     #[test]
@@ -2787,5 +2808,68 @@ mod tests {
             false,
         );
         assert_eq!(session.epoch, 0, "eviction must not fire before the first bounce");
+    }
+
+    #[test]
+    fn evict_stale_sessions_removes_only_epoch_mismatches() {
+        let (tx, _) = tokio::sync::broadcast::channel(1);
+        let mk_session = |epoch: u64| {
+            let meta =
+                metadata(1, 16384, 100, vec![[0u8; 20]], vec![file(100, 0, FilePriority::Normal)]);
+            let mut s = TorrentSession::new(
+                "a".repeat(40),
+                [0u8; 20],
+                meta,
+                PathBuf::from("/tmp"),
+                vec![],
+                [0u8; 20],
+                6881,
+                tx.clone(),
+                reqwest::Client::new(),
+                None,
+                false,
+            );
+            s.epoch = epoch;
+            Arc::new(s)
+        };
+        let mk_snap = |epoch: u64| DownloadSnapshot {
+            info_hash: "a".repeat(40),
+            metadata: metadata(
+                1,
+                16384,
+                100,
+                vec![[0u8; 20]],
+                vec![file(100, 0, FilePriority::Normal)],
+            ),
+            save_path: PathBuf::from("/tmp"),
+            trackers: vec![],
+            downloaded: 0,
+            epoch,
+        };
+
+        let mut active = HashMap::new();
+        active.insert("stale".to_string(), mk_session(0));
+        active.insert("fresh".to_string(), mk_session(2));
+        active.insert("gone".to_string(), mk_session(0));
+        let stale_handle = active["stale"].clone();
+        let mut downloading = HashMap::new();
+        downloading.insert("stale".to_string(), mk_snap(1));
+        downloading.insert("fresh".to_string(), mk_snap(2));
+        let mut last_bytes = HashMap::new();
+        last_bytes.insert("stale".to_string(), (0u64, Instant::now()));
+        last_bytes.insert("gone".to_string(), (0u64, Instant::now()));
+
+        let evicted = evict_stale_sessions(&mut active, &downloading, &mut last_bytes);
+
+        assert_eq!(evicted, vec!["stale".to_string()]);
+        assert!(!active.contains_key("stale"), "stale session removed");
+        assert!(active.contains_key("fresh"), "matching epoch kept");
+        assert!(active.contains_key("gone"), "task gone from snapshots kept for step 3");
+        assert!(!last_bytes.contains_key("stale"), "stale speed state cleaned");
+        assert!(last_bytes.contains_key("gone"), "other speed state untouched");
+        assert!(
+            !stale_handle.running.load(std::sync::atomic::Ordering::Relaxed),
+            "evicted session stopped"
+        );
     }
 }
