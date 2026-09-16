@@ -126,6 +126,37 @@ fn alloc_scan_gen(counter: &AtomicU64) -> u64 {
     }
 }
 
+/// Restores a task's pre-recheck state when the `recheck()` future is
+/// dropped mid-scan (client disconnect, shutdown): without it the task
+/// would sit in `Checking` forever, and the overlap guard would turn
+/// every later recheck into a silent no-op.
+///
+/// Fires only while the task still carries this scan's `Checking` mark
+/// with a matching generation — any applied outcome, intervention, or
+/// newer generation disables it implicitly. Best-effort by necessity
+/// (`Drop` cannot await): if the lock is contended the restore is
+/// skipped rather than blocking shutdown.
+struct RecheckGuard {
+    tasks: Arc<RwLock<HashMap<String, DownloadTask>>>,
+    info_hash: String,
+    generation: u64,
+    prev_state: DownloadState,
+    prev_status: TorrentStatus,
+}
+
+impl Drop for RecheckGuard {
+    fn drop(&mut self) {
+        if let Ok(mut tasks) = self.tasks.try_write() {
+            if let Some(task) = tasks.get_mut(&self.info_hash) {
+                if task.state == DownloadState::Checking && task.scan_gen == self.generation {
+                    task.state = self.prev_state;
+                    task.torrent.status = self.prev_status;
+                }
+            }
+        }
+    }
+}
+
 impl DownloadTask {
     pub fn new(
         torrent: ManagedTorrent,
@@ -1257,7 +1288,7 @@ impl DownloadManager {
         // release the lock so the (blocking, potentially NAS-bound) disk scan
         // doesn't stall every other torrent and API request. Mirrors the
         // `spawn_blocking` offload that `add_torrent` already uses.
-        let (metadata, save_path, display_name, was_downloading, scan_gen) = {
+        let (metadata, save_path, display_name, was_downloading, scan_gen, guard) = {
             let mut tasks = self.tasks.write().await;
             let task = tasks.get_mut(info_hash).context("Torrent not found")?;
             if task.state == DownloadState::Checking {
@@ -1274,6 +1305,8 @@ impl DownloadManager {
                 return Ok(());
             }
             let was_downloading = task.state == DownloadState::Downloading;
+            let prev_state = task.state;
+            let prev_status = task.torrent.status;
             // A paused torrent stays paused through the scan: the apply
             // block only transitions out of Checking, so leaving Paused in
             // place is what preserves an explicit user stop across recheck
@@ -1290,14 +1323,25 @@ impl DownloadManager {
             // released for the scan otherwise the race reopens.
             task.scan_gen = alloc_scan_gen(&SCAN_GEN);
             let scan_gen = task.scan_gen;
+            let guard = RecheckGuard {
+                tasks: self.tasks.clone(),
+                info_hash: info_hash.to_string(),
+                generation: scan_gen,
+                prev_state,
+                prev_status,
+            };
             (
                 task.torrent.metadata.clone(),
                 task.torrent.save_path.clone(),
                 task.torrent.name.clone(),
                 was_downloading,
                 scan_gen,
+                guard,
             )
         };
+        // Hold the guard across every await below: dropping the future
+        // mid-scan restores the pre-recheck state (see RecheckGuard).
+        let _guard = guard;
 
         // Quick file-presence + size scan off the runtime.
         //
@@ -1355,7 +1399,10 @@ impl DownloadManager {
                 None
             })
             .await
-            .unwrap_or(None)
+            .unwrap_or_else(|e| {
+                tracing::warn!("Recheck disk probe panicked for {}: {}", info_hash, e);
+                None
+            })
         } else {
             None
         };
@@ -3369,6 +3416,138 @@ mod tests {
         assert_eq!(task.torrent.status, TorrentStatus::Paused);
         assert_eq!(task.session_epoch, 0);
         assert!(task.torrent.error_message.is_none());
+    }
+
+    #[tokio::test]
+    async fn rechecking_while_checking_returns_ok_without_touching_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(
+            partial_metadata("bx06"),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        stage_partial_download(dir.path());
+
+        // Simulate an in-flight scan owned by someone else.
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("bx06").unwrap();
+            task.state = DownloadState::Checking;
+            task.torrent.status = TorrentStatus::Checking;
+        }
+
+        mgr.recheck("bx06").await.unwrap();
+
+        // A second scan would snapshot was_downloading=false from the
+        // Checking mark and park an active torrent in Queued: refused.
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("bx06").unwrap();
+        assert_eq!(task.state, DownloadState::Checking);
+        assert_eq!(task.torrent.status, TorrentStatus::Checking);
+        assert_eq!(task.scan_gen, 0);
+        assert_eq!(task.session_epoch, 0);
+    }
+
+    #[tokio::test]
+    async fn rechecking_a_paused_torrent_with_missing_files_preserves_the_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(
+            partial_metadata("bx07"),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        // Save dir empty (wiped mid-download).
+
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("bx07").unwrap();
+            task.state = DownloadState::Paused;
+            task.torrent.status = TorrentStatus::Paused;
+        }
+
+        mgr.recheck("bx07").await.unwrap();
+
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("bx07").unwrap();
+        assert_eq!(task.state, DownloadState::Paused);
+        assert_eq!(task.torrent.status, TorrentStatus::Paused);
+        assert_eq!(task.torrent.progress, 0.0);
+        assert_eq!(task.torrent.downloaded, 0);
+        assert_eq!(task.session_epoch, 0);
+    }
+
+    #[tokio::test]
+    async fn recheck_future_dropped_mid_scan_restores_prior_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(DownloadManager::new(DownloadConfig::default()));
+        const N: usize = 1500;
+        mgr.add_torrent(
+            many_files_metadata("bx08", N),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        stage_many_files(dir.path(), N);
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("bx08").unwrap();
+            task.state = DownloadState::Downloading;
+            task.torrent.status = TorrentStatus::Downloading;
+        }
+
+        let handle = tokio::spawn({
+            let mgr = mgr.clone();
+            async move { mgr.recheck("bx08").await }
+        });
+        // Same wide-window poll as the stale-drop test: abort strictly
+        // after the entry mark, so the drop guard (not the apply path)
+        // is what restores the state.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if handle.is_finished() {
+                panic!("scan outran test setup; rerun");
+            }
+            {
+                let tasks = mgr.tasks.read().await;
+                if tasks.get("bx08").is_none_or(|t| t.state == DownloadState::Checking) {
+                    break;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "recheck never started");
+            tokio::task::yield_now().await;
+        }
+        handle.abort();
+        // Let the abort land and the guard's try_write succeed.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Without the guard the task would sit in Checking forever (and
+        // the overlap refusal would wedge every later recheck).
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("bx08").unwrap();
+        assert_eq!(task.state, DownloadState::Downloading);
+        assert_eq!(task.torrent.status, TorrentStatus::Downloading);
+        assert_eq!(task.session_epoch, 0);
+    }
+
+    #[test]
+    fn alloc_scan_gen_never_returns_zero() {
+        let fresh = AtomicU64::new(0);
+        assert_eq!(alloc_scan_gen(&fresh), 1);
+        assert_eq!(alloc_scan_gen(&fresh), 2);
+        // u64 wraparound lands on the sentinel and must skip it.
+        let wrapping = AtomicU64::new(u64::MAX);
+        assert_eq!(alloc_scan_gen(&wrapping), u64::MAX);
+        assert_eq!(alloc_scan_gen(&wrapping), 1);
     }
 
     #[tokio::test]
