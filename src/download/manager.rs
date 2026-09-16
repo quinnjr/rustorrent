@@ -153,6 +153,11 @@ impl Drop for RecheckGuard {
                     task.torrent.status = self.prev_status;
                 }
             }
+        } else {
+            tracing::warn!(
+                "Recheck guard: tasks lock contended, leaving {} unrestored",
+                self.info_hash,
+            );
         }
     }
 }
