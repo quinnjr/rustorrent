@@ -10,13 +10,12 @@ use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 use super::AppState;
 use super::auth::SESSION_COOKIE;
-use crate::config::{AppConfig, CategoryConfig, TorrentState};
+use crate::config::{AppConfig, CategoryConfig};
 use crate::download::{
-    AddTorrentResult, DownloadStats, MetadataFetcher, SeedEntry, info_hash_to_bytes,
+    AddTorrentResult, DownloadStats, MetadataFetcher, MoveOutcome, MoveReadiness, info_hash_to_bytes,
 };
 use crate::qbittorrent::QBittorrentDatabase;
 use crate::torrent::{FilePriority, ManagedTorrent, TorrentMetadata, TorrentParser, TorrentStatus};
@@ -831,6 +830,79 @@ pub async fn recheck_torrent(
     Ok(Json(serde_json::json!({"message": "Recheck completed"})))
 }
 
+/// Manually retry a stuck incomplete→final move for one finished torrent.
+///
+/// Finished torrents normally move out of the staging (incomplete) directory
+/// at completion time, but a transient failure (e.g. a storage hiccup) can
+/// leave the bytes behind with the move still pending. This endpoint drives
+/// that owed move on demand instead of waiting for the next restart,
+/// reconcile sweep, or location poll.
+pub async fn move_torrent_to_final(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let dest = match state.download_manager.pending_move_status(&hash).await {
+        MoveReadiness::Unknown => {
+            return Err((StatusCode::NOT_FOUND, "Torrent not found".to_string()));
+        }
+        MoveReadiness::Unfinished => {
+            return Err((
+                StatusCode::CONFLICT,
+                "Torrent is not finished yet; its move runs at completion".to_string(),
+            ));
+        }
+        MoveReadiness::NoPendingMove => {
+            return Err((
+                StatusCode::CONFLICT,
+                "No pending move: files are already at their final location".to_string(),
+            ));
+        }
+        MoveReadiness::Ready(dest) => dest,
+    };
+
+    match state.download_manager.retry_one_pending_move(&hash).await {
+        MoveOutcome::Moved => {}
+        MoveOutcome::StillPending => {
+            // Server-local paths stay in the logs, not the API response.
+            tracing::warn!(
+                "Manual move for {} to {} failed; still pending",
+                hash,
+                dest.display()
+            );
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Move failed; see server logs — still pending".to_string(),
+            ));
+        }
+        MoveOutcome::Missing => {
+            // The pending move is cleared in memory; flush the clear so it
+            // cannot resurrect from the stale row on restart.
+            persist_torrent_state(&state, &hash).await;
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Torrent files are missing at both the staging and destination paths".to_string(),
+            ));
+        }
+    }
+
+    // Persist the settled location and refresh the seeding entry, which was
+    // built against the old (staging) path.
+    persist_torrent_state(&state, &hash).await;
+    refresh_seeding_entry(&state, &hash).await;
+
+    let Some(torrent) = state.download_manager.get_torrent(&hash).await else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "Torrent moved but no longer exists".to_string(),
+        ));
+    };
+    Ok(Json(serde_json::json!({
+        "message": "Torrent moved to its final location",
+        "moved": true,
+        "save_path": torrent.save_path.display().to_string(),
+    })))
+}
+
 /// Full SHA1 hash verification of all pieces — read-only.
 ///
 /// Reads every piece from disk, hashes it, and compares against the
@@ -1144,28 +1216,33 @@ pub async fn reconcile_save_paths(
         .unwrap_or(true);
 
     let app_config = state.config.read().await.clone();
-    let report = state
+    // Sweep, persist what moved, and surface persist failures — one shared
+    // helper with the background location poll (see `reconcile_and_persist`).
+    // The report shape stays bare `ReconcileReport` for the web UI; persist
+    // failures ride the warn log with re-invoke guidance.
+    let (report, persist_failed) = state
         .download_manager
-        .reconcile_save_paths(&app_config, dry_run)
+        .reconcile_and_persist(&state.db, &app_config, dry_run)
         .await;
-
+    if !persist_failed.is_empty() {
+        tracing::warn!(
+            "Reconcile sweep: persistence failed for {} torrent(s); re-invoke to retry (no background poll to re-drive them if disabled)",
+            persist_failed.len()
+        );
+    }
     if !dry_run {
-        // Persist any torrents that were actually touched so the new
-        // save_paths survive a restart.  Dry-run mode never mutates
-        // anything, so there's nothing to persist.  One transaction for the
-        // whole sweep instead of an fsync per moved torrent.
-        let touched: Vec<String> = report
-            .actions
-            .iter()
-            .filter(|a| {
-                matches!(
-                    a.status,
-                    ReconcileStatus::Moved | ReconcileStatus::MetadataCorrected
-                )
-            })
-            .map(|a| a.info_hash.clone())
-            .collect();
-        persist_torrent_states(&state, &touched).await;
+        // Refresh seeding entries for relocated torrents: entries built at
+        // completion time still point at the old paths. Both Moved (bytes
+        // relocated) and MetadataCorrected (pointer advanced to where the
+        // bytes already were) leave a stale entry behind.
+        for action in &report.actions {
+            if matches!(
+                action.status,
+                ReconcileStatus::Moved | ReconcileStatus::MetadataCorrected
+            ) {
+                refresh_seeding_entry(&state, &action.info_hash).await;
+            }
+        }
     }
 
     tracing::info!(
@@ -1185,75 +1262,88 @@ pub async fn reconcile_save_paths(
     Ok(Json(report))
 }
 
+/// Manually retry every stuck incomplete→final move across all finished
+/// torrents. Performs the same work as the startup check, the reconcile
+/// sweep, and the background location poll — this endpoint just triggers it
+/// on demand.
+pub async fn retry_pending_moves(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let outcome = state.download_manager.retry_pending_moves().await;
+    let moved_count = outcome.moved.len();
+    if !outcome.moved.is_empty() || !outcome.cleared_missing.is_empty() {
+        // Persist relocated torrents and cleared vanished-data moves alike.
+        let mut settled = outcome.moved.clone();
+        settled.extend(outcome.cleared_missing.iter().cloned());
+        persist_torrent_states(&state, &settled).await;
+        for hash in &outcome.moved {
+            refresh_seeding_entry(&state, hash).await;
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "moved": outcome.moved,
+        "moved_count": moved_count,
+        "cleared_missing": outcome.cleared_missing,
+    })))
+}
+
 /// Helper: persist a torrent's current state into the database.
 ///
-/// We always persist the **final** save path (not the intermediate
-/// incomplete directory) so that restoring from DB works correctly.
+/// Records the torrent's ACTUAL location plus any still-pending
+/// incomplete→final move (see `DownloadManager::persistable_state`) so a
+/// restart restores both where the data is and where it still needs to go.
+/// Persisting the pending destination as the location instead would record
+/// a failed move as a success and strand the data in the staging directory.
 async fn persist_torrent_state(state: &AppState, info_hash: &str) {
-    if let Some(torrent) = state.download_manager.get_torrent(info_hash).await {
-        // Prefer the final save path over the current (possibly incomplete) path
-        let save_path = state
-            .download_manager
-            .get_final_save_path(info_hash)
-            .await
-            .unwrap_or_else(|| torrent.save_path.clone());
-
-        let completed = torrent.progress >= 1.0;
-        let torrent_state = TorrentState::from_managed(&torrent, save_path, completed);
-        if let Err(e) = state.db.save_torrent_state(&torrent_state) {
-            tracing::warn!("Failed to persist torrent state for {}: {}", info_hash, e);
-        }
+    if !state
+        .download_manager
+        .persist_hashes(&state.db, &[info_hash.to_string()])
+        .await
+        .is_empty()
+    {
+        tracing::warn!("Failed to persist torrent state for {}", info_hash);
     }
 }
 
 /// Helper: persist several torrents' current state in one transaction.
 ///
-/// Same final-save-path rule as [`persist_torrent_state`], but a single
-/// committed write instead of one fsync per torrent — meaningfully faster for
-/// the bulk paths (imports, reconcile sweeps).
-async fn persist_torrent_states(state: &AppState, info_hashes: &[String]) {
+/// Same actual-location-plus-pending-move rule as [`persist_torrent_state`],
+/// but a single committed write instead of one fsync per torrent —
+/// meaningfully faster for the bulk paths (imports, reconcile sweeps).
+/// Returns the hashes still failing so callers can re-drive them.
+async fn persist_torrent_states(state: &AppState, info_hashes: &[String]) -> Vec<String> {
     if info_hashes.is_empty() {
-        return;
+        return Vec::new();
     }
-    let mut batch = Vec::with_capacity(info_hashes.len());
-    for info_hash in info_hashes {
-        if let Some(torrent) = state.download_manager.get_torrent(info_hash).await {
-            let save_path = state
-                .download_manager
-                .get_final_save_path(info_hash)
-                .await
-                .unwrap_or_else(|| torrent.save_path.clone());
-            let completed = torrent.progress >= 1.0;
-            batch.push(TorrentState::from_managed(&torrent, save_path, completed));
-        }
+    let failed = state
+        .download_manager
+        .persist_hashes(&state.db, info_hashes)
+        .await;
+    if !failed.is_empty() {
+        tracing::warn!("Failed to persist {} torrent state(s)", failed.len());
     }
-    if batch.is_empty() {
-        return;
-    }
-    if let Err(e) = state.db.save_torrent_states(&batch) {
-        tracing::warn!("Failed to persist {} torrent state(s): {}", batch.len(), e);
-    }
+    failed
 }
 
 /// Register a torrent with the seeding engine if it is in Seeding state.
 async fn maybe_register_seeding(state: &AppState, info_hash: &str) {
-    if let Some(torrent) = state.download_manager.get_torrent(info_hash).await {
+    if let Some(entry) = state.download_manager.seed_entry_for(info_hash).await {
+        state.seeding_engine.add(entry).await;
+    }
+}
+
+/// Refresh a torrent's seeding entry after its files moved, warning when a
+/// Seeding torrent yields no entry (the engine would keep serving the old
+/// path with zero visibility).
+async fn refresh_seeding_entry(state: &AppState, info_hash: &str) {
+    if let Some(entry) = state.download_manager.seed_entry_for(info_hash).await {
+        state.seeding_engine.add(entry).await;
+    } else if let Some(torrent) = state.download_manager.get_torrent(info_hash).await {
         if torrent.status == TorrentStatus::Seeding {
-            let bytes: [u8; 20] = match info_hash_to_bytes(&torrent.metadata.info_hash) {
-                Some(b) => b,
-                None => return,
-            };
-            let entry = SeedEntry {
-                info_hash: torrent.metadata.info_hash.clone(),
-                info_hash_bytes: bytes,
-                metadata: std::sync::Arc::new(torrent.metadata.clone()),
-                save_path: torrent.save_path.clone(),
-                trackers: torrent.trackers.clone(),
-                total_size: torrent.metadata.total_size,
-                uploaded: Arc::new(RwLock::new(torrent.uploaded)),
-                peer_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            };
-            state.seeding_engine.add(entry).await;
+            tracing::warn!(
+                "Moved torrent {info_hash} is Seeding but produced no seeding entry; \
+                 engine still serves the old path"
+            );
         }
     }
 }
@@ -1885,34 +1975,32 @@ pub async fn remove_category(
     drop(config);
 
     let torrents = state.download_manager.get_torrents().await;
-    let mut batch: Vec<TorrentState> = Vec::new();
+    let mut cleared: Vec<String> = Vec::new();
     for t in &torrents {
         if t.category.as_deref() == Some(name.as_str()) {
-            // `save_path` may currently point at the incomplete directory; the
-            // torrent's *final* destination is what must be kept and persisted,
-            // otherwise a restart would resume from the staging path.
-            let final_path = state
+            // Keep the current path (pending destination for staging
+            // torrents, actual location otherwise); only the label clears.
+            // `set_category` applies that, then the live task is persisted
+            // so actual location + pending destination survive a restart.
+            let keep_path = state
                 .download_manager
                 .get_final_save_path(&t.info_hash)
                 .await
                 .unwrap_or_else(|| t.save_path.clone());
-
             if let Err(e) = state
                 .download_manager
-                .set_category(&t.info_hash, None, final_path.clone())
+                .set_category(&t.info_hash, None, keep_path)
                 .await
             {
                 tracing::warn!("Failed to clear category on {}: {}", t.info_hash, e);
+            } else {
+                cleared.push(t.info_hash.clone());
             }
-
-            // Build the updated persisted record from the in-memory torrent
-            // (piece_hashes are merged back on write for stripped records),
-            // and flush all of them in a single transaction below.
-            let mut ts = TorrentState::from_managed(t, final_path, t.progress >= 1.0);
-            ts.category = None;
-            batch.push(ts);
         }
     }
+    // One transaction for the whole batch (piece_hashes are merged back on
+    // write for stripped records).
+    let batch = state.download_manager.persistable_states(&cleared).await;
     if !batch.is_empty() {
         if let Err(e) = state.db.save_torrent_states(&batch) {
             tracing::warn!(
@@ -1973,31 +2061,14 @@ pub async fn set_torrent_category(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-    // Persist the change. A missing or unreadable record means the new
-    // category would silently vanish on restart, so never swallow it.
-    match state.db.get_torrent_state(&hash) {
-        Ok(Some(mut ts)) => {
-            ts.category = category.clone();
-            ts.save_path = new_save_path.clone();
-            if let Err(e) = state.db.save_torrent_state(&ts) {
-                tracing::warn!("Failed to persist category change for {}: {}", hash, e);
-            }
-        }
-        Ok(None) => {
-            // No persisted record yet — write one from live state instead of
-            // dropping the change on the floor.
-            tracing::warn!(
-                "No persisted record for {} when setting category; writing one from live state",
-                hash
-            );
-            persist_torrent_state(&state, &hash).await;
-        }
-        Err(e) => tracing::warn!(
-            "Could not read persisted record for {} (category change not saved): {}",
-            hash,
-            e
-        ),
-    }
+    // Persist from live state (not a read-modify-write of the stored row:
+    // a pending retry settling between the DB read and write would make a
+    // stale `final_save_path` test resurrect a cleared move or flatten a
+    // live one). A failed write means the new category silently vanishes on
+    // restart, so never swallow it.
+    persist_torrent_state(&state, &hash).await;
+    // `set_category` may have relocated settled files; refresh the entry.
+    refresh_seeding_entry(&state, &hash).await;
 
     Ok(Json(serde_json::json!({
         "message": format!("Category updated for {}", torrent.name),
@@ -2072,29 +2143,13 @@ pub async fn edit_torrent(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
 
-    // Persist. Skipping this silently would leave the edit in memory only, so
-    // report every branch that fails to write.
-    match state.db.get_torrent_state(&hash) {
-        Ok(Some(mut ts)) => {
-            ts.category = category.clone();
-            ts.save_path = save_path.clone();
-            if let Err(e) = state.db.save_torrent_state(&ts) {
-                tracing::warn!("Failed to persist edit for {}: {}", hash, e);
-            }
-        }
-        Ok(None) => {
-            tracing::warn!(
-                "No persisted record for {} when editing; writing one from live state",
-                hash
-            );
-            persist_torrent_state(&state, &hash).await;
-        }
-        Err(e) => tracing::warn!(
-            "Could not read persisted record for {} (edit not saved): {}",
-            hash,
-            e
-        ),
-    }
+    // Persist from live state (not a read-modify-write of the stored row:
+    // a pending retry settling between the DB read and write would make a
+    // stale `final_save_path` test resurrect a cleared move or flatten a
+    // live one). Skipping this silently would leave the edit in memory only.
+    persist_torrent_state(&state, &hash).await;
+    // The edit may have relocated settled files; refresh the entry.
+    refresh_seeding_entry(&state, &hash).await;
 
     Ok(Json(serde_json::json!({
         "message": format!("Updated {}", torrent.name),
@@ -2533,10 +2588,12 @@ mod tests {
     }
 
     /// Write a real single-file .torrent into `dir` and return its path.
-    fn make_torrent(dir: &std::path::Path) -> String {
+    /// `seed` varies the payload bytes so different fixtures have different
+    /// info hashes (adding two identical payloads to one manager merges).
+    fn make_torrent(dir: &std::path::Path, seed: u8) -> String {
         use lava_torrent::torrent::v1::TorrentBuilder;
         let data = dir.join("payload.bin");
-        std::fs::write(&data, vec![7u8; 8192]).unwrap();
+        std::fs::write(&data, vec![seed; 8192]).unwrap();
         let torrent = TorrentBuilder::new(&data, 4096).build().unwrap();
         let tpath = dir.join("fixture.torrent");
         torrent.write_into_file(&tpath).unwrap();
@@ -2556,7 +2613,7 @@ mod tests {
         let req = BulkV2Request {
             torrents: vec![BulkV2TorrentItem {
                 auto_start: Some(false),
-                ..server_item(make_torrent(dir.path()))
+                ..server_item(make_torrent(dir.path(), 7))
             }],
         };
         let resp = bulk_add_torrents_v2(State(state.clone()), Json(req)).await;
@@ -2576,7 +2633,7 @@ mod tests {
         let req = BulkV2Request {
             torrents: vec![BulkV2TorrentItem {
                 auto_start: Some(true),
-                ..server_item(make_torrent(dir.path()))
+                ..server_item(make_torrent(dir.path(), 7))
             }],
         };
         assert_eq!(
@@ -2604,7 +2661,7 @@ mod tests {
                 sequential: true,
                 first_last_first: true,
                 auto_start: Some(false),
-                ..server_item(make_torrent(dir.path()))
+                ..server_item(make_torrent(dir.path(), 7))
             }],
         };
         assert_eq!(
@@ -2626,7 +2683,7 @@ mod tests {
     #[tokio::test]
     async fn bulk_add_v2_reexisting_merges_without_clobbering_flags() {
         let (dir, state) = test_state().await;
-        let path = make_torrent(dir.path());
+        let path = make_torrent(dir.path(), 7);
 
         let first = BulkV2Request {
             torrents: vec![BulkV2TorrentItem {
@@ -2671,7 +2728,7 @@ mod tests {
         let req = BulkV2Request {
             torrents: vec![BulkV2TorrentItem {
                 category: Some("/etc/cron.d".to_string()),
-                ..server_item(make_torrent(dir.path()))
+                ..server_item(make_torrent(dir.path(), 7))
             }],
         };
         let resp = bulk_add_torrents_v2(State(state.clone()), Json(req)).await;
@@ -2855,6 +2912,302 @@ mod tests {
         assert_eq!(err, StatusCode::NOT_FOUND);
     }
 
+    /// Add a real single-file torrent downloading into a staging dir, stage
+    /// its bytes there, and optionally mark it finished — i.e. a torrent
+    /// stuck in incomplete. Returns (info_hash, library, incomplete).
+    async fn add_stuck_torrent(
+        state: &AppState,
+        dir: &std::path::Path,
+        tag: &str,
+        finished: bool,
+        seed: u8,
+    ) -> (String, std::path::PathBuf, std::path::PathBuf) {
+        let tpath = make_torrent(dir, seed);
+        let tf = TorrentParser::parse_file(&tpath).unwrap();
+        let info_hash = tf.metadata.info_hash.clone();
+        let library = dir.join(format!("lib-{tag}"));
+        let incomplete = dir.join(format!("inc-{tag}"));
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&incomplete).unwrap();
+        state
+            .download_manager
+            .set_incomplete_path(Some(incomplete.clone()))
+            .await;
+        state
+            .download_manager
+            .add_torrent(tf.metadata, library.clone(), "test".into(), None)
+            .await
+            .unwrap();
+        // Stage the bytes where the download would have written them
+        // (single-file layout: `<staging>/<file_name>`).
+        std::fs::write(incomplete.join("payload.bin"), vec![seed; 8192]).unwrap();
+        if finished {
+            // Mark finished without running the engine.
+            let tasks = state.download_manager.tasks_arc();
+            let mut guard = tasks.write().await;
+            guard.get_mut(&info_hash).unwrap().torrent.status = TorrentStatus::Seeding;
+        }
+        (info_hash, library, incomplete)
+    }
+
+    #[tokio::test]
+    async fn move_to_final_unknown_hash_is_not_found() {
+        let (_dir, state) = test_state().await;
+        let (status, _) = move_torrent_to_final(State(state), Path("3".repeat(40)))
+            .await
+            .expect_err("handler must fail");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn move_to_final_unfinished_torrent_is_conflict() {
+        let (dir, state) = test_state().await;
+        let (hash, _, _) = add_stuck_torrent(&state, dir.path(), "unfin", false, 7).await;
+        let (status, _) = move_torrent_to_final(State(state), Path(hash))
+            .await
+            .expect_err("handler must fail");
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn move_to_final_finished_without_pending_is_conflict() {
+        let (dir, state) = test_state().await;
+        let tpath = make_torrent(dir.path(), 7);
+        let tf = TorrentParser::parse_file(&tpath).unwrap();
+        let info_hash = tf.metadata.info_hash.clone();
+        let library = dir.path().join("lib-done");
+        std::fs::create_dir_all(&library).unwrap();
+        // Bytes already complete at the library: no staging, no pending move.
+        std::fs::write(library.join("payload.bin"), vec![7u8; 8192]).unwrap();
+        state
+            .download_manager
+            .add_torrent(tf.metadata, library, "test".into(), None)
+            .await
+            .unwrap();
+
+        let (status, _) = move_torrent_to_final(State(state), Path(info_hash))
+            .await
+            .expect_err("handler must fail");
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn move_to_final_moves_stuck_torrent_and_persists() {
+        let (dir, state) = test_state().await;
+        let (hash, library, incomplete) =
+            add_stuck_torrent(&state, dir.path(), "stuck", true, 7).await;
+
+        let resp = move_torrent_to_final(State(state.clone()), Path(hash.clone()))
+            .await
+            .expect("handler must succeed");
+        assert_eq!(resp.0["moved"], serde_json::json!(true));
+
+        assert!(
+            library.join("payload.bin").is_file(),
+            "bytes must arrive at the library"
+        );
+        assert!(
+            !incomplete.join("payload.bin").exists(),
+            "staging copy must be gone"
+        );
+        let record = state.db.load_torrent_state(&hash).unwrap().unwrap();
+        assert_eq!(
+            record.save_path, library,
+            "settled location must be persisted, not the staging dir"
+        );
+        assert!(record.final_save_path.is_none());
+    }
+
+    #[tokio::test]
+    async fn retry_pending_moves_moves_stuck_torrents() {
+        let (dir, state) = test_state().await;
+        let (hash, library, incomplete) =
+            add_stuck_torrent(&state, dir.path(), "bulk", true, 7).await;
+
+        let resp = retry_pending_moves(State(state.clone()))
+            .await
+            .expect("handler must succeed");
+        assert_eq!(resp.0["moved_count"], serde_json::json!(1));
+        assert_eq!(
+            resp.0["moved"],
+            serde_json::json!([hash]),
+            "response must name the moved torrent"
+        );
+        assert!(library.join("payload.bin").is_file());
+        assert!(
+            !incomplete.join("payload.bin").exists(),
+            "staging copy must be gone"
+        );
+        let torrent = state.download_manager.get_torrent(&hash).await.unwrap();
+        assert_eq!(torrent.save_path, library);
+        let record = state.db.load_torrent_state(&hash).unwrap().unwrap();
+        assert_eq!(record.save_path, library);
+        assert!(record.final_save_path.is_none());
+    }
+
+    #[tokio::test]
+    async fn retry_pending_moves_empty_when_nothing_stuck() {
+        let (_dir, state) = test_state().await;
+        let resp = retry_pending_moves(State(state))
+            .await
+            .expect("handler must succeed");
+        assert_eq!(resp.0["moved_count"], serde_json::json!(0));
+    }
+
+    #[tokio::test]
+    async fn retry_pending_moves_persists_cleared_missing() {
+        // One movable torrent plus one whose bytes vanished: the endpoint
+        // must report both and persist the cleared pending move, or it
+        // resurrects from the stale DB row on restart.
+        let (dir, state) = test_state().await;
+        let (movable, library, _) = add_stuck_torrent(&state, dir.path(), "mok", true, 7).await;
+        let (gone, _, incomplete) = add_stuck_torrent(&state, dir.path(), "gone", true, 8).await;
+        std::fs::remove_file(incomplete.join("payload.bin")).unwrap();
+
+        let resp = retry_pending_moves(State(state.clone()))
+            .await
+            .expect("handler must succeed");
+        assert_eq!(resp.0["moved"], serde_json::json!([movable]));
+        assert_eq!(resp.0["cleared_missing"], serde_json::json!([gone]));
+        assert!(library.join("payload.bin").is_file());
+
+        let record = state.db.load_torrent_state(&gone).unwrap().unwrap();
+        assert!(
+            record.final_save_path.is_none(),
+            "cleared pending move must be flushed, not resurrected"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_to_final_failed_move_is_422_and_stays_pending() {
+        let (dir, state) = test_state().await;
+        let (hash, _, incomplete) = add_stuck_torrent(&state, dir.path(), "bad42", true, 7).await;
+        // Block the destination: a plain file where a directory is needed.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        {
+            let tasks = state.download_manager.tasks_arc();
+            let mut guard = tasks.write().await;
+            guard.get_mut(&hash).unwrap().final_save_path = Some(blocker.join("subdir"));
+        }
+
+        let (status, _) = move_torrent_to_final(State(state.clone()), Path(hash.clone()))
+            .await
+            .expect_err("handler must fail");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let torrent = state.download_manager.get_torrent(&hash).await.unwrap();
+        assert_eq!(
+            torrent.save_path, incomplete,
+            "failed move stays at the staging dir"
+        );
+        assert_eq!(
+            state.download_manager.pending_move_status(&hash).await,
+            crate::download::MoveReadiness::Ready(blocker.join("subdir")),
+            "failed move stays pending to the same destination"
+        );
+        assert!(incomplete.join("payload.bin").is_file());
+    }
+
+    #[tokio::test]
+    async fn move_to_final_missing_is_422_and_clears() {
+        let (dir, state) = test_state().await;
+        let (hash, _, incomplete) = add_stuck_torrent(&state, dir.path(), "miss42", true, 7).await;
+        std::fs::remove_file(incomplete.join("payload.bin")).unwrap();
+
+        let (status, msg) = move_torrent_to_final(State(state.clone()), Path(hash.clone()))
+            .await
+            .expect_err("handler must fail");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(msg.contains("missing at both"), "unexpected message: {msg}");
+        // Vanished data is not owed: pending clears so nothing retries.
+        assert_eq!(
+            state.download_manager.pending_move_status(&hash).await,
+            crate::download::MoveReadiness::NoPendingMove
+        );
+        let record = state.db.load_torrent_state(&hash).unwrap().unwrap();
+        assert!(record.final_save_path.is_none());
+    }
+
+    #[tokio::test]
+    async fn set_torrent_category_on_stuck_torrent_retargets_pending() {
+        let (dir, state) = test_state().await;
+        let (hash, _, incomplete) = add_stuck_torrent(&state, dir.path(), "catp", true, 7).await;
+
+        set_torrent_category(
+            State(state.clone()),
+            Path(hash.clone()),
+            Json(SetCategoryRequest {
+                category: Some("TV".to_string()),
+            }),
+        )
+        .await
+        .expect("handler must succeed");
+
+        let expected = dir.path().join("downloads").join("TV");
+        let record = state.db.load_torrent_state(&hash).unwrap().unwrap();
+        assert_eq!(
+            record.save_path, incomplete,
+            "staging location must be kept while a move is owed"
+        );
+        assert_eq!(record.final_save_path, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn edit_torrent_on_stuck_torrent_retargets_pending() {
+        let (dir, state) = test_state().await;
+        let (hash, _, incomplete) = add_stuck_torrent(&state, dir.path(), "editp", true, 7).await;
+        let custom = dir.path().join("custom-dir");
+
+        edit_torrent(
+            State(state.clone()),
+            Path(hash.clone()),
+            Json(EditTorrentRequest {
+                category: None,
+                save_path: Some(custom.to_string_lossy().into_owned()),
+                skip_move: false,
+            }),
+        )
+        .await
+        .expect("handler must succeed");
+
+        let record = state.db.load_torrent_state(&hash).unwrap().unwrap();
+        assert_eq!(record.save_path, incomplete);
+        assert_eq!(record.final_save_path, Some(custom));
+    }
+
+    #[tokio::test]
+    async fn set_torrent_category_without_pending_updates_save_path() {
+        // Control: a settled torrent persists the new location directly.
+        let (dir, state) = test_state().await;
+        let tpath = make_torrent(dir.path(), 7);
+        let tf = TorrentParser::parse_file(&tpath).unwrap();
+        let info_hash = tf.metadata.info_hash.clone();
+        let library = dir.path().join("lib-settled");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(library.join("payload.bin"), vec![7u8; 8192]).unwrap();
+        state
+            .download_manager
+            .add_torrent(tf.metadata, library.clone(), "test".into(), None)
+            .await
+            .unwrap();
+
+        set_torrent_category(
+            State(state.clone()),
+            Path(info_hash.clone()),
+            Json(SetCategoryRequest {
+                category: Some("TV".to_string()),
+            }),
+        )
+        .await
+        .expect("handler must succeed");
+
+        let expected = dir.path().join("downloads").join("TV");
+        let record = state.db.load_torrent_state(&info_hash).unwrap().unwrap();
+        assert_eq!(record.save_path, expected);
+        assert!(record.final_save_path.is_none());
+        assert!(expected.join("payload.bin").is_file());
+    }
+
     #[tokio::test]
     async fn set_file_priorities_rejects_bad_priority_and_unknown_hash() {
         let (_dir, state) = test_state().await;
@@ -3004,7 +3357,7 @@ mod tests {
         let req = BulkV2Request {
             torrents: vec![BulkV2TorrentItem {
                 auto_start: Some(false),
-                ..server_item(make_torrent(dir.path()))
+                ..server_item(make_torrent(dir.path(), 7))
             }],
         };
         assert_eq!(
@@ -3212,7 +3565,7 @@ mod tests {
     #[tokio::test]
     async fn bulk_add_v2_rejects_unimplemented_knobs() {
         let (dir, state) = test_state().await;
-        let path = make_torrent(dir.path());
+        let path = make_torrent(dir.path(), 7);
 
         let req = BulkV2Request {
             torrents: vec![

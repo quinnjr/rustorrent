@@ -36,6 +36,7 @@ use super::protocol::{
 };
 use super::tracker::{AnnounceEvent, TrackerClient};
 use super::{DownloadConfig, DownloadEvent, resolve_file_path, info_hash_to_bytes};
+use super::manager::MoveOutcome;
 
 // ─── Constants ──────────────────────────────────────────────────────
 
@@ -277,19 +278,19 @@ impl DownloadEngine {
                                 task.state = DownloadState::Queued;
                                 task.torrent.status = TorrentStatus::Queued;
 
-                                // Persist the enriched metadata to DB. Use the
-                                // FINAL save path, never the (possibly
-                                // incomplete-dir) active one: persisting the
-                                // incomplete dir makes a restart restore it as
-                                // both source and destination, and the finished
-                                // data then never moves into the library.
-                                let persist_path = task
-                                    .final_save_path
-                                    .clone()
-                                    .unwrap_or_else(|| task.torrent.save_path.clone());
-                                let mut ts = crate::config::TorrentState::from_managed(
-                                    &task.torrent, persist_path, false,
-                                );
+                            }
+
+                            // Lock released before the DB write below.
+                            drop(tasks);
+
+                            // Persist the enriched metadata with the actual
+                            // location plus the still-pending move (see
+                            // persistable_state): restore re-arms the move
+                            // from those fields, so a restart resumes from
+                            // staging with its destination intact instead of
+                            // stranding finished data.
+                            if let Some(mut ts) = dm.persistable_state(&hash2).await {
+                                // Freshly enriched: nothing downloaded yet.
                                 ts.progress = Some(0.0);
                                 if let Err(e) = db.save_torrent_state(&ts) {
                                     tracing::warn!(
@@ -300,7 +301,6 @@ impl DownloadEngine {
                             }
 
                             retries.lock().unwrap().remove(&hash2);
-                            drop(tasks);
 
                             // The file list only exists now, so this is the
                             // first moment an on-disk check is meaningful. Run
@@ -785,14 +785,20 @@ impl DownloadEngine {
                 task.torrent.download_speed = 0;
                 task.torrent.upload_speed = 0;
                 task.download_speed = 0;
-                DownloadManager::maybe_move_completed(task);
+                let move_outcome = DownloadManager::maybe_move_completed(task);
                 let entry = Self::create_seed_entry(task);
-                // Free heavy metadata now that downloading is done —
-                // piece_hashes and files aren't needed for the task's
-                // in-memory representation while seeding.
-                task.torrent.metadata.piece_hashes =
-                    std::sync::Arc::new(Vec::new());
-                task.torrent.metadata.files = Vec::new();
+                // Free heavy metadata now that downloading is done. Only the
+                // piece hashes go: the file list stays (see
+                // `strip_seeding_metadata`) so probes and retries keep
+                // resolving the on-disk layout.
+                DownloadManager::strip_seeding_metadata(task);
+                if move_outcome != MoveOutcome::Moved {
+                    tracing::warn!(
+                        "Completion-time move for {} did not settle ({move_outcome:?}); \
+                         pending move will be retried by the startup check, sweep, or poll",
+                        task.torrent.name,
+                    );
+                }
                 entry
             } else {
                 None
