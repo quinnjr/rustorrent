@@ -108,7 +108,9 @@ pub struct DownloadTask {
 /// Process-unique recheck generations: a re-added task restarts at 0,
 /// so the counter must be global — otherwise a stale scan from a prior
 /// incarnation could numerically match the new task and slip through.
-static SCAN_GEN: AtomicU64 = AtomicU64::new(0);
+/// Starts at 1: generation 0 is the fresh-task sentinel and must never
+/// be a live generation.
+static SCAN_GEN: AtomicU64 = AtomicU64::new(1);
 
 impl DownloadTask {
     pub fn new(
