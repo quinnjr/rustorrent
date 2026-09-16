@@ -2405,6 +2405,7 @@ mod tests {
     use super::*;
     use crate::download::DownloadConfig;
     use crate::torrent::{FileInfo, FilePriority, TorrentMetadata, TorrentStatus};
+    use std::sync::Arc;
 
     /// Build a minimal single-file torrent for exercising the manager.
     fn test_metadata(info_hash: &str) -> TorrentMetadata {
@@ -2626,6 +2627,493 @@ mod tests {
         assert_eq!(task.torrent.status, TorrentStatus::FetchingMetadata);
         assert_eq!(task.state, DownloadState::Queued);
         assert_eq!(task.torrent.progress, 0.0);
+    }
+
+    /// A two-file torrent with one file on disk: the recheck scan reports
+    /// `Partial`.
+    fn partial_metadata(info_hash: &str) -> TorrentMetadata {
+        TorrentMetadata {
+            name: "Partial Torrent".to_string(),
+            total_size: 8192,
+            piece_length: 4096,
+            num_pieces: 2,
+            files: vec![
+                FileInfo {
+                    path: PathBuf::from("a.bin"),
+                    size: 4096,
+                    start_piece: 0,
+                    end_piece: 0,
+                    start_offset: 0,
+                    priority: FilePriority::Normal,
+                },
+                FileInfo {
+                    path: PathBuf::from("b.bin"),
+                    size: 4096,
+                    start_piece: 1,
+                    end_piece: 1,
+                    start_offset: 4096,
+                    priority: FilePriority::Normal,
+                },
+            ],
+            is_single_file: false,
+            ..test_metadata(info_hash)
+        }
+    }
+
+    /// Stage a partial download on disk: `a.bin` complete, `b.bin` absent.
+    fn stage_partial_download(dir: &std::path::Path) {
+        let torrent_dir = dir.join("Partial Torrent");
+        std::fs::create_dir_all(&torrent_dir).unwrap();
+        std::fs::write(torrent_dir.join("a.bin"), vec![0xabu8; 4096]).unwrap();
+    }
+
+    /// A many-file torrent: its scan takes milliseconds, wide enough to
+    /// interleave test actions mid-scan deterministically (modulo a loud
+    /// failure if the scan ever outruns setup).
+    fn many_files_metadata(info_hash: &str, n: usize) -> TorrentMetadata {
+        let files = (0..n)
+            .map(|i| FileInfo {
+                path: PathBuf::from(format!("{i:05}.bin")),
+                size: 4096,
+                start_piece: i,
+                end_piece: i,
+                start_offset: (i as u64) * 4096,
+                priority: FilePriority::Normal,
+            })
+            .collect();
+        TorrentMetadata {
+            name: "Many Files".to_string(),
+            total_size: (n as u64) * 4096,
+            piece_length: 4096,
+            num_pieces: n,
+            files,
+            is_single_file: false,
+            ..test_metadata(info_hash)
+        }
+    }
+
+    fn stage_many_files(dir: &std::path::Path, n: usize) {
+        let torrent_dir = dir.join("Many Files");
+        std::fs::create_dir_all(&torrent_dir).unwrap();
+        for i in 0..n {
+            std::fs::write(torrent_dir.join(format!("{i:05}.bin")), vec![0xabu8; 4096])
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn rechecking_an_active_torrent_bounces_it_back_to_downloading() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(
+            partial_metadata("ac71"),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        stage_partial_download(dir.path());
+
+        // Simulate the engine running a live session for it.
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("ac71").unwrap();
+            task.state = DownloadState::Downloading;
+            task.torrent.status = TorrentStatus::Downloading;
+        }
+
+        mgr.recheck("ac71").await.unwrap();
+
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("ac71").unwrap();
+        assert_eq!(task.state, DownloadState::Downloading);
+        assert_eq!(task.torrent.status, TorrentStatus::Downloading);
+        assert_eq!(task.torrent.progress, 0.5);
+        assert_eq!(task.torrent.downloaded, 4096);
+        // The epoch bump is what evicts the stale engine session: without
+        // it the loop would keep the old bitfield and the bounce would be
+        // a state-label no-op.
+        assert_eq!(task.session_epoch, 1);
+    }
+
+    #[tokio::test]
+    async fn rechecking_an_inactive_torrent_stays_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(
+            partial_metadata("ac72"),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        stage_partial_download(dir.path());
+
+        // No live session: nothing to bounce, so the historical
+        // park-in-Queued behaviour must be preserved.
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("ac72").unwrap();
+            task.state = DownloadState::Queued;
+            task.torrent.status = TorrentStatus::Queued;
+        }
+
+        mgr.recheck("ac72").await.unwrap();
+
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("ac72").unwrap();
+        assert_eq!(task.state, DownloadState::Queued);
+        assert_eq!(task.torrent.status, TorrentStatus::Queued);
+        assert_eq!(task.torrent.progress, 0.5);
+        assert_eq!(task.torrent.downloaded, 4096);
+        assert_eq!(task.session_epoch, 0);
+    }
+
+    #[tokio::test]
+    async fn rechecking_a_paused_torrent_preserves_the_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(
+            partial_metadata("ac74"),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        stage_partial_download(dir.path());
+
+        // The user paused mid-scan (or before it): recheck must update
+        // the counters from disk but never resurrect the download.
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("ac74").unwrap();
+            task.state = DownloadState::Paused;
+            task.torrent.status = TorrentStatus::Paused;
+        }
+
+        mgr.recheck("ac74").await.unwrap();
+
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("ac74").unwrap();
+        assert_eq!(task.state, DownloadState::Paused);
+        assert_eq!(task.torrent.status, TorrentStatus::Paused);
+        assert_eq!(task.torrent.progress, 0.5);
+        assert_eq!(task.torrent.downloaded, 4096);
+        assert_eq!(task.session_epoch, 0);
+    }
+
+    #[tokio::test]
+    async fn rechecking_an_active_torrent_with_missing_files_bounces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(
+            partial_metadata("ac75"),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        // No files staged: the save dir is empty (wiped mid-download).
+
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("ac75").unwrap();
+            task.state = DownloadState::Downloading;
+            task.torrent.status = TorrentStatus::Downloading;
+        }
+
+        mgr.recheck("ac75").await.unwrap();
+
+        // Same stranding rule as Partial: an active torrent must not
+        // park in Queued. The fresh session re-verifies, finds nothing,
+        // and refetches from peers.
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("ac75").unwrap();
+        assert_eq!(task.state, DownloadState::Downloading);
+        assert_eq!(task.torrent.status, TorrentStatus::Downloading);
+        assert_eq!(task.torrent.progress, 0.0);
+        assert_eq!(task.torrent.downloaded, 0);
+        assert_eq!(task.session_epoch, 1);
+    }
+
+    #[tokio::test]
+    async fn rechecking_an_inactive_torrent_with_missing_files_stays_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(
+            partial_metadata("ac76"),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("ac76").unwrap();
+            task.state = DownloadState::Queued;
+            task.torrent.status = TorrentStatus::Queued;
+        }
+
+        mgr.recheck("ac76").await.unwrap();
+
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("ac76").unwrap();
+        assert_eq!(task.state, DownloadState::Queued);
+        assert_eq!(task.torrent.status, TorrentStatus::Queued);
+        assert_eq!(task.torrent.progress, 0.0);
+        assert_eq!(task.torrent.downloaded, 0);
+        assert_eq!(task.session_epoch, 0);
+    }
+
+    #[tokio::test]
+    async fn rechecking_a_paused_torrent_with_complete_files_preserves_the_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(
+            partial_metadata("ac77"),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        stage_partial_download(dir.path());
+        std::fs::write(
+            dir.path().join("Partial Torrent").join("b.bin"),
+            vec![0xcdu8; 4096],
+        )
+        .unwrap();
+
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("ac77").unwrap();
+            task.state = DownloadState::Paused;
+            task.torrent.status = TorrentStatus::Paused;
+        }
+
+        mgr.recheck("ac77").await.unwrap();
+
+        // Counters honestly report the complete data; the explicit stop
+        // stands — no Seeding flip (which would resurrect as seeding on
+        // restart), no AlreadyComplete stamp, no session bounce.
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("ac77").unwrap();
+        assert_eq!(task.state, DownloadState::Paused);
+        assert_eq!(task.torrent.status, TorrentStatus::Paused);
+        assert_eq!(task.torrent.progress, 1.0);
+        assert_eq!(task.torrent.downloaded, 8192);
+        assert_eq!(task.session_epoch, 0);
+    }
+
+    #[tokio::test]
+    async fn rechecking_a_paused_torrent_with_stripped_file_list_preserves_the_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        // Bulk-restore shape: piece metadata known, file list stripped.
+        let mut meta = partial_metadata("ac78");
+        meta.files = vec![];
+        mgr.add_torrent(meta, dir.path().to_path_buf(), "test".into(), None)
+            .await
+            .unwrap();
+        std::fs::create_dir_all(dir.path().join("Partial Torrent")).unwrap();
+
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("ac78").unwrap();
+            task.state = DownloadState::Paused;
+            task.torrent.status = TorrentStatus::Paused;
+        }
+
+        mgr.recheck("ac78").await.unwrap();
+
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("ac78").unwrap();
+        assert_eq!(task.state, DownloadState::Paused);
+        assert_eq!(task.torrent.status, TorrentStatus::Paused);
+        assert_eq!(task.torrent.progress, 1.0);
+        assert_eq!(task.session_epoch, 0);
+    }
+
+    #[tokio::test]
+    async fn rechecking_a_finished_active_torrent_still_seeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(
+            partial_metadata("ac73"),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        stage_partial_download(dir.path());
+        std::fs::write(
+            dir.path().join("Partial Torrent").join("b.bin"),
+            vec![0xcdu8; 4096],
+        )
+        .unwrap();
+
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("ac73").unwrap();
+            task.state = DownloadState::Downloading;
+            task.torrent.status = TorrentStatus::Downloading;
+        }
+
+        mgr.recheck("ac73").await.unwrap();
+
+        // Complete needs no session bounce: the orchestration loop stops
+        // sessions for anything not Downloading on its next tick.
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("ac73").unwrap();
+        assert_eq!(task.state, DownloadState::Seeding);
+        assert_eq!(task.torrent.status, TorrentStatus::Seeding);
+        assert_eq!(task.torrent.progress, 1.0);
+        assert_eq!(task.torrent.downloaded, 8192);
+        assert_eq!(task.session_epoch, 0);
+    }
+
+    #[tokio::test]
+    async fn return_to_downloading_matrix() {
+        // Deterministic proxy for mid-scan interleavings (which would need
+        // timing injection): drive the pure apply-branch guard directly on
+        // every cell.
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(
+            partial_metadata("bx01"),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // intervened ∧ back on Downloading (pause→resume inside one scan
+        // window): still bump, so the engine re-verifies.
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("bx01").unwrap();
+            task.state = DownloadState::Downloading;
+            task.torrent.status = TorrentStatus::Downloading;
+            DownloadManager::return_to_downloading(task, true, true);
+        }
+        {
+            let tasks = mgr.tasks.read().await;
+            let task = tasks.get("bx01").unwrap();
+            assert_eq!(task.state, DownloadState::Downloading);
+            assert_eq!(task.session_epoch, 1);
+        }
+
+        // intervened ∧ parked (paused mid-scan): untouched.
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("bx01").unwrap();
+            task.state = DownloadState::Paused;
+            task.torrent.status = TorrentStatus::Paused;
+            DownloadManager::return_to_downloading(task, true, true);
+        }
+        {
+            let tasks = mgr.tasks.read().await;
+            let task = tasks.get("bx01").unwrap();
+            assert_eq!(task.state, DownloadState::Paused);
+            assert_eq!(task.session_epoch, 1);
+        }
+
+        // untouched active → Downloading + bump.
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("bx01").unwrap();
+            task.state = DownloadState::Downloading;
+            task.torrent.status = TorrentStatus::Downloading;
+            DownloadManager::return_to_downloading(task, true, false);
+        }
+        {
+            let tasks = mgr.tasks.read().await;
+            let task = tasks.get("bx01").unwrap();
+            assert_eq!(task.state, DownloadState::Downloading);
+            assert_eq!(task.session_epoch, 2);
+        }
+
+        // untouched inactive → Queued, no bump.
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("bx01").unwrap();
+            task.state = DownloadState::Queued;
+            task.torrent.status = TorrentStatus::Queued;
+            DownloadManager::return_to_downloading(task, false, false);
+        }
+        {
+            let tasks = mgr.tasks.read().await;
+            let task = tasks.get("bx01").unwrap();
+            assert_eq!(task.state, DownloadState::Queued);
+            assert_eq!(task.session_epoch, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn recheck_result_is_dropped_when_generation_moves_mid_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = Arc::new(DownloadManager::new(DownloadConfig::default()));
+        const N: usize = 1500;
+        mgr.add_torrent(
+            many_files_metadata("bx04", N),
+            dir.path().to_path_buf(),
+            "test".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        stage_many_files(dir.path(), N);
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("bx04").unwrap();
+            task.state = DownloadState::Downloading;
+            task.torrent.status = TorrentStatus::Downloading;
+        }
+
+        let handle = tokio::spawn({
+            let mgr = mgr.clone();
+            async move { mgr.recheck("bx04").await }
+        });
+        // Wait for the entry mark. The wide scan window makes observing
+        // Checking before apply near-certain; a finished handle here
+        // means the scan outran setup — fail loudly, never silently pass.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if handle.is_finished() {
+                panic!("scan outran test setup; rerun");
+            }
+            {
+                let tasks = mgr.tasks.read().await;
+                if tasks.get("bx04").is_none_or(|t| t.state == DownloadState::Checking) {
+                    break;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "recheck never started");
+            tokio::task::yield_now().await;
+        }
+        // Simulate exactly what a concurrent recheck entry (or a
+        // remove + re-add) does to the generation, then let the stale
+        // scan land: it must write nothing.
+        {
+            let mut tasks = mgr.tasks.write().await;
+            let task = tasks.get_mut("bx04").unwrap();
+            task.scan_gen = SCAN_GEN.fetch_add(1, Ordering::Relaxed);
+        }
+        handle.await.unwrap().unwrap();
+
+        let tasks = mgr.tasks.read().await;
+        let task = tasks.get("bx04").unwrap();
+        assert_eq!(task.state, DownloadState::Checking);
+        assert_eq!(task.torrent.status, TorrentStatus::Checking);
+        assert_eq!(task.session_epoch, 0);
     }
 
     #[tokio::test]
