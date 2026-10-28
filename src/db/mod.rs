@@ -804,6 +804,20 @@ mod tests {
     }
 
     #[test]
+    fn torrent_state_limits_survive_bulk_roundtrip() {
+        let (_tmp, db) = create_test_db();
+        let mut s = full_state("hh", 1);
+        s.download_limit = 1_000_000;
+        s.upload_limit = 500_000;
+        db.save_torrent_state(&s).unwrap();
+        // load_torrent_states goes through the BulkTorrentState light-record
+        // path — the one used at startup restore.
+        let loaded = db.load_torrent_states().unwrap();
+        let got = loaded.iter().find(|x| x.info_hash == "hh").expect("state present");
+        assert_eq!((got.download_limit, got.upload_limit), (1_000_000, 500_000));
+    }
+
+    #[test]
     fn test_open_creates_database() {
         let temp_dir = TempDir::new().unwrap();
         let db_path = temp_dir.path().join("new.redb");

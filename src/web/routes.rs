@@ -164,6 +164,10 @@ pub struct TorrentInfo {
     /// explains why downloading stopped so the user can act on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    /// Per-torrent download speed limit, bytes/sec (0 = inherit/unlimited).
+    pub download_limit: u64,
+    /// Per-torrent upload speed limit, bytes/sec (0 = inherit/unlimited).
+    pub upload_limit: u64,
 }
 
 impl From<&ManagedTorrent> for TorrentInfo {
@@ -189,6 +193,10 @@ impl From<&ManagedTorrent> for TorrentInfo {
             source: t.source.clone(),
             ratio: t.ratio(),
             error_message: t.error_message.clone(),
+            // Filled from the Bandwidth map by the list/detail handlers;
+            // `From` has no async access, so default to inherit here.
+            download_limit: 0,
+            upload_limit: 0,
         }
     }
 }
@@ -212,10 +220,17 @@ pub struct TorrentDetailInfo {
 
 /// List all torrents
 pub async fn list_torrents(State(state): State<AppState>) -> Json<Vec<TorrentInfo>> {
-    let info = state
+    let mut info = state
         .download_manager
         .map_torrents(|t| TorrentInfo::from(t))
         .await;
+    // Overlay per-torrent speed limits from the live Bandwidth map.
+    let bw = state.download_manager.bandwidth();
+    for ti in &mut info {
+        let (d, u) = bw.torrent_rates(&ti.info_hash).await;
+        ti.download_limit = d;
+        ti.upload_limit = u;
+    }
     Json(info)
 }
 
@@ -252,10 +267,11 @@ pub async fn get_torrent(
                     priority: format!("{:?}", f.priority),
                 })
                 .collect();
-            Ok(Json(TorrentDetailInfo {
-                info: TorrentInfo::from(&torrent),
-                files,
-            }))
+            let mut info = TorrentInfo::from(&torrent);
+            let (d, u) = state.download_manager.bandwidth().torrent_rates(&hash).await;
+            info.download_limit = d;
+            info.upload_limit = u;
+            Ok(Json(TorrentDetailInfo { info, files }))
         }
         None => Err(StatusCode::NOT_FOUND),
     }
@@ -2074,6 +2090,45 @@ pub async fn set_torrent_category(
         "message": format!("Category updated for {}", torrent.name),
         "category": category,
         "save_path": new_save_path.display().to_string()
+    })))
+}
+
+// ── Per-torrent speed limits ─────────────────────────────────────
+
+/// Request body for setting a torrent's speed limits (bytes/sec, 0 = inherit).
+#[derive(Deserialize)]
+pub struct SetLimitsRequest {
+    pub download_limit: u64,
+    pub upload_limit: u64,
+}
+
+/// Set a torrent's per-torrent download/upload speed limits.
+///
+/// Updates the live limiters immediately and persists the values so they
+/// survive a restart.
+pub async fn set_torrent_limits(
+    State(state): State<AppState>,
+    Path(hash): Path<String>,
+    Json(req): Json<SetLimitsRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Verify the torrent exists.
+    state
+        .download_manager
+        .get_torrent(&hash)
+        .await
+        .ok_or((StatusCode::NOT_FOUND, "Torrent not found".to_string()))?;
+
+    // Apply live, then persist from the live state (persistable_state overlays
+    // the limits we just set from the Bandwidth map).
+    state
+        .download_manager
+        .set_torrent_limits(&hash, req.download_limit, req.upload_limit)
+        .await;
+    persist_torrent_state(&state, &hash).await;
+
+    Ok(Json(serde_json::json!({
+        "download_limit": req.download_limit,
+        "upload_limit": req.upload_limit,
     })))
 }
 
