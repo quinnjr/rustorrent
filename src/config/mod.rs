@@ -606,6 +606,13 @@ pub struct TorrentState {
     /// as a success. Old records lack this field and deserialize to `None`.
     #[serde(default)]
     pub final_save_path: Option<PathBuf>,
+    /// Per-torrent download speed limit in bytes/sec. `0` = inherit
+    /// (global limit only). Old records lack this field → `0`.
+    #[serde(default)]
+    pub download_limit: u64,
+    /// Per-torrent upload speed limit in bytes/sec. `0` = inherit.
+    #[serde(default)]
+    pub upload_limit: u64,
 }
 
 impl TorrentState {
@@ -648,6 +655,11 @@ impl TorrentState {
             // Callers that know about a pending incomplete→final move set
             // this after construction (see DownloadManager::persistable_state).
             final_save_path: None,
+            // Per-torrent limits are owned by the Bandwidth map at runtime;
+            // DownloadManager::persistable_state fills these from it so a
+            // re-persist does not clobber a set limit with 0.
+            download_limit: 0,
+            upload_limit: 0,
         }
     }
 }
@@ -956,6 +968,8 @@ mod tests {
                 sequential: false,
                 first_last_first: false,
                 final_save_path: None,
+                download_limit: 0,
+                upload_limit: 0,
             }
         }
 
@@ -982,6 +996,27 @@ mod tests {
         }
 
         #[test]
+        fn test_torrent_state_limits_roundtrip() {
+            let mut s = create_test_state();
+            s.download_limit = 1_000_000;
+            s.upload_limit = 2_000_000;
+            let json = serde_json::to_string(&s).unwrap();
+            let back: TorrentState = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.download_limit, 1_000_000);
+            assert_eq!(back.upload_limit, 2_000_000);
+        }
+
+        #[test]
+        fn test_torrent_state_limits_backward_compat() {
+            // JSON written before the limit fields existed.
+            let json = r#"{"info_hash":"abc","name":"n","save_path":"/d","torrent_file":null,
+              "added_at":0,"completed":false,"downloaded":0,"uploaded":0,"category":null,"tags":[]}"#;
+            let s: TorrentState = serde_json::from_str(json).unwrap();
+            assert_eq!(s.download_limit, 0);
+            assert_eq!(s.upload_limit, 0);
+        }
+
+        #[test]
         fn test_torrent_state_optional_fields() {
             let state = TorrentState {
                 info_hash: "xyz789".to_string(),
@@ -1002,6 +1037,8 @@ mod tests {
                 sequential: false,
                 first_last_first: false,
                 final_save_path: None,
+                download_limit: 0,
+                upload_limit: 0,
             };
 
             let json = serde_json::to_string(&state).unwrap();

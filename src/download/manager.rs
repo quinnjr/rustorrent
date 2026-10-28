@@ -3282,6 +3282,8 @@ mod tests {
             sequential: false,
             first_last_first: false,
             final_save_path: None,
+            download_limit: 0,
+            upload_limit: 0,
         }
     }
 
@@ -3881,6 +3883,8 @@ mod tests {
             name: "Partial Torrent".to_string(),
             save_path: dir.path().to_path_buf(),
             final_save_path: None,
+            download_limit: 0,
+            upload_limit: 0,
             torrent_file: None,
             added_at: 1_700_000_000,
             completed: true,
