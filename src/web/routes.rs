@@ -2570,6 +2570,7 @@ mod tests {
             event_tx.clone(),
             None,
             reqwest::Client::new(),
+            download_manager.bandwidth(),
         ));
         let auth = AuthState::new(None, dir.path().join("jwt.key"));
 

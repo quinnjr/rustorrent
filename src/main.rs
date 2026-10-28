@@ -421,6 +421,7 @@ async fn main() -> anyhow::Result<()> {
         download_manager.event_sender(),
         dht_node.clone(),
         download_manager.http_client(),
+        download_manager.bandwidth(),
     );
     match seeding_engine.start().await {
         Ok(()) => {
