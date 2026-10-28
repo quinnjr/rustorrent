@@ -547,6 +547,17 @@ pub fn db_path() -> PathBuf {
     data_dir().join("rustorrent.redb")
 }
 
+/// Parse a speed limit given in decimal MB/s (1 MB = 1,000,000 bytes) into
+/// bytes/sec. Returns `None` for empty, non-positive, or unparseable input
+/// (all treated as "unlimited / not set" by callers).
+pub fn parse_mb_per_sec(raw: &str) -> Option<u64> {
+    let mb: f64 = raw.trim().parse().ok()?;
+    if mb <= 0.0 || !mb.is_finite() {
+        return None;
+    }
+    Some((mb * 1_000_000.0).round() as u64)
+}
+
 /// Get default download directory
 fn default_download_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
@@ -667,6 +678,21 @@ impl TorrentState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod env_limits {
+        use super::*;
+
+        #[test]
+        fn test_parse_mb_per_sec() {
+            assert_eq!(parse_mb_per_sec("5"), Some(5_000_000));
+            assert_eq!(parse_mb_per_sec("2.5"), Some(2_500_000));
+            assert_eq!(parse_mb_per_sec(" 10 "), Some(10_000_000));
+            assert_eq!(parse_mb_per_sec(""), None);
+            assert_eq!(parse_mb_per_sec("0"), None);
+            assert_eq!(parse_mb_per_sec("-3"), None);
+            assert_eq!(parse_mb_per_sec("abc"), None);
+        }
+    }
 
     mod theme {
         use super::*;
