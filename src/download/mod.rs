@@ -19,6 +19,7 @@ pub use tracker::TrackerClient;
 pub use engine::SeedingEngine;
 pub use dht::DhtNode;
 pub use download_engine::{DownloadEngine, MetadataFetcher};
+pub(crate) use bandwidth::{Bandwidth, ThrottleHandle};
 use serde::{Deserialize, Serialize};
 
 /// Configuration for downloads
