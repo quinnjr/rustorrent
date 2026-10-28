@@ -27,6 +27,10 @@ export interface TorrentInfo {
   ratio: number;
   /** Populated when status === "Error"; explains why the engine stopped. */
   error_message?: string;
+  /** Per-torrent download speed limit, bytes/sec (0 = inherit/unlimited). */
+  download_limit: number;
+  /** Per-torrent upload speed limit, bytes/sec (0 = inherit/unlimited). */
+  upload_limit: number;
 }
 
 export interface TorrentDetailInfo extends TorrentInfo {

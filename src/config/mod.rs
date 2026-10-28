@@ -547,6 +547,42 @@ pub fn db_path() -> PathBuf {
     data_dir().join("rustorrent.redb")
 }
 
+/// Parse a speed limit given in decimal MB/s (1 MB = 1,000,000 bytes) into
+/// bytes/sec. Returns `None` for empty, non-positive, or unparseable input
+/// (all treated as "unlimited / not set" by callers).
+pub fn parse_mb_per_sec(raw: &str) -> Option<u64> {
+    let mb: f64 = raw.trim().parse().ok()?;
+    if mb <= 0.0 || !mb.is_finite() {
+        return None;
+    }
+    Some((mb * 1_000_000.0).round() as u64)
+}
+
+/// Resolve a global speed-limit override (bytes/sec) from an environment
+/// variable's value and the currently stored limit.
+///
+/// - `None` (unset) or empty/whitespace → keep `stored` (an empty value is
+///   not a request to change anything, e.g. `VAR=` in a compose file).
+/// - `"0"` → unlimited (`0`).
+/// - a valid MB/s number → bytes/sec.
+/// - anything else (garbage/negative) → keep `stored` rather than silently
+///   disabling the cap; the caller logs a warning.
+pub fn resolve_env_limit(raw: Option<&str>, stored: u64) -> u64 {
+    match raw {
+        None => stored,
+        Some(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                stored
+            } else if t == "0" {
+                0
+            } else {
+                parse_mb_per_sec(t).unwrap_or(stored)
+            }
+        }
+    }
+}
+
 /// Get default download directory
 fn default_download_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
@@ -606,6 +642,13 @@ pub struct TorrentState {
     /// as a success. Old records lack this field and deserialize to `None`.
     #[serde(default)]
     pub final_save_path: Option<PathBuf>,
+    /// Per-torrent download speed limit in bytes/sec. `0` = inherit
+    /// (global limit only). Old records lack this field → `0`.
+    #[serde(default)]
+    pub download_limit: u64,
+    /// Per-torrent upload speed limit in bytes/sec. `0` = inherit.
+    #[serde(default)]
+    pub upload_limit: u64,
 }
 
 impl TorrentState {
@@ -648,6 +691,11 @@ impl TorrentState {
             // Callers that know about a pending incomplete→final move set
             // this after construction (see DownloadManager::persistable_state).
             final_save_path: None,
+            // Per-torrent limits are owned by the Bandwidth map at runtime;
+            // DownloadManager::persistable_state fills these from it so a
+            // re-persist does not clobber a set limit with 0.
+            download_limit: 0,
+            upload_limit: 0,
         }
     }
 }
@@ -655,6 +703,37 @@ impl TorrentState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod env_limits {
+        use super::*;
+
+        #[test]
+        fn test_parse_mb_per_sec() {
+            assert_eq!(parse_mb_per_sec("5"), Some(5_000_000));
+            assert_eq!(parse_mb_per_sec("2.5"), Some(2_500_000));
+            assert_eq!(parse_mb_per_sec(" 10 "), Some(10_000_000));
+            assert_eq!(parse_mb_per_sec(""), None);
+            assert_eq!(parse_mb_per_sec("0"), None);
+            assert_eq!(parse_mb_per_sec("-3"), None);
+            assert_eq!(parse_mb_per_sec("abc"), None);
+        }
+
+        #[test]
+        fn test_resolve_env_limit() {
+            let stored = 5_000_000;
+            // Unset or empty/whitespace → keep the stored config (not unlimited).
+            assert_eq!(resolve_env_limit(None, stored), stored);
+            assert_eq!(resolve_env_limit(Some(""), stored), stored);
+            assert_eq!(resolve_env_limit(Some("   "), stored), stored);
+            // Explicit 0 → unlimited.
+            assert_eq!(resolve_env_limit(Some("0"), stored), 0);
+            // Valid MB/s → bytes/sec.
+            assert_eq!(resolve_env_limit(Some("3"), stored), 3_000_000);
+            // Garbage → keep the stored config (don't silently disable the cap).
+            assert_eq!(resolve_env_limit(Some("abc"), stored), stored);
+            assert_eq!(resolve_env_limit(Some("-3"), stored), stored);
+        }
+    }
 
     mod theme {
         use super::*;
@@ -956,6 +1035,8 @@ mod tests {
                 sequential: false,
                 first_last_first: false,
                 final_save_path: None,
+                download_limit: 0,
+                upload_limit: 0,
             }
         }
 
@@ -982,6 +1063,27 @@ mod tests {
         }
 
         #[test]
+        fn test_torrent_state_limits_roundtrip() {
+            let mut s = create_test_state();
+            s.download_limit = 1_000_000;
+            s.upload_limit = 2_000_000;
+            let json = serde_json::to_string(&s).unwrap();
+            let back: TorrentState = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.download_limit, 1_000_000);
+            assert_eq!(back.upload_limit, 2_000_000);
+        }
+
+        #[test]
+        fn test_torrent_state_limits_backward_compat() {
+            // JSON written before the limit fields existed.
+            let json = r#"{"info_hash":"abc","name":"n","save_path":"/d","torrent_file":null,
+              "added_at":0,"completed":false,"downloaded":0,"uploaded":0,"category":null,"tags":[]}"#;
+            let s: TorrentState = serde_json::from_str(json).unwrap();
+            assert_eq!(s.download_limit, 0);
+            assert_eq!(s.upload_limit, 0);
+        }
+
+        #[test]
         fn test_torrent_state_optional_fields() {
             let state = TorrentState {
                 info_hash: "xyz789".to_string(),
@@ -1002,6 +1104,8 @@ mod tests {
                 sequential: false,
                 first_last_first: false,
                 final_save_path: None,
+                download_limit: 0,
+                upload_limit: 0,
             };
 
             let json = serde_json::to_string(&state).unwrap();

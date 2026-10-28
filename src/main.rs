@@ -107,6 +107,29 @@ async fn main() -> anyhow::Result<()> {
         app_config.incomplete_path = Some(PathBuf::from(inc));
     }
 
+    // Allow global speed caps to be overridden via environment variables
+    // (decimal MB/s). Absent or empty → keep stored config; "0" → unlimited;
+    // a valid value overrides; garbage → warn and keep stored config.
+    fn env_speed_limit(var: &str, label: &str, stored: u64) -> u64 {
+        let raw = std::env::var(var).ok();
+        let resolved = config::resolve_env_limit(raw.as_deref(), stored);
+        // Warn on a non-empty value that neither parsed nor was an explicit 0.
+        if let Some(ref s) = raw {
+            let t = s.trim();
+            if !t.is_empty() && t != "0" && config::parse_mb_per_sec(t).is_none() {
+                tracing::warn!("Ignoring invalid {}='{}' (expected MB/s)", var, s);
+            }
+        }
+        if resolved != stored {
+            tracing::info!("{} speed limit from {}: {} bytes/sec", label, var, resolved);
+        }
+        resolved
+    }
+    app_config.download.download_limit =
+        env_speed_limit("RUSTORRENT_DOWNLOAD_LIMIT_MB", "Download", app_config.download.download_limit);
+    app_config.download.upload_limit =
+        env_speed_limit("RUSTORRENT_UPLOAD_LIMIT_MB", "Upload", app_config.download.upload_limit);
+
     // Seed webhook URLs from environment variable
     if let Ok(urls_str) = std::env::var("RUSTORRENT_WEBHOOK_URLS") {
         let urls: Vec<String> = urls_str
@@ -392,6 +415,7 @@ async fn main() -> anyhow::Result<()> {
         download_manager.event_sender(),
         dht_node.clone(),
         download_manager.http_client(),
+        download_manager.bandwidth(),
     );
     match seeding_engine.start().await {
         Ok(()) => {

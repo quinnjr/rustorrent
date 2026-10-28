@@ -651,6 +651,7 @@ impl DownloadEngine {
                         self.http_client.clone(),
                         self.dht.clone(),
                         enable_pex,
+                        self.download_manager.bandwidth(),
                     );
                     s.epoch = snap.epoch;
                     s
@@ -1295,6 +1296,9 @@ struct TorrentSession {
     dht: Option<Arc<DhtNode>>,
     /// Config snapshot flags.
     enable_pex: bool,
+    /// Shared bandwidth limiters; the peer loop gates received blocks through
+    /// this torrent's download handle.
+    bandwidth: Arc<super::Bandwidth>,
 }
 
 impl TorrentSession {
@@ -1311,6 +1315,7 @@ impl TorrentSession {
         http_client: reqwest::Client,
         dht: Option<Arc<DhtNode>>,
         enable_pex: bool,
+        bandwidth: Arc<super::Bandwidth>,
     ) -> Self {
         let piece_tracker = PieceTracker::new(&metadata);
         Self {
@@ -1332,6 +1337,7 @@ impl TorrentSession {
             http_client,
             dht,
             enable_pex,
+            bandwidth,
         }
     }
 
@@ -1675,6 +1681,11 @@ impl TorrentSession {
         let pending: Arc<StdMutex<Vec<BlockRequest>>> = Arc::new(StdMutex::new(Vec::new()));
         let mut last_keepalive = tokio::time::Instant::now();
 
+        // Download throttle: resolved once per peer connection (not per block).
+        // Awaiting it on each received block caps this torrent's (and, via the
+        // global limiter, the whole app's) download rate.
+        let dl_throttle = self.bandwidth.download_handle(&self.info_hash).await;
+
         // BEP 10 / PeX / BEP 9 per-peer state
         let mut peer_pex_id: Option<u8> = None;
         let mut peer_ut_metadata_id: Option<u8> = None;
@@ -1842,6 +1853,11 @@ impl TorrentSession {
                     }
                 }
                 Message::Piece { index, begin, data } => {
+                    // Throttle to the configured download rate (per-torrent
+                    // then global). Sustained-average: we wait after receiving
+                    // the block, which slows how fast new blocks are requested.
+                    dl_throttle.consume(data.len() as u64).await;
+
                     let piece_idx = index as usize;
                     let offset = begin;
 
@@ -2812,6 +2828,7 @@ mod tests {
             reqwest::Client::new(),
             None,
             false,
+            crate::download::Bandwidth::new(0, 0),
         );
         assert_eq!(session.epoch, 0, "eviction must not fire before the first bounce");
     }
@@ -2834,6 +2851,7 @@ mod tests {
                 reqwest::Client::new(),
                 None,
                 false,
+                crate::download::Bandwidth::new(0, 0),
             );
             s.epoch = epoch;
             Arc::new(s)

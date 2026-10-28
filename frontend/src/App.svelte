@@ -26,6 +26,7 @@
   let settingsModalOpen = false;
   let editModalOpen = false;
   let rssModalOpen = false;
+  let speedLimitsOpen = false;
   let addPresetCategory = "";
 
   function handleShowModal(e: CustomEvent<string>) {
@@ -35,6 +36,7 @@
     else if (modal === "settingsModal") settingsModalOpen = true;
     else if (modal === "editModal") editModalOpen = true;
     else if (modal === "rssModal") rssModalOpen = true;
+    else if (modal === "speedLimitsModal") speedLimitsOpen = true;
   }
 
   function handleShowAddModal(e: CustomEvent<string>) {
@@ -184,5 +186,11 @@
   {#await import("./components/RssModal.svelte") then M}
     {@const RssModal = M.default}
     <RssModal bind:open={rssModalOpen} on:close={() => (rssModalOpen = false)} />
+  {/await}
+{/if}
+{#if speedLimitsOpen}
+  {#await import("./components/SpeedLimitsModal.svelte") then M}
+    {@const SpeedLimitsModal = M.default}
+    <SpeedLimitsModal bind:open={speedLimitsOpen} on:close={() => (speedLimitsOpen = false)} />
   {/await}
 {/if}

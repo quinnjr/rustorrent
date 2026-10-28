@@ -74,6 +74,8 @@ Svelte 5 + Vite + TailwindCSS 4 in `frontend/`. Built assets are embedded into t
 |----------|---------|
 | `RUSTORRENT_PORT` | Override web server port |
 | `RUSTORRENT_INCOMPLETE_DIR` | Incomplete download directory |
+| `RUSTORRENT_DOWNLOAD_LIMIT_MB` | Global download speed cap in MB/s (0 = unlimited; unset/empty keeps the UI setting) |
+| `RUSTORRENT_UPLOAD_LIMIT_MB` | Global upload speed cap in MB/s (0 = unlimited; unset/empty keeps the UI setting) |
 | `RUSTORRENT_WEBHOOK_URLS` | Comma-separated webhook endpoints |
 | `RUSTORRENT_ADMIN_PASSWORD` | Enable JWT auth (unset = no auth) |
 | `RUSTORRENT_BT_BACKUP` | Path to qBittorrent BT_backup for metadata enrichment |

@@ -120,6 +120,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/torrents/{hash}/edit", put(routes::edit_torrent))
         .route(
+            "/api/torrents/{hash}/limits",
+            post(routes::set_torrent_limits),
+        )
+        .route(
             "/api/torrents/{hash}/files",
             post(routes::set_file_priorities),
         )

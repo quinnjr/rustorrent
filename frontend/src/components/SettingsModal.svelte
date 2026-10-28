@@ -3,6 +3,7 @@
   import { config, categories } from "../lib/stores";
   import { api } from "../lib/api";
   import { fetchCategories, fetchConfig } from "../lib/data";
+  import { bytesPerSecToMbps, mbpsToBytesPerSec } from "../lib/utils";
   import type { AppConfig, CategoryEntry, SmtpConfig, SmtpSecurity } from "../lib/types";
 
   export let open = false;
@@ -225,8 +226,8 @@
     incompletePath = $config.incomplete_path ?? "";
     maxDownloads = $config.download?.max_downloads ?? 100;
     maxPeersPerTorrent = $config.download?.max_peers_per_torrent ?? 50;
-    downloadLimit = $config.download?.download_limit ?? 0;
-    uploadLimit = $config.download?.upload_limit ?? 0;
+    downloadLimit = bytesPerSecToMbps($config.download?.download_limit ?? 0);
+    uploadLimit = bytesPerSecToMbps($config.download?.upload_limit ?? 0);
     autoStart = $config.auto_start ?? true;
     enableDht = $config.download?.enable_dht ?? true;
     enablePex = $config.download?.enable_pex ?? true;
@@ -271,8 +272,8 @@
       updated.download.max_downloads = Number(maxDownloads) || 0;
       updated.download.max_peers_per_torrent =
         Number(maxPeersPerTorrent) || 0;
-      updated.download.download_limit = Number(downloadLimit) || 0;
-      updated.download.upload_limit = Number(uploadLimit) || 0;
+      updated.download.download_limit = mbpsToBytesPerSec(Number(downloadLimit) || 0);
+      updated.download.upload_limit = mbpsToBytesPerSec(Number(uploadLimit) || 0);
       updated.download.enable_dht = enableDht;
       updated.download.enable_pex = enablePex;
       updated.download.seed_ratio_limit = Number(seedRatioLimit) || 0;
@@ -419,20 +420,24 @@
             <div class="grid grid-cols-2 gap-3">
               <div>
                 <label class="block text-xs text-gray-400 mb-1"
-                  >Download Limit (B/s, 0=unlimited)</label
+                  >Download Limit (MB/s, 0=unlimited)</label
                 >
                 <input
                   type="number"
+                  min="0"
+                  step="0.1"
                   bind:value={downloadLimit}
                   class={inputClass}
                 />
               </div>
               <div>
                 <label class="block text-xs text-gray-400 mb-1"
-                  >Upload Limit (B/s, 0=unlimited)</label
+                  >Upload Limit (MB/s, 0=unlimited)</label
                 >
                 <input
                   type="number"
+                  min="0"
+                  step="0.1"
                   bind:value={uploadLimit}
                   class={inputClass}
                 />

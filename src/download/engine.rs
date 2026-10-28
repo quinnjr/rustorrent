@@ -95,6 +95,9 @@ pub struct SeedingEngine {
     _handles: Vec<JoinHandle<()>>,
     /// DHT node (None if disabled).
     dht: Option<Arc<DhtNode>>,
+    /// Shared bandwidth limiters; serve loops gate uploaded blocks through
+    /// each torrent's upload handle.
+    bandwidth: Arc<super::Bandwidth>,
 }
 
 impl SeedingEngine {
@@ -105,6 +108,7 @@ impl SeedingEngine {
         event_tx: broadcast::Sender<DownloadEvent>,
         dht: Option<Arc<DhtNode>>,
         http_client: reqwest::Client,
+        bandwidth: Arc<super::Bandwidth>,
     ) -> Self {
         Self {
             entries: Arc::new(RwLock::new(HashMap::new())),
@@ -116,6 +120,7 @@ impl SeedingEngine {
             http_client,
             _handles: Vec::new(),
             dht,
+            bandwidth,
         }
     }
 
@@ -142,8 +147,9 @@ impl SeedingEngine {
         let entries = self.entries.clone();
         let peer_id = self.peer_id;
         let event_tx = self.event_tx.clone();
+        let bandwidth = self.bandwidth.clone();
         let h1 = tokio::spawn(async move {
-            Self::accept_loop(listener, entries, peer_id, event_tx, dht_port, enable_pex).await;
+            Self::accept_loop(listener, entries, peer_id, event_tx, dht_port, enable_pex, bandwidth).await;
         });
 
         // Spawn tracker announce loop (also connects out to peers).
@@ -153,8 +159,9 @@ impl SeedingEngine {
         let event_tx2 = self.event_tx.clone();
         let connected2 = self.connected_addrs.clone();
         let http_client = self.http_client.clone();
+        let bandwidth2 = self.bandwidth.clone();
         let h2 = tokio::spawn(async move {
-            Self::announce_loop(entries2, peer_id2, listen_port, event_tx2, connected2, dht_port, enable_pex, http_client).await;
+            Self::announce_loop(entries2, peer_id2, listen_port, event_tx2, connected2, dht_port, enable_pex, http_client, bandwidth2).await;
         });
 
         self._handles.push(h1);
@@ -221,6 +228,7 @@ impl SeedingEngine {
         event_tx: broadcast::Sender<DownloadEvent>,
         dht_port: Option<u16>,
         enable_pex: bool,
+        bandwidth: Arc<super::Bandwidth>,
     ) {
         loop {
             match listener.accept().await {
@@ -228,9 +236,10 @@ impl SeedingEngine {
                     tracing::debug!("Incoming connection from {}", addr);
                     let entries = entries.clone();
                     let event_tx = event_tx.clone();
+                    let bandwidth = bandwidth.clone();
                     tokio::spawn(async move {
                         if let Err(e) =
-                            Self::handle_peer(stream, addr, entries, our_peer_id, event_tx, dht_port, enable_pex).await
+                            Self::handle_peer(stream, addr, entries, our_peer_id, event_tx, dht_port, enable_pex, bandwidth).await
                         {
                             tracing::debug!("Peer {} disconnected: {:#}", addr, e);
                         }
@@ -254,6 +263,7 @@ impl SeedingEngine {
         event_tx: broadcast::Sender<DownloadEvent>,
         dht_port: Option<u16>,
         enable_pex: bool,
+        bandwidth: Arc<super::Bandwidth>,
     ) -> Result<()> {
         // Set TCP keepalive / timeouts.
         stream.set_nodelay(true)?;
@@ -320,6 +330,10 @@ impl SeedingEngine {
         let mut blocks_served: u64 = 0;
         let mut last_keepalive = tokio::time::Instant::now();
 
+        // Upload throttle for this torrent (per-torrent then global),
+        // resolved once per connection.
+        let up_throttle = bandwidth.upload_handle(&info_hash_hex).await;
+
         loop {
             let msg = Self::recv_msg(&mut stream).await;
 
@@ -334,6 +348,8 @@ impl SeedingEngine {
                     match Self::read_piece_data(&entry, index, begin, length).await {
                         Ok(data) => {
                             let bytes = data.len() as u64;
+                            // Throttle to the configured upload rate before sending.
+                            up_throttle.consume(bytes).await;
                             Self::send_msg(
                                 &mut stream,
                                 &Message::Piece {
@@ -623,6 +639,7 @@ impl SeedingEngine {
         dht_port: Option<u16>,
         enable_pex: bool,
         http_client: reqwest::Client,
+        bandwidth: Arc<super::Bandwidth>,
     ) {
         // Wait for the listener to be ready and the system to settle
         // after restoring potentially thousands of torrents.
@@ -686,6 +703,7 @@ impl SeedingEngine {
                     let osem = outbound_sem.clone();
                     let entry = entry.clone();
                     let hc = http_client.clone();
+                    let bw_t = bandwidth.clone();
 
                     let handle = tokio::spawn(async move {
                         let _permit = sem.acquire().await;
@@ -735,10 +753,11 @@ impl SeedingEngine {
                                     let etx = event_tx_c.clone();
                                     let cc = connected_c.clone();
                                     let osem_c = osem.clone();
+                                    let bw = bw_t.clone();
                                     tokio::spawn(async move {
                                         let _permit = osem_c.acquire().await;
                                         if let Err(e) = Self::connect_to_peer(
-                                            addr, &entry_c2, peer_id, etx, dht_port, enable_pex,
+                                            addr, &entry_c2, peer_id, etx, dht_port, enable_pex, bw,
                                         ).await {
                                             tracing::debug!(
                                                 "Outbound peer {} for {} failed: {:#}",
@@ -800,6 +819,7 @@ impl SeedingEngine {
         event_tx: broadcast::Sender<DownloadEvent>,
         dht_port: Option<u16>,
         enable_pex: bool,
+        bandwidth: Arc<super::Bandwidth>,
     ) -> Result<()> {
         // Connect with timeout
         let mut stream = tokio::time::timeout(
@@ -873,6 +893,9 @@ impl SeedingEngine {
         let mut blocks_served: u64 = 0;
         let mut last_keepalive = tokio::time::Instant::now();
 
+        // Upload throttle for this torrent (per-torrent then global).
+        let up_throttle = bandwidth.upload_handle(&entry.info_hash).await;
+
         loop {
             let msg = Self::recv_msg(&mut stream).await;
 
@@ -886,6 +909,8 @@ impl SeedingEngine {
                     match Self::read_piece_data(entry, index, begin, length).await {
                         Ok(data) => {
                             let bytes = data.len() as u64;
+                            // Throttle to the configured upload rate before sending.
+                            up_throttle.consume(bytes).await;
                             Self::send_msg(
                                 &mut stream,
                                 &Message::Piece {

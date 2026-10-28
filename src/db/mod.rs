@@ -755,6 +755,12 @@ struct BulkTorrentState {
     /// Pending post-completion destination (see `TorrentState::final_save_path`).
     #[serde(default)]
     pub final_save_path: Option<std::path::PathBuf>,
+    /// Per-torrent download speed limit, bytes/sec (0 = inherit).
+    #[serde(default)]
+    pub download_limit: u64,
+    /// Per-torrent upload speed limit, bytes/sec (0 = inherit).
+    #[serde(default)]
+    pub upload_limit: u64,
 }
 
 impl BulkTorrentState {
@@ -778,6 +784,8 @@ impl BulkTorrentState {
             sequential: self.sequential,
             first_last_first: self.first_last_first,
             final_save_path: self.final_save_path,
+            download_limit: self.download_limit,
+            upload_limit: self.upload_limit,
         }
     }
 }
@@ -793,6 +801,20 @@ mod tests {
         let db_path = temp_dir.path().join("test.redb");
         let db = AppDatabase::open(&db_path).unwrap();
         (temp_dir, db)
+    }
+
+    #[test]
+    fn torrent_state_limits_survive_bulk_roundtrip() {
+        let (_tmp, db) = create_test_db();
+        let mut s = full_state("hh", 1);
+        s.download_limit = 1_000_000;
+        s.upload_limit = 500_000;
+        db.save_torrent_state(&s).unwrap();
+        // load_torrent_states goes through the BulkTorrentState light-record
+        // path — the one used at startup restore.
+        let loaded = db.load_torrent_states().unwrap();
+        let got = loaded.iter().find(|x| x.info_hash == "hh").expect("state present");
+        assert_eq!((got.download_limit, got.upload_limit), (1_000_000, 500_000));
     }
 
     #[test]
@@ -862,6 +884,8 @@ mod tests {
             sequential: false,
             first_last_first: false,
             final_save_path: None,
+            download_limit: 0,
+            upload_limit: 0,
         };
 
         db.save_torrent_state(&state).unwrap();
@@ -901,6 +925,8 @@ mod tests {
             sequential: false,
             first_last_first: false,
             final_save_path: None,
+            download_limit: 0,
+            upload_limit: 0,
         };
 
         db.save_torrent_state(&state).unwrap();
@@ -937,6 +963,8 @@ mod tests {
                 sequential: false,
                 first_last_first: false,
                 final_save_path: None,
+                download_limit: 0,
+                upload_limit: 0,
             };
             db.save_torrent_state(&state).unwrap();
         }
@@ -968,6 +996,8 @@ mod tests {
             sequential: false,
             first_last_first: false,
             final_save_path: None,
+            download_limit: 0,
+            upload_limit: 0,
         };
 
         db.save_torrent_state(&state).unwrap();
@@ -1001,6 +1031,8 @@ mod tests {
                 sequential: false,
                 first_last_first: false,
                 final_save_path: None,
+                download_limit: 0,
+                upload_limit: 0,
             })
             .collect();
 
@@ -1033,6 +1065,8 @@ mod tests {
             sequential: true,
             first_last_first: true,
             final_save_path: None,
+            download_limit: 0,
+            upload_limit: 0,
         };
 
         db.save_torrent_state(&with_opts).unwrap();
@@ -1129,6 +1163,8 @@ mod tests {
             sequential: false,
             first_last_first: false,
             final_save_path: None,
+            download_limit: 0,
+            upload_limit: 0,
         };
         db.save_torrent_state(&initial).unwrap();
 
@@ -1472,6 +1508,8 @@ mod tests {
             sequential: false,
             first_last_first: false,
             final_save_path: None,
+            download_limit: 0,
+            upload_limit: 0,
         };
 
         db.save_torrent_state(&mk("aaaa", Some(with_hashes)))
@@ -1538,6 +1576,8 @@ mod tests {
             sequential: false,
             first_last_first: false,
             final_save_path: None,
+            download_limit: 0,
+            upload_limit: 0,
         }
     }
 

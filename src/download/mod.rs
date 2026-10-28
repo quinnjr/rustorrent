@@ -3,6 +3,8 @@
 mod manager;
 mod tracker;
 mod protocol;
+mod rate_limiter;
+mod bandwidth;
 pub mod dht;
 pub mod engine;
 pub mod download_engine;
@@ -17,6 +19,7 @@ pub use tracker::TrackerClient;
 pub use engine::SeedingEngine;
 pub use dht::DhtNode;
 pub use download_engine::{DownloadEngine, MetadataFetcher};
+pub(crate) use bandwidth::Bandwidth;
 use serde::{Deserialize, Serialize};
 
 /// Configuration for downloads

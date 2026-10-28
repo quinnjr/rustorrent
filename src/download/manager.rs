@@ -246,6 +246,9 @@ pub struct DownloadManager {
     /// When set, new (incomplete) torrents download here and are moved
     /// to their final `save_path` on completion.
     incomplete_path: Arc<RwLock<Option<PathBuf>>>,
+    /// Shared bandwidth limiters (global + per-torrent). The engines hold
+    /// clones of this `Arc` and gate block I/O through it.
+    bandwidth: Arc<super::Bandwidth>,
 }
 
 /// Record a verified-complete data set without stamping a terminal
@@ -274,6 +277,8 @@ impl DownloadManager {
             .build()
             .unwrap_or_default();
 
+        let bandwidth = super::Bandwidth::new(config.download_limit, config.upload_limit);
+
         Self {
             tasks: Arc::new(RwLock::new(HashMap::new())),
             config: Arc::new(RwLock::new(config)),
@@ -282,7 +287,20 @@ impl DownloadManager {
             http_client,
             peer_id,
             incomplete_path: Arc::new(RwLock::new(None)),
+            bandwidth,
         }
+    }
+
+    /// Get a clone of the shared bandwidth limiters.
+    pub(crate) fn bandwidth(&self) -> Arc<super::Bandwidth> {
+        self.bandwidth.clone()
+    }
+
+    /// Set a torrent's per-torrent speed limits (bytes/sec, 0 = inherit).
+    /// Updates the in-memory limiters live; DB persistence is the caller's
+    /// responsibility.
+    pub async fn set_torrent_limits(&self, info_hash: &str, download_limit: u64, upload_limit: u64) {
+        self.bandwidth.set_torrent(info_hash, download_limit, upload_limit).await;
     }
 
     /// Get a clone of the shared HTTP client.
@@ -491,6 +509,12 @@ impl DownloadManager {
                 return Ok(RestoreOutcome::default());
             }
         }
+
+        // Restore the torrent's per-torrent speed limits into the shared
+        // limiters (0/0 = inherit; harmless to set).
+        self.bandwidth
+            .set_torrent(&info_hash, state.download_limit, state.upload_limit)
+            .await;
 
         let is_completed = state.completed
             || state.progress.unwrap_or(0.0) >= 1.0
@@ -943,6 +967,10 @@ impl DownloadManager {
             }
         }
 
+        // Drop the torrent's per-torrent limiters so the map doesn't grow
+        // without bound as torrents come and go.
+        self.bandwidth.remove_torrent(info_hash).await;
+
         Ok(())
     }
 
@@ -1094,6 +1122,8 @@ impl DownloadManager {
 
     /// Update configuration
     pub async fn set_config(&self, config: DownloadConfig) {
+        // Apply the new global speed caps live to the shared limiters.
+        self.bandwidth.set_global(config.download_limit, config.upload_limit);
         let mut cfg = self.config.write().await;
         *cfg = config;
     }
@@ -2227,8 +2257,12 @@ impl DownloadManager {
     /// while its data still sat in the staging directory, with nothing left
     /// to retry the move.
     pub async fn persistable_state(&self, info_hash: &str) -> Option<crate::config::TorrentState> {
-        let tasks = self.tasks.read().await;
-        tasks.get(info_hash).map(Self::persistable_state_for_task)
+        let mut state = {
+            let tasks = self.tasks.read().await;
+            tasks.get(info_hash).map(Self::persistable_state_for_task)
+        }?;
+        self.fill_limits(&mut state).await;
+        Some(state)
     }
 
     /// Build persistable records for several torrents in one pass.
@@ -2236,11 +2270,26 @@ impl DownloadManager {
         &self,
         info_hashes: &[String],
     ) -> Vec<crate::config::TorrentState> {
-        let tasks = self.tasks.read().await;
-        info_hashes
-            .iter()
-            .filter_map(|h| tasks.get(h).map(Self::persistable_state_for_task))
-            .collect()
+        let mut out: Vec<crate::config::TorrentState> = {
+            let tasks = self.tasks.read().await;
+            info_hashes
+                .iter()
+                .filter_map(|h| tasks.get(h).map(Self::persistable_state_for_task))
+                .collect()
+        };
+        for s in &mut out {
+            self.fill_limits(s).await;
+        }
+        out
+    }
+
+    /// Overlay a state's per-torrent speed limits from the live Bandwidth
+    /// map, so re-persisting a torrent never clobbers a set limit with the
+    /// `0` placeholder that [`TorrentState::from_managed`] writes.
+    async fn fill_limits(&self, state: &mut crate::config::TorrentState) {
+        let (down, up) = self.bandwidth.torrent_rates(&state.info_hash).await;
+        state.download_limit = down;
+        state.upload_limit = up;
     }
 
     /// Build a seeding-engine entry for a Seeding torrent. Used to refresh
@@ -2289,11 +2338,17 @@ impl DownloadManager {
     /// graceful shutdown), recording each torrent's actual location plus any
     /// still-pending move (see [`Self::persistable_state`]).
     pub async fn snapshot_all_states(&self) -> Vec<crate::config::TorrentState> {
-        let tasks = self.tasks.read().await;
-        tasks
-            .values()
-            .map(Self::persistable_state_for_task)
-            .collect()
+        let mut out: Vec<crate::config::TorrentState> = {
+            let tasks = self.tasks.read().await;
+            tasks
+                .values()
+                .map(Self::persistable_state_for_task)
+                .collect()
+        };
+        for s in &mut out {
+            self.fill_limits(s).await;
+        }
+        out
     }
 
     /// Retry every still-pending incomplete→final move for torrents that are
@@ -3218,6 +3273,31 @@ mod tests {
     use crate::torrent::{FileInfo, FilePriority, TorrentMetadata, TorrentStatus};
     use std::sync::Arc;
 
+    #[tokio::test]
+    async fn set_torrent_limits_round_trips() {
+        let m = DownloadManager::new(DownloadConfig::default());
+        m.set_torrent_limits("AA", 10, 20).await;
+        assert_eq!(m.bandwidth().torrent_rates("aa").await, (10, 20));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn set_config_propagates_global_download_limit() {
+        let m = DownloadManager::new(DownloadConfig::default()); // unlimited
+        let mut cfg = DownloadConfig::default();
+        cfg.download_limit = 1_000_000; // 1 MB/s
+        m.set_config(cfg).await;
+        let h = m.bandwidth().download_handle("x").await;
+        let start = tokio::time::Instant::now();
+        let blocks = 2_000_000 / (16 * 1024);
+        for _ in 0..blocks {
+            h.consume(16 * 1024).await;
+        }
+        assert!(
+            start.elapsed() >= std::time::Duration::from_secs_f64(0.9),
+            "global download limit not applied after set_config"
+        );
+    }
+
     /// Build a minimal single-file torrent for exercising the manager.
     fn test_metadata(info_hash: &str) -> TorrentMetadata {
         TorrentMetadata {
@@ -3282,6 +3362,8 @@ mod tests {
             sequential: false,
             first_last_first: false,
             final_save_path: None,
+            download_limit: 0,
+            upload_limit: 0,
         }
     }
 
@@ -3881,6 +3963,8 @@ mod tests {
             name: "Partial Torrent".to_string(),
             save_path: dir.path().to_path_buf(),
             final_save_path: None,
+            download_limit: 0,
+            upload_limit: 0,
             torrent_file: None,
             added_at: 1_700_000_000,
             completed: true,
