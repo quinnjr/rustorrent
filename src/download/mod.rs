@@ -3,6 +3,7 @@
 mod manager;
 mod tracker;
 mod protocol;
+mod rate_limiter;
 pub mod dht;
 pub mod engine;
 pub mod download_engine;
