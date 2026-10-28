@@ -54,6 +54,11 @@ impl RateLimiter {
         (rate * BURST_SECS).max(MIN_CAPACITY_BYTES as f64)
     }
 
+    /// Current rate in bytes/sec (0 = unlimited).
+    pub fn rate(&self) -> u64 {
+        self.inner.lock().unwrap().rate as u64
+    }
+
     /// Change the rate live (0 = unlimited). Recomputes capacity and clamps
     /// available tokens to the new capacity.
     pub fn set_rate(&self, rate_bytes_per_sec: u64) {
