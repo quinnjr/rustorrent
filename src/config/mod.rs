@@ -558,6 +558,31 @@ pub fn parse_mb_per_sec(raw: &str) -> Option<u64> {
     Some((mb * 1_000_000.0).round() as u64)
 }
 
+/// Resolve a global speed-limit override (bytes/sec) from an environment
+/// variable's value and the currently stored limit.
+///
+/// - `None` (unset) or empty/whitespace → keep `stored` (an empty value is
+///   not a request to change anything, e.g. `VAR=` in a compose file).
+/// - `"0"` → unlimited (`0`).
+/// - a valid MB/s number → bytes/sec.
+/// - anything else (garbage/negative) → keep `stored` rather than silently
+///   disabling the cap; the caller logs a warning.
+pub fn resolve_env_limit(raw: Option<&str>, stored: u64) -> u64 {
+    match raw {
+        None => stored,
+        Some(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                stored
+            } else if t == "0" {
+                0
+            } else {
+                parse_mb_per_sec(t).unwrap_or(stored)
+            }
+        }
+    }
+}
+
 /// Get default download directory
 fn default_download_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
@@ -691,6 +716,22 @@ mod tests {
             assert_eq!(parse_mb_per_sec("0"), None);
             assert_eq!(parse_mb_per_sec("-3"), None);
             assert_eq!(parse_mb_per_sec("abc"), None);
+        }
+
+        #[test]
+        fn test_resolve_env_limit() {
+            let stored = 5_000_000;
+            // Unset or empty/whitespace → keep the stored config (not unlimited).
+            assert_eq!(resolve_env_limit(None, stored), stored);
+            assert_eq!(resolve_env_limit(Some(""), stored), stored);
+            assert_eq!(resolve_env_limit(Some("   "), stored), stored);
+            // Explicit 0 → unlimited.
+            assert_eq!(resolve_env_limit(Some("0"), stored), 0);
+            // Valid MB/s → bytes/sec.
+            assert_eq!(resolve_env_limit(Some("3"), stored), 3_000_000);
+            // Garbage → keep the stored config (don't silently disable the cap).
+            assert_eq!(resolve_env_limit(Some("abc"), stored), stored);
+            assert_eq!(resolve_env_limit(Some("-3"), stored), stored);
         }
     }
 

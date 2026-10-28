@@ -108,28 +108,22 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Allow global speed caps to be overridden via environment variables
-    // (decimal MB/s). Absent → keep stored config; a valid value overrides;
-    // empty/0 → unlimited; garbage → warn and keep stored config.
+    // (decimal MB/s). Absent or empty → keep stored config; "0" → unlimited;
+    // a valid value overrides; garbage → warn and keep stored config.
     fn env_speed_limit(var: &str, label: &str, stored: u64) -> u64 {
-        match std::env::var(var) {
-            Err(_) => stored,
-            Ok(raw) => match config::parse_mb_per_sec(&raw) {
-                Some(bps) => {
-                    tracing::info!("{} speed limit from {}: {} bytes/sec", label, var, bps);
-                    bps
-                }
-                None => {
-                    let t = raw.trim();
-                    if t.is_empty() || t == "0" {
-                        tracing::info!("{} speed limit from {}: unlimited", label, var);
-                        0
-                    } else {
-                        tracing::warn!("Ignoring invalid {}='{}' (expected MB/s)", var, raw);
-                        stored
-                    }
-                }
-            },
+        let raw = std::env::var(var).ok();
+        let resolved = config::resolve_env_limit(raw.as_deref(), stored);
+        // Warn on a non-empty value that neither parsed nor was an explicit 0.
+        if let Some(ref s) = raw {
+            let t = s.trim();
+            if !t.is_empty() && t != "0" && config::parse_mb_per_sec(t).is_none() {
+                tracing::warn!("Ignoring invalid {}='{}' (expected MB/s)", var, s);
+            }
         }
+        if resolved != stored {
+            tracing::info!("{} speed limit from {}: {} bytes/sec", label, var, resolved);
+        }
+        resolved
     }
     app_config.download.download_limit =
         env_speed_limit("RUSTORRENT_DOWNLOAD_LIMIT_MB", "Download", app_config.download.download_limit);
