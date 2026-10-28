@@ -1,3 +1,15 @@
+/** Convert a bytes/sec rate to decimal MB/s (1 MB = 1,000,000 B). 0 → 0. */
+export function bytesPerSecToMbps(bytesPerSec: number): number {
+  if (!bytesPerSec) return 0;
+  return bytesPerSec / 1_000_000;
+}
+
+/** Convert a decimal MB/s rate to bytes/sec (rounded). 0 → 0. */
+export function mbpsToBytesPerSec(mbps: number): number {
+  if (!mbps || mbps <= 0) return 0;
+  return Math.round(mbps * 1_000_000);
+}
+
 export function formatSize(bytes: number): string {
   if (bytes === 0) return "0 B";
   const units = ["B", "KB", "MB", "GB", "TB"];
