@@ -366,9 +366,16 @@ mod tests {
             db.find_torrent_file("abcdef"),
             Some(bt_backup.join("abcdef.torrent"))
         );
+        // Case-insensitive volumes resolve the uppercase query to the on-disk
+        // file without the lowercase fallback, so assert the contract (the file
+        // is found) rather than the exact spelling of the returned path.
+        let found = db
+            .find_torrent_file("ABCDEF")
+            .expect("case-insensitive lookup finds the file");
+        assert!(found.exists());
         assert_eq!(
-            db.find_torrent_file("ABCDEF"),
-            Some(bt_backup.join("abcdef.torrent"))
+            found.file_name().unwrap().to_string_lossy().to_lowercase(),
+            "abcdef.torrent"
         );
         assert_eq!(db.find_torrent_file("nonexistent"), None);
     }

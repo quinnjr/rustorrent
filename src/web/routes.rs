@@ -1754,11 +1754,17 @@ pub async fn list_categories(State(state): State<AppState>) -> Json<Vec<Category
 /// that creates or assigns a category from a user-supplied string.
 fn validate_category_name(name: &str) -> Result<(), (StatusCode, String)> {
     use std::path::{Component, Path};
+    // `Path::is_absolute` alone is not portable: on Windows a root-relative path
+    // such as `/etc/cron.d` carries no prefix and is therefore *not* absolute,
+    // yet joining it still escapes the parent directory. Reject roots and
+    // prefixes explicitly so the check behaves identically on every platform.
     if name.contains('\\')
-        || Path::new(name)
-            .components()
-            .any(|c| c == Component::ParentDir)
-        || Path::new(name).is_absolute()
+        || Path::new(name).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
     {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -2569,16 +2575,22 @@ mod tests {
 
     #[test]
     fn validate_category_paths_rejects_traversal_and_relative_absolute() {
+        // `default_save_path` must be absolute for the platform under test, so
+        // derive those fixtures from a platform-appropriate root.
+        let abs = if cfg!(windows) { "C:/data" } else { "/data" };
+        let abs_ok = format!("{abs}/movies");
+        let abs_dotted = format!("{abs}/my..movies");
+
         assert!(validate_category_paths(Some("shows/tv"), None).is_ok());
         assert!(validate_category_paths(Some("../etc"), None).is_err());
         assert!(validate_category_paths(Some("a/../b"), None).is_err());
         assert!(validate_category_paths(Some("a\\b"), None).is_err());
         assert!(validate_category_paths(Some("/etc/cron.d"), None).is_err());
         assert!(validate_category_paths(Some("season..2"), None).is_ok());
-        assert!(validate_category_paths(None, Some("/data/movies")).is_ok());
+        assert!(validate_category_paths(None, Some(&abs_ok)).is_ok());
         assert!(validate_category_paths(None, Some("/data/../etc")).is_err());
         assert!(validate_category_paths(None, Some("relative/path")).is_err());
-        assert!(validate_category_paths(None, Some("/data/my..movies")).is_ok());
+        assert!(validate_category_paths(None, Some(&abs_dotted)).is_ok());
         assert!(validate_category_paths(Some(""), Some("")).is_ok());
     }
 
@@ -2819,6 +2831,12 @@ mod tests {
     #[tokio::test]
     async fn update_category_sets_clears_and_reports_not_found() {
         let (_dir, state) = test_state().await;
+        // A save-path override must be absolute for the platform under test.
+        let abs_movies = if cfg!(windows) {
+            "C:/data/movies"
+        } else {
+            "/data/movies"
+        };
         {
             let mut c = state.config.write().await;
             c.add_category(CategoryConfig::with_subpath("Movies", "movies-sub"));
@@ -2830,7 +2848,7 @@ mod tests {
             Path("Movies".to_string()),
             Json(UpdateCategoryRequest {
                 save_subpath: None,
-                default_save_path: Some(Some("/data/movies".to_string())),
+                default_save_path: Some(Some(abs_movies.to_string())),
             }),
         )
         .await
@@ -2838,7 +2856,7 @@ mod tests {
         {
             let c = state.config.read().await;
             let cat = c.categories.iter().find(|x| x.name == "Movies").unwrap();
-            assert_eq!(cat.default_save_path, Some(PathBuf::from("/data/movies")));
+            assert_eq!(cat.default_save_path, Some(PathBuf::from(abs_movies)));
             assert_eq!(
                 cat.save_subpath.as_deref(),
                 Some("movies-sub"),
