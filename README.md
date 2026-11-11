@@ -10,7 +10,7 @@ Rustorrent is designed to run as a background service on a NAS or home server, e
 - **Web UI** -- Svelte 5 SPA with compiled TailwindCSS, dark theme, and live updates over Server-Sent Events
 - **qBittorrent import** -- import torrents, categories, and metadata from an existing qBittorrent installation (fastresume + SQLite)
 - **NAS storage** -- first-class support for SMB/CIFS, NFS, and WebDAV mount points
-- **mDNS completion announcements** -- broadcasts completed torrents to the LAN so other instances can discover them in real time
+- **mDNS discovery** -- advertises the server on the LAN and broadcasts completed torrents so other instances can discover them in real time
 - **RSS feed subscriptions** -- automatically download new torrents from RSS feeds with per-feed filtering
 - **Embedded database** -- all configuration and torrent state stored in redb (no external database required)
 - **BitTorrent protocol** -- tracker announces (HTTP), rarest-first piece selection, pipelined block requests, and the peer wire protocol
@@ -76,6 +76,7 @@ Defaults on first run:
 | Variable | Purpose | Default |
 |---|---|---|
 | `RUSTORRENT_DATA` | Data & database directory | `./data` |
+| `RUSTORRENT_COMPACT_ON_START` | If set, compact the redb database on startup to reclaim space (can be slow on a large DB) | unset |
 | `RUST_LOG` | Tracing filter | `rustorrent=info,tower_http=info` |
 
 ## REST API
@@ -134,13 +135,18 @@ All endpoints are under `/api`. The web UI consumes these same routes.
 | `DELETE` | `/api/nas/:index` | Remove NAS mount |
 | `GET` | `/events` | Server-Sent Events stream for live updates |
 
-## mDNS Completion Announcements
+## mDNS Discovery
 
-When a torrent finishes, Rustorrent registers an mDNS-SD service instance under `_rustorrent._tcp.local.` with TXT records containing the info hash, torrent name, size, and timestamp. Any other Rustorrent instance (or the standalone `rustorrent-mdns` listener) on the same network will discover it automatically.
+Rustorrent announces itself on the local network under `_rustorrent._tcp.local.` two ways:
+
+- **Server advertisement** — at startup, a persistent `server-<instance>` instance carrying the host, web port, and version. Peers (and the standalone `rustorrent-mdns` listener) can find a running server at any time, even if nothing has completed recently.
+- **Completion announcement** — when a torrent finishes, a per-completion instance with TXT records containing the info hash, torrent name, size, and timestamp.
+
+Both share the `_rustorrent._tcp.local.` service type; a `kind` TXT property (`server`) distinguishes the server advertisement, and completion records carry an `ih` (info hash). Any other Rustorrent instance (or the standalone `rustorrent-mdns` listener) on the same network will discover them automatically.
 
 ### Standalone Listener
 
-The `rustorrent-mdns` binary can run independently on any machine to receive these announcements:
+The `rustorrent-mdns` binary can run independently on any machine to receive both server and completion events:
 
 ```bash
 # Interactive output

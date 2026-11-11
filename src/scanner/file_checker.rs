@@ -110,8 +110,12 @@ impl FileChecker {
                     files_present += 1;
                     if status.is_complete() {
                         bytes_present += file_info.size;
-                    } else if let FileStatus::SizeMismatch { actual, .. } = &status {
-                        bytes_present += *actual;
+                    } else if let FileStatus::SizeMismatch { actual, expected } = &status {
+                        // Count at most the expected size — otherwise an
+                        // oversized file could paper over an undersized one and
+                        // push `bytes_present >= bytes_total` to a false
+                        // "complete".
+                        bytes_present += (*actual).min(*expected);
                     }
                 }
             }
@@ -119,8 +123,16 @@ impl FileChecker {
             file_statuses.push((file_path, status));
         }
 
-        let status = if files_total == 0 {
-            // All files skipped or no files — treat as complete.
+        let status = if metadata.files.is_empty() {
+            // Nothing to check: the torrent has no file list yet (a magnet
+            // before its BEP 9 metadata arrives, or a record whose files were
+            // stripped by a bulk restore). Reporting `Complete` here — as this
+            // did — made every fresh magnet look 100% done on disk, which
+            // flipped it straight to Seeding and starved the metadata fetcher.
+            CompletionStatus::Unknown
+        } else if files_total == 0 {
+            // A real file list in which every file is explicitly skipped:
+            // genuinely complete, because there is nothing left to fetch.
             CompletionStatus::Complete
         } else if files_present == 0 {
             CompletionStatus::Missing
@@ -151,22 +163,32 @@ impl FileChecker {
     
     /// Check a single file
     fn check_file(&self, path: &Path, file_info: &FileInfo) -> FileStatus {
-        // Check if file exists
-        if !path.exists() {
-            return FileStatus::Missing;
-        }
-        
-        // Get file metadata
+        // Always resolve through symlinks (`fs::metadata`, not
+        // `symlink_metadata`) to determine whether the torrent's data file is
+        // present and its real size. `self.options.follow_symlinks` controls
+        // whether `WalkDir` descends into symlinked *directories* while
+        // searching for candidate download locations (see `scan_directory`)
+        // — an unrelated concern about traversal loops/escaping the search
+        // root. A data file that is itself a symlink (e.g. the user relocated
+        // the actual data and left a symlink in its place) is a completely
+        // normal, valid setup and must resolve to its target's metadata; using
+        // `symlink_metadata` here made every symlinked data file `is_file()`
+        // false (lstat reports the link itself, a distinct file type), which
+        // was reported as `Error("Not a regular file")`, then treated as
+        // effectively missing and re-downloaded.
         let metadata = match fs::metadata(path) {
             Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileStatus::Missing,
             Err(e) => return FileStatus::Error(e.to_string()),
         };
-        
-        // Check if it's a file
+
+        // Still not a regular file even after following symlinks (e.g. it
+        // resolves to a directory or a broken/dangling link) — genuinely not
+        // usable as the torrent's data.
         if !metadata.is_file() {
-            return FileStatus::Error("Not a file".to_string());
+            return FileStatus::Error("Not a regular file".to_string());
         }
-        
+
         let actual_size = metadata.len();
         let expected_size = file_info.size;
         
@@ -289,7 +311,145 @@ impl BatchScanner {
             progress(i, total, &torrent.name);
             results.push(self.checker.scan(torrent, base_path));
         }
-        
+
         results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    fn single_file_metadata(size: u64) -> TorrentMetadata {
+        TorrentMetadata {
+            info_hash: "abc123".to_string(),
+            name: "test-torrent".to_string(),
+            total_size: size,
+            piece_length: 16384,
+            num_pieces: 1,
+            piece_hashes: Arc::new(vec![[0u8; 20]]),
+            files: vec![FileInfo {
+                path: PathBuf::from("data.bin"),
+                size,
+                start_piece: 0,
+                end_piece: 0,
+                start_offset: 0,
+                priority: FilePriority::Normal,
+            }],
+            is_single_file: true,
+            announce: None,
+            announce_list: vec![],
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            is_private: false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlinked_data_file_is_present_not_error() {
+        // A data file that is itself a symlink to the real file (e.g. the
+        // user relocated storage and left a symlink behind) must resolve
+        // through the link and be reported Present — even with
+        // `follow_symlinks: false` (the default / `quick()` options used in
+        // production), since that flag governs directory-traversal only.
+        // Before the fix, `check_file` used `symlink_metadata` whenever
+        // `follow_symlinks` was false, so `is_file()` was false for the link
+        // itself and every symlinked data file came back
+        // `Error("Not a regular file")` — treated as Missing and
+        // re-downloaded.
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+
+        let real_dir = dir.path().join("real-storage");
+        fs::create_dir_all(&real_dir).unwrap();
+        let content = b"this is the torrent's actual data";
+        let real_file = real_dir.join("actual-data.bin");
+        fs::File::create(&real_file)
+            .unwrap()
+            .write_all(content)
+            .unwrap();
+
+        let base_path = dir.path().join("downloads");
+        fs::create_dir_all(&base_path).unwrap();
+        symlink(&real_file, base_path.join("data.bin")).unwrap();
+
+        let metadata = single_file_metadata(content.len() as u64);
+        let checker = FileChecker::with_default_options();
+        assert!(!checker.options.follow_symlinks, "test assumes the default (non-following) option");
+
+        let result = checker.scan(&metadata, &base_path);
+
+        let (_, status) = &result.file_statuses[0];
+        assert!(
+            matches!(status, FileStatus::Present),
+            "expected Present for a symlinked data file, got {:?}",
+            status
+        );
+        assert!(
+            matches!(
+                result.status,
+                CompletionStatus::PresentUnverified | CompletionStatus::Complete
+            ),
+            "expected the torrent to be considered present, got {:?}",
+            result.status
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_dangling_symlink_is_missing() {
+        // A symlink whose target doesn't exist must still resolve to Missing
+        // (not, say, panic or report Present via stale link metadata).
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let base_path = dir.path().join("downloads");
+        fs::create_dir_all(&base_path).unwrap();
+        symlink(dir.path().join("nonexistent-target"), base_path.join("data.bin")).unwrap();
+
+        let metadata = single_file_metadata(10);
+        let checker = FileChecker::with_default_options();
+        let result = checker.scan(&metadata, &base_path);
+
+        let (_, status) = &result.file_statuses[0];
+        assert!(matches!(status, FileStatus::Missing), "expected Missing, got {:?}", status);
+    }
+
+    #[test]
+    fn test_no_file_list_scans_as_unknown_not_complete() {
+        // A magnet before BEP 9 metadata (and a bulk-restored record whose
+        // files were stripped) has an empty file list. Reporting `Complete`
+        // for that — "nothing to check" read as "everything is here" — is
+        // what made every fresh magnet flip to Seeding at 100% and starve
+        // the metadata fetcher.
+        let dir = TempDir::new().unwrap();
+        let mut metadata = single_file_metadata(100);
+        metadata.files.clear();
+        metadata.num_pieces = 0;
+        metadata.total_size = 0;
+
+        let result = FileChecker::with_default_options().scan(&metadata, dir.path());
+        assert!(matches!(result.status, CompletionStatus::Unknown), "got {:?}", result.status);
+        assert!(!result.should_skip_download(), "an unknown torrent must not skip downloading");
+    }
+
+    #[test]
+    fn test_all_files_skipped_is_still_complete() {
+        // The sibling case must keep its old verdict: a real file list in
+        // which the user skipped everything genuinely has nothing left to
+        // fetch.
+        let dir = TempDir::new().unwrap();
+        let mut metadata = single_file_metadata(100);
+        metadata.files[0].priority = FilePriority::Skip;
+
+        let result = FileChecker::with_default_options().scan(&metadata, dir.path());
+        assert_eq!(result.status, CompletionStatus::Complete);
+        assert!(result.should_skip_download());
     }
 }

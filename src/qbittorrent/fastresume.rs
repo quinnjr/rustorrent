@@ -201,4 +201,52 @@ mod tests {
         let _path = Path::new("abc123def456.fastresume");
         // Can't test without actual file, but structure is there
     }
+
+    #[test]
+    fn parse_bytes_rejects_empty_input() {
+        let path = Path::new("whatever.fastresume");
+        assert!(FastResumeParser::parse_bytes(b"", path).is_err());
+    }
+
+    #[test]
+    fn parse_bytes_rejects_integer_root() {
+        let path = Path::new("whatever.fastresume");
+        assert!(FastResumeParser::parse_bytes(b"i42e", path).is_err());
+    }
+
+    #[test]
+    fn parse_bytes_rejects_list_root() {
+        let path = Path::new("whatever.fastresume");
+        assert!(FastResumeParser::parse_bytes(b"le", path).is_err());
+    }
+
+    #[test]
+    fn parse_bytes_rejects_undecodable_garbage() {
+        let path = Path::new("whatever.fastresume");
+        assert!(FastResumeParser::parse_bytes(b"garbage", path).is_err());
+    }
+
+    #[test]
+    fn parse_propagates_read_error_for_nonexistent_path() {
+        let path = Path::new("/definitely/does/not/exist/12345.fastresume");
+        assert!(FastResumeParser::parse(path).is_err());
+    }
+
+    #[test]
+    fn parse_bytes_hex_stem_becomes_info_hash() {
+        let hex_stem = "a".repeat(40);
+        let filename = format!("{hex_stem}.fastresume");
+        let path = Path::new(&filename);
+        // Minimal valid bencoded empty dict.
+        let result = FastResumeParser::parse_bytes(b"de", path).unwrap();
+        assert_eq!(result.info_hash, hex_stem);
+    }
+
+    #[test]
+    fn parse_bytes_non_hex_stem_leaves_info_hash_empty_and_name_falls_back_to_stem() {
+        let path = Path::new("not-a-hex-name.fastresume");
+        let result = FastResumeParser::parse_bytes(b"de", path).unwrap();
+        assert_eq!(result.info_hash, "");
+        assert_eq!(result.name, "not-a-hex-name");
+    }
 }

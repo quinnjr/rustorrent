@@ -4,34 +4,30 @@
   import CategoryTree from "./components/CategoryTree.svelte";
   import TorrentTable from "./components/TorrentTable.svelte";
   import DetailPanel from "./components/DetailPanel.svelte";
-  import AddTorrentModal from "./components/AddTorrentModal.svelte";
-  import AddTorrentsPopup from "./components/AddTorrentsPopup.svelte";
-  import ImportModal from "./components/ImportModal.svelte";
-  import SettingsModal from "./components/SettingsModal.svelte";
-  import EditTorrentModal from "./components/EditTorrentModal.svelte";
-  import RssModal from "./components/RssModal.svelte";
+  import { addDialogs } from "./lib/addDialogs";
+  // The modals below are code-split: each is dynamically imported only when
+  // first opened (see the `{#await import(...)}` blocks in the template), so
+  // their JS — including the client-side torrent parser pulled in by
+  // AddTorrentModal — stays out of the initial bundle.
   import {
     currentFilter,
     currentCategory,
     searchQuery,
     filterCounts,
     authEnabled,
-    pendingEntries,
   } from "./lib/stores";
   import { fetchTorrents, fetchConfig, fetchCategories } from "./lib/data";
   import { connectEvents } from "./lib/sse";
   import { bulkAction } from "./lib/actions";
-  import type { StatusFilter, TorrentEntry } from "./lib/types";
+  import type { StatusFilter } from "./lib/types";
 
   let addModalOpen = false;
   let importModalOpen = false;
   let settingsModalOpen = false;
   let editModalOpen = false;
   let rssModalOpen = false;
+  let speedLimitsOpen = false;
   let addPresetCategory = "";
-
-  let currentView: "dashboard" | "bulk-add" = "dashboard";
-  let bulkAddEntries: TorrentEntry[] = [];
 
   function handleShowModal(e: CustomEvent<string>) {
     const modal = e.detail;
@@ -40,24 +36,12 @@
     else if (modal === "settingsModal") settingsModalOpen = true;
     else if (modal === "editModal") editModalOpen = true;
     else if (modal === "rssModal") rssModalOpen = true;
+    else if (modal === "speedLimitsModal") speedLimitsOpen = true;
   }
 
   function handleShowAddModal(e: CustomEvent<string>) {
     addPresetCategory = e.detail;
     addModalOpen = true;
-  }
-
-  function handleNavigate(e: CustomEvent<string>) {
-    if (e.detail === "bulk-add") {
-      bulkAddEntries = $pendingEntries;
-      pendingEntries.set([]);
-      currentView = "bulk-add";
-    }
-  }
-
-  function handleBulkAddClose() {
-    currentView = "dashboard";
-    bulkAddEntries = [];
   }
 
   type FilterDef = { key: StatusFilter; label: string; icon: string; color: string; countKey: keyof typeof $filterCounts };
@@ -94,12 +78,7 @@
 <div class="h-full flex flex-col">
   <Header on:showmodal={handleShowModal} />
 
-  {#if currentView === "bulk-add"}
-    <div class="flex-1 overflow-hidden">
-      <AddTorrentsPopup entries={bulkAddEntries} onclose={handleBulkAddClose} />
-    </div>
-  {:else}
-    <div class="flex flex-1 overflow-hidden">
+  <div class="flex flex-1 overflow-hidden">
       <!-- Sidebar -->
       <aside class="w-52 bg-surface-800 border-r border-gray-700/50 flex flex-col shrink-0 overflow-y-auto">
         <div class="p-3">
@@ -169,12 +148,49 @@
 
         <DetailPanel on:showmodal={handleShowModal} />
       </main>
-    </div>
-  {/if}
+  </div>
 </div>
 
-<AddTorrentModal bind:open={addModalOpen} presetCategory={addPresetCategory} on:close={() => { addModalOpen = false; addPresetCategory = ""; }} on:navigate={handleNavigate} />
-<ImportModal bind:open={importModalOpen} on:close={() => (importModalOpen = false)} />
-<SettingsModal bind:open={settingsModalOpen} on:close={() => (settingsModalOpen = false)} />
-<EditTorrentModal bind:open={editModalOpen} on:close={() => (editModalOpen = false)} />
-<RssModal bind:open={rssModalOpen} on:close={() => (rssModalOpen = false)} />
+{#if $addDialogs.length > 0}
+  {#await import("./components/AddDialogHost.svelte") then M}
+    {@const AddDialogHost = M.default}
+    <AddDialogHost />
+  {/await}
+{/if}
+
+{#if addModalOpen}
+  {#await import("./components/AddTorrentModal.svelte") then M}
+    {@const AddTorrentModal = M.default}
+    <AddTorrentModal bind:open={addModalOpen} presetCategory={addPresetCategory} on:close={() => { addModalOpen = false; addPresetCategory = ""; }} />
+  {/await}
+{/if}
+{#if importModalOpen}
+  {#await import("./components/ImportModal.svelte") then M}
+    {@const ImportModal = M.default}
+    <ImportModal bind:open={importModalOpen} on:close={() => (importModalOpen = false)} />
+  {/await}
+{/if}
+{#if settingsModalOpen}
+  {#await import("./components/SettingsModal.svelte") then M}
+    {@const SettingsModal = M.default}
+    <SettingsModal bind:open={settingsModalOpen} on:close={() => (settingsModalOpen = false)} />
+  {/await}
+{/if}
+{#if editModalOpen}
+  {#await import("./components/EditTorrentModal.svelte") then M}
+    {@const EditTorrentModal = M.default}
+    <EditTorrentModal bind:open={editModalOpen} on:close={() => (editModalOpen = false)} />
+  {/await}
+{/if}
+{#if rssModalOpen}
+  {#await import("./components/RssModal.svelte") then M}
+    {@const RssModal = M.default}
+    <RssModal bind:open={rssModalOpen} on:close={() => (rssModalOpen = false)} />
+  {/await}
+{/if}
+{#if speedLimitsOpen}
+  {#await import("./components/SpeedLimitsModal.svelte") then M}
+    {@const SpeedLimitsModal = M.default}
+    <SpeedLimitsModal bind:open={speedLimitsOpen} on:close={() => (speedLimitsOpen = false)} />
+  {/await}
+{/if}

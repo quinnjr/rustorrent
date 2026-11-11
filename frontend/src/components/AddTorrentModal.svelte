@@ -1,13 +1,15 @@
 <script lang="ts">
   import { createEventDispatcher } from "svelte";
-  import { categories, pendingEntries } from "../lib/stores";
+  import { get } from "svelte/store";
+  import { config } from "../lib/stores";
   import { parseTorrentFile, parseMagnetName } from "../lib/bencode";
-  import type { TorrentEntry, ScanPreviewResponse } from "../lib/types";
+  import { pushDialog, submitDialogs } from "../lib/addDialogs";
+  import type { TorrentSource, ScanPreviewResponse } from "../lib/types";
 
   export let open = false;
   export let presetCategory = "";
 
-  const dispatch = createEventDispatcher<{ close: void; navigate: string }>();
+  const dispatch = createEventDispatcher<{ close: void }>();
 
   let processing = false;
   let fileCount = 0;
@@ -29,18 +31,6 @@
   function onFileChange(e: Event) {
     const input = e.target as HTMLInputElement;
     fileCount = input.files?.length ?? 0;
-  }
-
-  function fileToBase64(file: File): Promise<string> {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const dataUrl = reader.result as string;
-        resolve(dataUrl.split(",")[1]);
-      };
-      reader.onerror = reject;
-      reader.readAsDataURL(file);
-    });
   }
 
   async function handleSubmit(e: Event) {
@@ -67,49 +57,39 @@
     processing = true;
     errorText = "";
 
-    const entries: TorrentEntry[] = [];
-    let nextId = 0;
+    const sources: TorrentSource[] = [];
 
     if (hasFiles) {
       for (let i = 0; i < files!.length; i++) {
         const file = files![i];
         try {
           const info = await parseTorrentFile(file);
-          const b64 = await fileToBase64(file);
-          entries.push({
-            id: String(nextId++),
+          sources.push({
+            kind: "file",
             name: info.name,
-            source: "file",
-            category: presetCategory,
-            savePath: "",
-            tags: "",
-            base64: b64,
+            file,
             totalSize: info.totalSize,
             files: info.files,
-            skippedFiles: new Set(),
           });
-        } catch {
-          entries.push({
-            id: String(nextId++),
+        } catch (err) {
+          console.warn(
+            "Failed to parse torrent client-side; sending raw to backend:",
+            file.name,
+            err,
+          );
+          sources.push({
+            kind: "file",
             name: file.name.replace(/\.torrent$/i, ""),
-            source: "file",
-            category: presetCategory,
-            savePath: "",
-            tags: "",
-            base64: await fileToBase64(file),
+            file,
           });
         }
       }
     }
 
     for (const uri of magnetLines) {
-      entries.push({
-        id: String(nextId++),
+      sources.push({
+        kind: "magnet",
         name: parseMagnetName(uri),
-        source: "magnet",
-        category: presetCategory,
-        savePath: "",
-        tags: "",
         magnetUri: uri,
       });
     }
@@ -124,13 +104,9 @@
         if (!res.ok) throw new Error(await res.text());
         const data: ScanPreviewResponse = await res.json();
         for (const t of data.torrents) {
-          entries.push({
-            id: String(nextId++),
+          sources.push({
+            kind: "directory",
             name: t.name,
-            source: "directory",
-            category: presetCategory,
-            savePath: "",
-            tags: "",
             serverPath: t.path,
             totalSize: t.total_size,
           });
@@ -145,14 +121,27 @@
       }
     }
 
-    if (entries.length === 0) {
+    if (sources.length === 0) {
       errorText = "No valid torrents found";
       processing = false;
       return;
     }
 
-    pendingEntries.set(entries);
-    dispatch("navigate", "bulk-add");
+    // Open one stacked dialog per torrent, prefilled with the preset category.
+    const pushedIds: number[] = [];
+    for (const source of sources) {
+      pushedIds.push(pushDialog(source, presetCategory ? { category: presetCategory } : {}));
+    }
+
+    // Quick-add: when the add dialog is disabled globally, submit immediately
+    // with defaults instead of showing the dialogs. Any that fail stay open
+    // so the error is visible. Only submit the dialogs just pushed here —
+    // never dialogs already on the stack from an earlier add that failed and
+    // is still waiting on the user (submitDialogs, not submitAll).
+    if (get(config)?.show_add_dialog === false) {
+      submitDialogs(pushedIds);
+    }
+
     handleClose();
     magnets = "";
     directory = "";
@@ -266,7 +255,8 @@
         </div>
 
         <p class="text-center text-[10px] text-gray-600">
-          Configure category, path, and tags for each torrent on the next screen.
+          Each torrent opens its own dialog to set the save path, category, files,
+          and options — unless quick-add is enabled in Settings.
         </p>
       </form>
     </div>

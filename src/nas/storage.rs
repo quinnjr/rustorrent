@@ -413,12 +413,25 @@ mod tests {
         fn test_ensure_dir_already_exists() {
             let temp_dir = TempDir::new().unwrap();
             let location = StorageLocation::local("Test", temp_dir.path());
-            
+
             // Create twice - should not fail
             location.ensure_dir(Path::new("existing")).unwrap();
             let result = location.ensure_dir(Path::new("existing"));
-            
+
             assert!(result.is_ok());
+        }
+
+        #[test]
+        fn test_ensure_dir_blocked_by_regular_file() {
+            let temp_dir = TempDir::new().unwrap();
+            let location = StorageLocation::local("Test", temp_dir.path());
+
+            // Create a regular file where a directory component is expected.
+            std::fs::write(temp_dir.path().join("blocker"), b"not a directory").unwrap();
+
+            let result = location.ensure_dir(Path::new("blocker/nested"));
+
+            assert!(result.is_err());
         }
         
         #[test]
@@ -466,6 +479,16 @@ mod tests {
             assert!(result.is_err());
         }
         
+        #[test]
+        #[cfg(unix)]
+        fn test_get_disk_space_interior_nul_byte() {
+            use std::os::unix::ffi::OsStrExt;
+            let bad_path = std::ffi::OsStr::from_bytes(b"/tmp/has\0nul");
+            let result = get_disk_space(Path::new(bad_path));
+
+            assert!(result.is_err());
+        }
+
         #[test]
         fn test_disk_space_struct() {
             let space = DiskSpace {

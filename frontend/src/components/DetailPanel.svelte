@@ -198,14 +198,29 @@
               </button>
               <button
                 type="button"
-                class="px-3 py-1.5 rounded text-blue-400 hover:bg-blue-500/20 transition text-xs font-medium"
-                onclick={() => verifyTorrent($selectedHash!)}
+                class="px-3 py-1.5 rounded text-amber-400 hover:bg-amber-500/20 transition text-xs font-medium"
+                onclick={() => dispatch("showmodal", "speedLimitsModal")}
               >
-                Verify & Seed
+                Speed Limits
               </button>
               <button
                 type="button"
-                class="px-3 py-1.5 rounded text-gray-400 hover:bg-gray-500/20 transition text-xs font-medium"
+                class="px-3 py-1.5 rounded text-xs font-medium transition {torrent.status === 'Fetching Metadata'
+                  ? 'text-gray-600 cursor-not-allowed'
+                  : 'text-blue-400 hover:bg-blue-500/20'}"
+                title={torrent.status === "Fetching Metadata" ? "Unavailable until metadata is fetched" : undefined}
+                disabled={torrent.status === "Fetching Metadata"}
+                onclick={() => verifyTorrent($selectedHash!)}
+              >
+                Verify
+              </button>
+              <button
+                type="button"
+                class="px-3 py-1.5 rounded text-xs font-medium transition {torrent.status === 'Fetching Metadata'
+                  ? 'text-gray-600 cursor-not-allowed'
+                  : 'text-gray-400 hover:bg-gray-500/20'}"
+                title={torrent.status === "Fetching Metadata" ? "Unavailable until metadata is fetched" : undefined}
+                disabled={torrent.status === "Fetching Metadata"}
                 onclick={() => torrentAction($selectedHash!, "recheck")}
               >
                 Quick Recheck

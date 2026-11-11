@@ -54,6 +54,14 @@ pub struct FeedConfig {
     /// Optional: also match against the item description.
     #[serde(default)]
     pub search_description: bool,
+
+    /// Skip items that look like batch/season releases (e.g. "Batch",
+    /// "Complete", episode ranges like "01-12") instead of a single
+    /// episode. Default: false — there is no UI toggle for this yet, so
+    /// defaulting to true would silently change behaviour for existing
+    /// feeds that have never heard of this setting.
+    #[serde(default)]
+    pub exclude_batch: bool,
 }
 
 fn default_api_url() -> String {
@@ -131,6 +139,7 @@ poll_interval = 300
 # - category:           Category to assign (created automatically if needed)
 # - enabled:            Optional, defaults to true
 # - search_description: Optional, also match against item description
+# - exclude_batch:       Optional, skip batch/season releases (default: false)
 
 [feeds.linux-isos]
 url = "https://distrowatch.com/news/torrents.xml"
@@ -142,6 +151,12 @@ url = "https://example.com/movies/rss"
 search = "(?i)1080p\\.bluray"
 category = "Movies"
 enabled = false
+
+[feeds.example-anime]
+url = "https://example.com/anime/rss"
+search = "(?i)my-anime-show"
+category = "Anime"
+exclude_batch = true
 "#
     }
 }
@@ -187,9 +202,10 @@ mod tests {
     #[test]
     fn test_parse_sample_config() {
         let config: Config = toml::from_str(Config::sample()).unwrap();
-        assert_eq!(config.feeds.len(), 2);
+        assert_eq!(config.feeds.len(), 3);
         assert!(config.feeds.contains_key("linux-isos"));
         assert!(config.feeds.contains_key("example-movies"));
+        assert!(config.feeds.contains_key("example-anime"));
 
         let linux = &config.feeds["linux-isos"];
         assert_eq!(linux.category, "Linux ISOs");
@@ -197,6 +213,9 @@ mod tests {
 
         let movies = &config.feeds["example-movies"];
         assert!(!movies.enabled);
+
+        let anime = &config.feeds["example-anime"];
+        assert!(anime.exclude_batch);
     }
 
     #[test]
@@ -210,6 +229,7 @@ mod tests {
                     category: "Test".to_string(),
                     enabled: true,
                     search_description: false,
+                    exclude_batch: true,
                 },
             )]),
             ..Config::default()
@@ -228,6 +248,7 @@ mod tests {
                     category: "Test".to_string(),
                     enabled: true,
                     search_description: false,
+                    exclude_batch: true,
                 },
             )]),
             ..Config::default()
@@ -268,5 +289,62 @@ mod tests {
         let feed = &config.feeds["test"];
         assert!(feed.enabled);
         assert!(!feed.search_description);
+        assert!(!feed.exclude_batch);
+    }
+
+    fn feed(url: &str, search: &str, category: &str) -> FeedConfig {
+        FeedConfig {
+            url: url.to_string(),
+            search: search.to_string(),
+            category: category.to_string(),
+            enabled: true,
+            search_description: false,
+            exclude_batch: false,
+        }
+    }
+
+    fn config_with(label: &str, feed: FeedConfig) -> Config {
+        let mut c = Config::default();
+        c.feeds.insert(label.to_string(), feed);
+        c
+    }
+
+    #[test]
+    fn test_validate_empty_search_fails() {
+        let c = config_with("bad", feed("https://example.com/rss", "", "Test"));
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("empty search pattern"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn test_validate_empty_category_fails() {
+        let c = config_with("bad", feed("https://example.com/rss", "test", ""));
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("empty category"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn test_load_missing_file_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope").join("config.toml");
+        let err = Config::load(&missing).unwrap_err();
+        assert!(
+            format!("{:#}", err).contains("Failed to read config file"),
+            "unexpected error: {:#}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_load_malformed_toml_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "not = [valid toml").unwrap();
+        let err = Config::load(&path).unwrap_err();
+        assert!(
+            format!("{:#}", err).contains("Failed to parse config file"),
+            "unexpected error: {:#}",
+            err
+        );
     }
 }

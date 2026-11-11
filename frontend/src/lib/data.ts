@@ -33,6 +33,29 @@ export async function fetchTorrentDetail(hash: string): Promise<TorrentDetailInf
   return api<TorrentDetailInfo>(`/api/torrents/${hash}`);
 }
 
+/**
+ * Create a category, treating 409 (already exists) as success, then refresh
+ * the category list. Throws on a real failure. Uses a raw fetch rather than
+ * `api()` because 409 must not be treated as an error here.
+ */
+export async function createCategory(name: string): Promise<void> {
+  const res = await fetch("/api/categories", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+  // Match api()/sse.ts: an expired session must redirect to /login rather
+  // than surface as a stray "failed to create category" error.
+  if (res.status === 401) {
+    window.location.href = "/login";
+    throw new Error("Session expired");
+  }
+  if (!res.ok && res.status !== 409) {
+    throw new Error((await res.text()) || "Failed to create category");
+  }
+  await fetchCategories();
+}
+
 export async function setFilePriorities(
   hash: string,
   priorities: { index: number; priority: string }[],

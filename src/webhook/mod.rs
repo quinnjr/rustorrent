@@ -54,6 +54,10 @@ pub fn spawn_webhook_listener(
 ) {
     let client = Client::builder()
         .user_agent("rustorrent-webhook")
+        // A hard default timeout so a black-holed endpoint can't leave a
+        // delivery task (and its spawned children) hanging forever even when
+        // the configured per-request timeout is 0 ("use client default").
+        .timeout(Duration::from_secs(30))
         .build()
         .expect("failed to build webhook HTTP client");
 
@@ -81,7 +85,9 @@ pub fn spawn_webhook_listener(
                 continue;
             }
             let urls = cfg.webhook.urls.clone();
-            let max_retries = cfg.webhook.max_retries;
+            // A misconfigured `max_retries = 0` would silently send nothing;
+            // guarantee at least one delivery attempt.
+            let max_retries = cfg.webhook.max_retries.max(1);
             let timeout_secs = cfg.webhook.timeout_secs;
             drop(cfg);
 

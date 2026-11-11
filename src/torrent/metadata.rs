@@ -1,8 +1,8 @@
 //! Torrent metadata structures
 
+use serde::{Deserialize, Deserializer, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use serde::{Deserialize, Deserializer, Serialize};
 
 /// Information about a single file in a torrent
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +33,8 @@ pub enum FilePriority {
     Normal,
     /// High priority
     High,
+    /// Maximum priority
+    Maximum,
 }
 
 /// Complete torrent metadata
@@ -101,14 +103,30 @@ where
 }
 
 impl TorrentMetadata {
+    /// True while the real metadata has not arrived yet.
+    ///
+    /// A magnet link starts life with only an info hash: no piece hashes, no
+    /// file list, no size. Such a torrent cannot be downloaded, verified,
+    /// scanned or seeded — it can only be handed to the BEP 9 metadata
+    /// fetcher, which needs nothing but the info hash. Records restored from
+    /// the database with a stripped/absent metadata blob look the same and
+    /// are recovered the same way.
+    ///
+    /// This is the single definition of "metadata-less"; do not re-spell it
+    /// as `num_pieces == 0 && total_size == 0` or `files.is_empty()` at call
+    /// sites — those variants disagree with each other.
+    pub fn needs_metadata(&self) -> bool {
+        self.num_pieces == 0
+    }
+
     /// Get all tracker URLs flattened
     pub fn all_trackers(&self) -> Vec<String> {
         let mut trackers = Vec::new();
-        
+
         if let Some(ref announce) = self.announce {
             trackers.push(announce.clone());
         }
-        
+
         for tier in &self.announce_list {
             for tracker in tier {
                 if !trackers.contains(tracker) {
@@ -116,18 +134,18 @@ impl TorrentMetadata {
                 }
             }
         }
-        
+
         trackers
     }
-    
-    /// Get the expected path for a file on disk
+
+    /// Get the expected path for a file on disk.
+    ///
+    /// Delegates to [`crate::download::resolve_file_path`] so that the
+    /// attacker-controlled torrent `name` and per-file paths are sanitized
+    /// against directory traversal, identically to the download/scan paths.
     pub fn file_path(&self, file_index: usize, base_path: &Path) -> Option<PathBuf> {
         self.files.get(file_index).map(|f| {
-            if self.is_single_file {
-                base_path.join(&f.path)
-            } else {
-                base_path.join(&self.name).join(&f.path)
-            }
+            crate::download::resolve_file_path(base_path, &self.name, &f.path, self.is_single_file)
         })
     }
 }
@@ -150,7 +168,7 @@ impl TorrentFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    
+
     fn create_test_metadata() -> TorrentMetadata {
         TorrentMetadata {
             info_hash: "abc123def456".to_string(),
@@ -158,7 +176,15 @@ mod tests {
             total_size: 1024 * 1024, // 1 MB
             piece_length: 16384,
             num_pieces: 64,
-            piece_hashes: Arc::new((0..64).map(|i| { let mut h = [0u8; 20]; h[0] = i as u8; h }).collect()),
+            piece_hashes: Arc::new(
+                (0..64)
+                    .map(|i| {
+                        let mut h = [0u8; 20];
+                        h[0] = i as u8;
+                        h
+                    })
+                    .collect(),
+            ),
             files: vec![
                 FileInfo {
                     path: PathBuf::from("file1.txt"),
@@ -181,7 +207,10 @@ mod tests {
             announce: Some("http://tracker.example.com/announce".to_string()),
             announce_list: vec![
                 vec!["http://tracker1.com/announce".to_string()],
-                vec!["http://tracker2.com/announce".to_string(), "http://tracker3.com/announce".to_string()],
+                vec![
+                    "http://tracker2.com/announce".to_string(),
+                    "http://tracker3.com/announce".to_string(),
+                ],
             ],
             comment: Some("Test comment".to_string()),
             created_by: Some("Test Creator".to_string()),
@@ -189,16 +218,16 @@ mod tests {
             is_private: false,
         }
     }
-    
+
     mod file_priority {
         use super::*;
-        
+
         #[test]
         fn test_default_priority() {
             let priority = FilePriority::default();
             assert_eq!(priority, FilePriority::Normal);
         }
-        
+
         #[test]
         fn test_priority_equality() {
             assert_eq!(FilePriority::Skip, FilePriority::Skip);
@@ -207,76 +236,86 @@ mod tests {
             assert_eq!(FilePriority::High, FilePriority::High);
             assert_ne!(FilePriority::Skip, FilePriority::High);
         }
-        
+
         #[test]
         fn test_priority_clone() {
             let priority = FilePriority::High;
-            let cloned = priority.clone();
+            let cloned = priority;
             assert_eq!(priority, cloned);
         }
+
+        #[test]
+        fn test_maximum_priority_serde_roundtrip() {
+            let json = serde_json::to_string(&FilePriority::Maximum).unwrap();
+            assert_eq!(json, "\"Maximum\"");
+            let back: FilePriority = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, FilePriority::Maximum);
+        }
     }
-    
+
     mod torrent_metadata {
         use super::*;
-        
+
         #[test]
         fn test_all_trackers_with_announce() {
             let metadata = create_test_metadata();
             let trackers = metadata.all_trackers();
-            
+
             // Should include main announce URL
             assert!(trackers.contains(&"http://tracker.example.com/announce".to_string()));
         }
-        
+
         #[test]
         fn test_all_trackers_flattened() {
             let metadata = create_test_metadata();
             let trackers = metadata.all_trackers();
-            
+
             // Should flatten all tiers
             assert!(trackers.contains(&"http://tracker1.com/announce".to_string()));
             assert!(trackers.contains(&"http://tracker2.com/announce".to_string()));
             assert!(trackers.contains(&"http://tracker3.com/announce".to_string()));
         }
-        
+
         #[test]
         fn test_all_trackers_no_duplicates() {
             let mut metadata = create_test_metadata();
             // Add duplicate in announce_list
-            metadata.announce_list.push(vec![metadata.announce.clone().unwrap()]);
-            
+            metadata
+                .announce_list
+                .push(vec![metadata.announce.clone().unwrap()]);
+
             let trackers = metadata.all_trackers();
-            let unique_count = trackers.len();
-            
+            let _unique_count = trackers.len();
+
             // Count should not increase for duplicates
             let announce_url = metadata.announce.as_ref().unwrap();
             let occurrences = trackers.iter().filter(|t| *t == announce_url).count();
             assert_eq!(occurrences, 1);
         }
-        
+
         #[test]
         fn test_all_trackers_empty() {
             let mut metadata = create_test_metadata();
             metadata.announce = None;
             metadata.announce_list = vec![];
-            
+
             let trackers = metadata.all_trackers();
             assert!(trackers.is_empty());
         }
-        
+
         #[test]
         fn test_file_path_multi_file() {
             let metadata = create_test_metadata();
             let base_path = PathBuf::from("/downloads");
-            
+
             let path = metadata.file_path(0, &base_path);
             assert!(path.is_some());
-            
+
             // For multi-file torrents, includes torrent name
             let expected = base_path.join(&metadata.name).join("file1.txt");
             assert_eq!(path.unwrap(), expected);
         }
-        
+
         #[test]
         fn test_file_path_single_file() {
             let mut metadata = create_test_metadata();
@@ -289,27 +328,27 @@ mod tests {
                 start_offset: 0,
                 priority: FilePriority::Normal,
             }];
-            
+
             let base_path = PathBuf::from("/downloads");
             let path = metadata.file_path(0, &base_path);
-            
+
             // For single-file, just base + filename
             assert_eq!(path.unwrap(), base_path.join("single.txt"));
         }
-        
+
         #[test]
         fn test_file_path_invalid_index() {
             let metadata = create_test_metadata();
             let base_path = PathBuf::from("/downloads");
-            
+
             let path = metadata.file_path(999, &base_path);
             assert!(path.is_none());
         }
     }
-    
+
     mod file_info {
         use super::*;
-        
+
         #[test]
         fn test_file_info_creation() {
             let info = FileInfo {
@@ -320,14 +359,14 @@ mod tests {
                 start_offset: 512,
                 priority: FilePriority::High,
             };
-            
+
             assert_eq!(info.size, 1024);
             assert_eq!(info.start_piece, 0);
             assert_eq!(info.end_piece, 1);
             assert_eq!(info.start_offset, 512);
             assert_eq!(info.priority, FilePriority::High);
         }
-        
+
         #[test]
         fn test_file_info_clone() {
             let info = FileInfo {
@@ -338,45 +377,45 @@ mod tests {
                 start_offset: 0,
                 priority: FilePriority::Normal,
             };
-            
+
             let cloned = info.clone();
             assert_eq!(info.path, cloned.path);
             assert_eq!(info.size, cloned.size);
             assert_eq!(info.start_piece, cloned.start_piece);
         }
     }
-    
+
     mod torrent_file {
         use super::*;
-        
+
         #[test]
         fn test_torrent_file_creation() {
             let metadata = create_test_metadata();
             let raw_data = vec![1, 2, 3, 4, 5];
-            
+
             let torrent_file = TorrentFile::new(metadata.clone(), raw_data.clone());
-            
+
             assert_eq!(torrent_file.metadata.info_hash, metadata.info_hash);
             assert_eq!(torrent_file.raw_data, raw_data);
         }
     }
-    
+
     mod serialization {
         use super::*;
-        
+
         #[test]
         fn test_metadata_json_roundtrip() {
             let metadata = create_test_metadata();
-            
+
             let json = serde_json::to_string(&metadata).unwrap();
             let deserialized: TorrentMetadata = serde_json::from_str(&json).unwrap();
-            
+
             assert_eq!(metadata.info_hash, deserialized.info_hash);
             assert_eq!(metadata.name, deserialized.name);
             assert_eq!(metadata.total_size, deserialized.total_size);
             assert_eq!(metadata.files.len(), deserialized.files.len());
         }
-        
+
         #[test]
         fn test_file_priority_json_roundtrip() {
             let priorities = vec![
@@ -385,12 +424,55 @@ mod tests {
                 FilePriority::Normal,
                 FilePriority::High,
             ];
-            
+
             for priority in priorities {
                 let json = serde_json::to_string(&priority).unwrap();
                 let deserialized: FilePriority = serde_json::from_str(&json).unwrap();
                 assert_eq!(priority, deserialized);
             }
+        }
+    }
+
+    mod legacy_piece_hashes {
+        use super::*;
+
+        /// Build the metadata JSON with `piece_hashes` replaced by `raw`.
+        fn metadata_json_with_hashes(raw: &str) -> String {
+            let mut value = serde_json::to_value(create_test_metadata()).unwrap();
+            value["piece_hashes"] = serde_json::from_str(raw).unwrap();
+            value.to_string()
+        }
+
+        #[test]
+        fn legacy_hex_string_hashes_are_accepted() {
+            let json = metadata_json_with_hashes(&format!("[\"{}\"]", "00".repeat(20)));
+            let parsed: TorrentMetadata = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed.piece_hashes.len(), 1);
+            assert_eq!(parsed.piece_hashes[0], [0u8; 20]);
+        }
+
+        #[test]
+        fn non_hex_legacy_hash_is_rejected() {
+            let json = metadata_json_with_hashes("[\"zzzz\"]");
+            let err = serde_json::from_str::<TorrentMetadata>(&json).unwrap_err();
+            assert!(
+                err.to_string().to_lowercase().contains("hex")
+                    || err.to_string().to_lowercase().contains("character"),
+                "unexpected error: {}",
+                err
+            );
+        }
+
+        #[test]
+        fn wrong_length_legacy_hash_is_rejected() {
+            // Valid hex but only 2 bytes — not a SHA1 digest.
+            let json = metadata_json_with_hashes("[\"aabb\"]");
+            let err = serde_json::from_str::<TorrentMetadata>(&json).unwrap_err();
+            assert!(
+                err.to_string().contains("20 bytes"),
+                "unexpected error: {}",
+                err
+            );
         }
     }
 }

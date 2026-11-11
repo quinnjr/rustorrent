@@ -27,13 +27,20 @@ use super::dht::DhtNode;
 use super::tracker::{AnnounceEvent, TrackerClient};
 use super::{DownloadConfig, DownloadEvent};
 
+/// Largest block a peer may ask for in a single Request message (16 KiB, the
+/// de-facto BitTorrent maximum). `length` is peer-controlled, so anything
+/// bigger is rejected instead of allocated.
+pub(crate) const MAX_REQUEST_BLOCK_SIZE: usize = 16 * 1024;
+
 /// Information the engine needs about a seeding torrent.
 #[derive(Clone)]
 pub struct SeedEntry {
     pub info_hash: String,
     /// Raw 20-byte info hash for the wire protocol.
     pub info_hash_bytes: [u8; 20],
-    pub metadata: TorrentMetadata,
+    /// `Arc` so serving a block doesn't deep-copy the file list every
+    /// 16 KiB request across all connected leechers.
+    pub metadata: Arc<TorrentMetadata>,
     pub save_path: PathBuf,
     pub trackers: Vec<String>,
     pub total_size: u64,
@@ -88,6 +95,9 @@ pub struct SeedingEngine {
     _handles: Vec<JoinHandle<()>>,
     /// DHT node (None if disabled).
     dht: Option<Arc<DhtNode>>,
+    /// Shared bandwidth limiters; serve loops gate uploaded blocks through
+    /// each torrent's upload handle.
+    bandwidth: Arc<super::Bandwidth>,
 }
 
 impl SeedingEngine {
@@ -98,6 +108,7 @@ impl SeedingEngine {
         event_tx: broadcast::Sender<DownloadEvent>,
         dht: Option<Arc<DhtNode>>,
         http_client: reqwest::Client,
+        bandwidth: Arc<super::Bandwidth>,
     ) -> Self {
         Self {
             entries: Arc::new(RwLock::new(HashMap::new())),
@@ -109,6 +120,7 @@ impl SeedingEngine {
             http_client,
             _handles: Vec::new(),
             dht,
+            bandwidth,
         }
     }
 
@@ -135,8 +147,9 @@ impl SeedingEngine {
         let entries = self.entries.clone();
         let peer_id = self.peer_id;
         let event_tx = self.event_tx.clone();
+        let bandwidth = self.bandwidth.clone();
         let h1 = tokio::spawn(async move {
-            Self::accept_loop(listener, entries, peer_id, event_tx, dht_port, enable_pex).await;
+            Self::accept_loop(listener, entries, peer_id, event_tx, dht_port, enable_pex, bandwidth).await;
         });
 
         // Spawn tracker announce loop (also connects out to peers).
@@ -146,8 +159,9 @@ impl SeedingEngine {
         let event_tx2 = self.event_tx.clone();
         let connected2 = self.connected_addrs.clone();
         let http_client = self.http_client.clone();
+        let bandwidth2 = self.bandwidth.clone();
         let h2 = tokio::spawn(async move {
-            Self::announce_loop(entries2, peer_id2, listen_port, event_tx2, connected2, dht_port, enable_pex, http_client).await;
+            Self::announce_loop(entries2, peer_id2, listen_port, event_tx2, connected2, dht_port, enable_pex, http_client, bandwidth2).await;
         });
 
         self._handles.push(h1);
@@ -214,6 +228,7 @@ impl SeedingEngine {
         event_tx: broadcast::Sender<DownloadEvent>,
         dht_port: Option<u16>,
         enable_pex: bool,
+        bandwidth: Arc<super::Bandwidth>,
     ) {
         loop {
             match listener.accept().await {
@@ -221,9 +236,10 @@ impl SeedingEngine {
                     tracing::debug!("Incoming connection from {}", addr);
                     let entries = entries.clone();
                     let event_tx = event_tx.clone();
+                    let bandwidth = bandwidth.clone();
                     tokio::spawn(async move {
                         if let Err(e) =
-                            Self::handle_peer(stream, addr, entries, our_peer_id, event_tx, dht_port, enable_pex).await
+                            Self::handle_peer(stream, addr, entries, our_peer_id, event_tx, dht_port, enable_pex, bandwidth).await
                         {
                             tracing::debug!("Peer {} disconnected: {:#}", addr, e);
                         }
@@ -247,6 +263,7 @@ impl SeedingEngine {
         event_tx: broadcast::Sender<DownloadEvent>,
         dht_port: Option<u16>,
         enable_pex: bool,
+        bandwidth: Arc<super::Bandwidth>,
     ) -> Result<()> {
         // Set TCP keepalive / timeouts.
         stream.set_nodelay(true)?;
@@ -313,6 +330,10 @@ impl SeedingEngine {
         let mut blocks_served: u64 = 0;
         let mut last_keepalive = tokio::time::Instant::now();
 
+        // Upload throttle for this torrent (per-torrent then global),
+        // resolved once per connection.
+        let up_throttle = bandwidth.upload_handle(&info_hash_hex).await;
+
         loop {
             let msg = Self::recv_msg(&mut stream).await;
 
@@ -327,6 +348,8 @@ impl SeedingEngine {
                     match Self::read_piece_data(&entry, index, begin, length).await {
                         Ok(data) => {
                             let bytes = data.len() as u64;
+                            // Throttle to the configured upload rate before sending.
+                            up_throttle.consume(bytes).await;
                             Self::send_msg(
                                 &mut stream,
                                 &Message::Piece {
@@ -415,16 +438,36 @@ impl SeedingEngine {
         begin: u32,
         length: u32,
     ) -> Result<Vec<u8>> {
-        let meta = &entry.metadata;
         let save_path = entry.save_path.clone();
-        let piece_length = meta.piece_length;
-        let files = meta.files.clone();
-        let name = meta.name.clone();
-        let is_single = meta.is_single_file;
+        let piece_length = entry.metadata.piece_length;
+        let is_single = entry.metadata.is_single_file;
+        // Arc clone (refcount bump) rather than a deep copy of the file list.
+        let metadata = entry.metadata.clone();
 
         // Calculate the absolute byte offset within the torrent.
         let abs_offset = piece_index as u64 * piece_length + begin as u64;
+
+        // `length` comes straight off the wire in a peer's Request message.
+        // Refuse anything above the standard maximum block size rather than
+        // letting a remote peer dictate a multi-gigabyte allocation.
+        if length as usize > MAX_REQUEST_BLOCK_SIZE {
+            anyhow::bail!(
+                "Peer requested oversized block: {} bytes (max {})",
+                length,
+                MAX_REQUEST_BLOCK_SIZE,
+            );
+        }
         let wanted = length as usize;
+
+        // A bulk-restored torrent has an empty file list; without file
+        // entries the loop below would fall through and return zero-filled
+        // data, silently seeding garbage to peers.
+        if metadata.files.is_empty() {
+            anyhow::bail!(
+                "No file list for {} — cannot serve piece data",
+                metadata.name,
+            );
+        }
 
         tokio::task::spawn_blocking(move || {
             let mut result = vec![0u8; wanted];
@@ -432,14 +475,14 @@ impl SeedingEngine {
             let mut buf_pos = 0usize;
             let mut file_offset_cursor = 0u64;
 
-            for file_info in &files {
+            for file_info in metadata.files.iter() {
                 let file_end = file_offset_cursor + file_info.size;
                 if abs_offset + buf_pos as u64 >= file_end {
                     file_offset_cursor = file_end;
                     continue;
                 }
 
-                let file_path = super::resolve_file_path(&save_path, &name, &file_info.path, is_single);
+                let file_path = super::resolve_file_path(&save_path, &metadata.name, &file_info.path, is_single);
 
                 let offset_in_file =
                     (abs_offset + buf_pos as u64).saturating_sub(file_offset_cursor);
@@ -459,6 +502,15 @@ impl SeedingEngine {
                     break;
                 }
                 file_offset_cursor = file_end;
+            }
+
+            if remaining > 0 {
+                anyhow::bail!(
+                    "Requested block extends past the torrent's file data \
+                     ({} of {} bytes unread)",
+                    remaining,
+                    wanted,
+                );
             }
 
             Ok(result)
@@ -587,6 +639,7 @@ impl SeedingEngine {
         dht_port: Option<u16>,
         enable_pex: bool,
         http_client: reqwest::Client,
+        bandwidth: Arc<super::Bandwidth>,
     ) {
         // Wait for the listener to be ready and the system to settle
         // after restoring potentially thousands of torrents.
@@ -650,6 +703,7 @@ impl SeedingEngine {
                     let osem = outbound_sem.clone();
                     let entry = entry.clone();
                     let hc = http_client.clone();
+                    let bw_t = bandwidth.clone();
 
                     let handle = tokio::spawn(async move {
                         let _permit = sem.acquire().await;
@@ -699,10 +753,11 @@ impl SeedingEngine {
                                     let etx = event_tx_c.clone();
                                     let cc = connected_c.clone();
                                     let osem_c = osem.clone();
+                                    let bw = bw_t.clone();
                                     tokio::spawn(async move {
                                         let _permit = osem_c.acquire().await;
                                         if let Err(e) = Self::connect_to_peer(
-                                            addr, &entry_c2, peer_id, etx, dht_port, enable_pex,
+                                            addr, &entry_c2, peer_id, etx, dht_port, enable_pex, bw,
                                         ).await {
                                             tracing::debug!(
                                                 "Outbound peer {} for {} failed: {:#}",
@@ -738,10 +793,18 @@ impl SeedingEngine {
 
             tracing::info!("Announce cycle complete");
 
-            // Prune stale entries from connected_addrs periodically
+            // `connected_addrs` entries are removed when each connection ends
+            // (see `connect_to_peer`), so under normal churn the set tracks
+            // only live connections and stays small. Hitting this cap means
+            // entries are leaking; clear as an OOM backstop but log it, since
+            // wiping the set also drops dedup for currently-live connections.
             let max_tracked = 50_000;
             let mut set = connected_addrs.write().await;
             if set.len() > max_tracked {
+                tracing::warn!(
+                    "connected_addrs exceeded {} entries — clearing (possible connection-tracking leak)",
+                    max_tracked
+                );
                 set.clear();
             }
         }
@@ -756,6 +819,7 @@ impl SeedingEngine {
         event_tx: broadcast::Sender<DownloadEvent>,
         dht_port: Option<u16>,
         enable_pex: bool,
+        bandwidth: Arc<super::Bandwidth>,
     ) -> Result<()> {
         // Connect with timeout
         let mut stream = tokio::time::timeout(
@@ -829,6 +893,9 @@ impl SeedingEngine {
         let mut blocks_served: u64 = 0;
         let mut last_keepalive = tokio::time::Instant::now();
 
+        // Upload throttle for this torrent (per-torrent then global).
+        let up_throttle = bandwidth.upload_handle(&entry.info_hash).await;
+
         loop {
             let msg = Self::recv_msg(&mut stream).await;
 
@@ -842,6 +909,8 @@ impl SeedingEngine {
                     match Self::read_piece_data(entry, index, begin, length).await {
                         Ok(data) => {
                             let bytes = data.len() as u64;
+                            // Throttle to the configured upload rate before sending.
+                            up_throttle.consume(bytes).await;
                             Self::send_msg(
                                 &mut stream,
                                 &Message::Piece {
@@ -920,5 +989,153 @@ impl SeedingEngine {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::torrent::{FileInfo, FilePriority};
+
+    fn seed_entry(files: Vec<FileInfo>, total_size: u64) -> SeedEntry {
+        let metadata = TorrentMetadata {
+            info_hash: "a".repeat(40),
+            name: "Test Torrent".to_string(),
+            total_size,
+            piece_length: 16384,
+            num_pieces: 1,
+            piece_hashes: Arc::new(vec![[0u8; 20]]),
+            files,
+            is_single_file: true,
+            announce: None,
+            announce_list: vec![],
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            is_private: false,
+        };
+        SeedEntry {
+            info_hash: metadata.info_hash.clone(),
+            info_hash_bytes: [0u8; 20],
+            metadata: Arc::new(metadata),
+            save_path: PathBuf::from("/nonexistent"),
+            trackers: vec![],
+            total_size,
+            uploaded: Arc::new(RwLock::new(0)),
+            peer_count: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// A peer-supplied Request length above the 16 KiB maximum must be
+    /// rejected outright rather than driving a huge allocation.
+    #[tokio::test]
+    async fn rejects_oversized_request_length() {
+        let entry = seed_entry(
+            vec![FileInfo {
+                path: PathBuf::from("file.bin"),
+                size: 16384,
+                start_piece: 0,
+                end_piece: 0,
+                start_offset: 0,
+                priority: FilePriority::Normal,
+            }],
+            16384,
+        );
+        let err = SeedingEngine::read_piece_data(&entry, 0, 0, 1 << 30)
+            .await
+            .expect_err("oversized request must be rejected");
+        assert!(
+            err.to_string().contains("oversized"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A block exactly at the maximum size is not rejected by the cap
+    /// (it fails later, on the missing file, not on the length check).
+    #[tokio::test]
+    async fn allows_max_sized_request() {
+        let entry = seed_entry(
+            vec![FileInfo {
+                path: PathBuf::from("file.bin"),
+                size: 16384,
+                start_piece: 0,
+                end_piece: 0,
+                start_offset: 0,
+                priority: FilePriority::Normal,
+            }],
+            16384,
+        );
+        let err = SeedingEngine::read_piece_data(&entry, 0, 0, MAX_REQUEST_BLOCK_SIZE as u32)
+            .await
+            .expect_err("no file on disk");
+        assert!(
+            !err.to_string().contains("oversized"),
+            "max-size request must pass the length cap: {err}"
+        );
+    }
+
+    /// Torrents restored without a file list must not serve zero-filled
+    /// garbage to peers.
+    #[tokio::test]
+    async fn rejects_request_without_file_list() {
+        let entry = seed_entry(Vec::new(), 16384);
+        let err = SeedingEngine::read_piece_data(&entry, 0, 0, 1024)
+            .await
+            .expect_err("empty file list must be an error");
+        assert!(
+            err.to_string().contains("No file list"),
+            "unexpected error: {err}"
+        );
+    }
+    /// A request whose tail runs past the end of the real file data must be
+    /// refused rather than served as partially zero-filled bytes. The other
+    /// tests here use a nonexistent save_path and short-circuit on the file
+    /// open, never reaching this guard.
+    #[tokio::test]
+    async fn rejects_request_past_end_of_file_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let contents: Vec<u8> = (0..100u8).collect();
+        // is_single_file + path "file.bin" resolves to <save_path>/file.bin.
+        std::fs::write(dir.path().join("file.bin"), &contents).unwrap();
+
+        let mut entry = seed_entry(
+            vec![FileInfo {
+                path: PathBuf::from("file.bin"),
+                size: 100,
+                start_piece: 0,
+                end_piece: 0,
+                start_offset: 0,
+                priority: FilePriority::Normal,
+            }],
+            100,
+        );
+        entry.save_path = dir.path().to_path_buf();
+
+        let err = SeedingEngine::read_piece_data(&entry, 0, 50, 100)
+            .await
+            .expect_err("50..150 runs 50 bytes past the 100-byte file");
+        assert!(
+            err.to_string().contains("past the torrent's file data"),
+            "unexpected error: {err}"
+        );
+
+        // Not vacuous: a request fully inside the file returns the real bytes.
+        let data = SeedingEngine::read_piece_data(&entry, 0, 25, 50)
+            .await
+            .expect("an in-range request must succeed");
+        assert_eq!(data, contents[25..75].to_vec());
+    }
+
+    /// An inverted (therefore empty) port range must fail immediately with a
+    /// clear error rather than binding anything.
+    #[tokio::test]
+    async fn bind_listener_rejects_an_empty_port_range() {
+        let err = SeedingEngine::bind_listener(1, 0)
+            .await
+            .expect_err("1..=0 contains no ports");
+        assert!(
+            err.to_string().contains("No port available"),
+            "unexpected error: {err}"
+        );
     }
 }

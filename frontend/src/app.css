@@ -1,5 +1,9 @@
 @import "tailwindcss";
-@import "@fortawesome/fontawesome-free/css/all.min.css";
+/* Only the solid style is used (all icons are `fa-solid`); importing the base
+   + solid CSS instead of `all.min.css` drops the unused brands/regular
+   webfonts (~130 KB) and the bulk of the 2786-rule icon stylesheet. */
+@import "@fortawesome/fontawesome-free/css/fontawesome.min.css";
+@import "@fortawesome/fontawesome-free/css/solid.min.css";
 
 @theme {
   --color-surface-900: #0f1117;

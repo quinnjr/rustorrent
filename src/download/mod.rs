@@ -1,20 +1,25 @@
 //! Download manager and BitTorrent protocol implementation
 
 mod manager;
-mod peer;
 mod tracker;
 mod protocol;
+mod rate_limiter;
+mod bandwidth;
 pub mod dht;
 pub mod engine;
 pub mod download_engine;
 
-pub use manager::{DownloadManager, AddTorrentResult};
+pub use manager::{DownloadManager, AddTorrentResult, ReconcileReport, ReconcileStatus};
+pub(crate) use manager::{MoveOutcome, MoveReadiness};
+pub(crate) use manager::requeue_for_metadata_fetch;
+#[allow(unused_imports)]
+pub use manager::RestoreOutcome;
 pub(crate) use manager::normalize_info_hash;
-pub use peer::Peer;
 pub use tracker::TrackerClient;
-pub use engine::{SeedingEngine, SeedEntry};
+pub use engine::SeedingEngine;
 pub use dht::DhtNode;
-pub use download_engine::DownloadEngine;
+pub use download_engine::{DownloadEngine, MetadataFetcher};
+pub(crate) use bandwidth::Bandwidth;
 use serde::{Deserialize, Serialize};
 
 /// Configuration for downloads
@@ -80,8 +85,18 @@ pub struct DownloadStats {
     pub total_seeds: usize,
 }
 
-/// Build the on-disk path for a torrent file entry, sanitizing path
-/// components to prevent absolute paths from bypassing the save directory.
+/// Keep only `Normal` path components, dropping `..`, `.`, root, and prefix
+/// components. This prevents an untrusted torrent from escaping the save
+/// directory via `../` or absolute-path segments.
+pub fn sanitize_relative_path(path: &std::path::Path) -> std::path::PathBuf {
+    path.components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .collect()
+}
+
+/// Build the on-disk path for a torrent file entry, sanitizing every
+/// untrusted component (both the torrent `name` and the per-file path) so
+/// that no absolute or `../` segment can escape the save directory.
 ///
 /// For multi-file torrents whose file path sanitizes to empty (e.g.
 /// degenerate entries with only non-Normal components), fall back to
@@ -92,14 +107,20 @@ pub fn resolve_file_path(
     file_path: &std::path::Path,
     is_single: bool,
 ) -> std::path::PathBuf {
-    let safe: std::path::PathBuf = file_path
-        .components()
-        .filter(|c| matches!(c, std::path::Component::Normal(_)))
-        .collect();
-    if is_single || safe.as_os_str().is_empty() {
-        save_path.join(if safe.as_os_str().is_empty() { std::path::Path::new(name) } else { &safe })
+    let safe = sanitize_relative_path(file_path);
+    // The torrent `name` is attacker-controlled and must never be joined raw:
+    // an absolute name would discard `save_path` entirely, and `../` segments
+    // would climb out of it. Sanitize it to a single relative component set.
+    let safe_name = sanitize_relative_path(std::path::Path::new(name));
+    let name_part: &std::path::Path = if safe_name.as_os_str().is_empty() {
+        std::path::Path::new("_")
     } else {
-        save_path.join(name).join(&safe)
+        &safe_name
+    };
+    if is_single || safe.as_os_str().is_empty() {
+        save_path.join(if safe.as_os_str().is_empty() { name_part } else { &safe })
+    } else {
+        save_path.join(name_part).join(&safe)
     }
 }
 
@@ -142,4 +163,101 @@ pub enum DownloadEvent {
     TrackerResponse { info_hash: String, peers: usize },
     /// Seeding stopped because share ratio limit was reached
     SeedRatioMet { info_hash: String, ratio: f64 },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_file_path;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn multi_file_name_cannot_escape_save_dir() {
+        let save = Path::new("/downloads");
+        // A hostile torrent name with traversal segments must stay under save.
+        let p = resolve_file_path(save, "../../etc", Path::new("passwd"), false);
+        assert!(p.starts_with("/downloads"), "escaped save dir: {}", p.display());
+        assert_eq!(p, PathBuf::from("/downloads/etc/passwd"));
+    }
+
+    #[test]
+    fn absolute_name_cannot_replace_save_dir() {
+        let save = Path::new("/downloads");
+        // An absolute name would otherwise discard `save` entirely via join().
+        let p = resolve_file_path(save, "/etc", Path::new("file.txt"), false);
+        assert!(p.starts_with("/downloads"), "escaped save dir: {}", p.display());
+    }
+
+    #[test]
+    fn file_path_traversal_is_stripped() {
+        let save = Path::new("/downloads");
+        let p = resolve_file_path(save, "Show", Path::new("../../../etc/passwd"), false);
+        assert!(p.starts_with("/downloads/Show"), "escaped: {}", p.display());
+        assert_eq!(p, PathBuf::from("/downloads/Show/etc/passwd"));
+    }
+
+    #[test]
+    fn empty_sanitized_name_falls_back() {
+        let save = Path::new("/downloads");
+        // A name that sanitizes to nothing must not produce `/downloads`.
+        let p = resolve_file_path(save, "..", Path::new("data.bin"), false);
+        assert_eq!(p, PathBuf::from("/downloads/_/data.bin"));
+    }
+
+    #[test]
+    fn single_file_absolute_name_cannot_escape() {
+        let save = Path::new("/downloads");
+        // The single-file branch (is_single=true) joins the name directly —
+        // an absolute or traversal name must still stay under save_path.
+        let p = resolve_file_path(save, "/etc/passwd", Path::new(""), true);
+        assert!(p.starts_with("/downloads"), "escaped: {}", p.display());
+        assert_eq!(p, PathBuf::from("/downloads/etc/passwd"));
+
+        let p2 = resolve_file_path(save, "../../etc/passwd", Path::new(""), true);
+        assert!(p2.starts_with("/downloads"), "escaped: {}", p2.display());
+    }
+
+    #[test]
+    fn interior_traversal_components_stripped_in_order() {
+        // Interleaved Normal + ParentDir: only the Normal parts survive, in order.
+        let p = resolve_file_path(Path::new("/downloads"), "Show", Path::new("foo/../../bar"), false);
+        assert_eq!(p, PathBuf::from("/downloads/Show/foo/bar"));
+    }
+
+    #[test]
+    fn unicode_name_preserved_and_traversal_stripped() {
+        let p = resolve_file_path(Path::new("/downloads"), "日本語/../x", Path::new("f.bin"), false);
+        assert!(p.starts_with("/downloads"), "escaped: {}", p.display());
+        // Multibyte components survive as-is; the `..` is dropped.
+        assert_eq!(p, PathBuf::from("/downloads/日本語/x/f.bin"));
+    }
+
+    #[test]
+    fn info_hash_to_bytes_rejects_malformed_hashes() {
+        use super::info_hash_to_bytes;
+
+        // Non-hex characters in an otherwise 40-char string.
+        assert!(info_hash_to_bytes(&"z".repeat(40)).is_none());
+        // Empty input.
+        assert!(info_hash_to_bytes("").is_none());
+        // Wrong lengths on either side of 40 (odd lengths and 19/21 bytes).
+        assert!(info_hash_to_bytes(&"a".repeat(38)).is_none());
+        assert!(info_hash_to_bytes(&"a".repeat(42)).is_none());
+        // A 32-char base32 info hash is not hex and must not decode.
+        assert!(info_hash_to_bytes("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567").is_none());
+    }
+
+    #[test]
+    fn info_hash_to_bytes_accepts_valid_hex() {
+        use super::info_hash_to_bytes;
+
+        let bytes = info_hash_to_bytes("1234567890abcdef1234567890abcdef12345678")
+            .expect("valid 40-char hex hash decodes");
+        assert_eq!(bytes.len(), 20);
+        assert_eq!(&bytes[..4], &[0x12, 0x34, 0x56, 0x78]);
+        // Uppercase is normalized and decodes identically.
+        assert_eq!(
+            info_hash_to_bytes("1234567890ABCDEF1234567890ABCDEF12345678"),
+            Some(bytes)
+        );
+    }
 }

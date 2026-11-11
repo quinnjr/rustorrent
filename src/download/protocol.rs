@@ -579,7 +579,13 @@ fn find_bencode_dict_end(data: &[u8]) -> Option<usize> {
                 if i < data.len() && data[i] == b':' {
                     let len_str = std::str::from_utf8(&data[start..i]).ok()?;
                     let len: usize = len_str.parse().ok()?;
-                    i += 1 + len; // skip ':' + string content
+                    // Guard against a crafted length overflowing the index (or
+                    // pointing past the buffer), which would otherwise wrap in
+                    // release builds and spin this scan forever.
+                    i = i.checked_add(1)?.checked_add(len)?;
+                    if i > data.len() {
+                        return None;
+                    }
                 } else {
                     return None;
                 }
@@ -1092,7 +1098,7 @@ mod tests {
             let payload = build_extension_handshake(Some(6881), false);
             let hs = parse_extension_handshake(&payload).unwrap();
 
-            assert!(hs.m.get("ut_pex").is_none());
+            assert!(!hs.m.contains_key("ut_pex"));
             assert_eq!(hs.p, Some(6881));
         }
     }
@@ -1135,6 +1141,181 @@ mod tests {
             let (added, dropped) = parse_pex_message(&payload).unwrap();
             assert!(added.is_empty());
             assert!(dropped.is_empty());
+        }
+    }
+
+    mod message_length_guards {
+        use super::*;
+
+        #[test]
+        fn piece_payload_shorter_than_header_is_rejected() {
+            // Piece needs index (4) + begin (4); 7 payload bytes is short.
+            assert!(Message::deserialize(&[7, 0, 0, 0, 5, 0, 0]).is_err());
+        }
+
+        #[test]
+        fn piece_with_exactly_the_header_and_no_data_is_ok() {
+            let msg = Message::deserialize(&[7, 0, 0, 0, 5, 0, 0, 0, 0]).unwrap();
+            match msg {
+                Message::Piece { index, begin, data } => {
+                    assert_eq!(index, 5);
+                    assert_eq!(begin, 0);
+                    assert!(data.is_empty());
+                }
+                other => panic!("expected Piece, got {:?}", other),
+            }
+        }
+
+        #[test]
+        fn extended_with_empty_payload_is_rejected() {
+            // An Extended message must carry at least the extension ID byte.
+            assert!(Message::deserialize(&[20]).is_err());
+        }
+
+        #[test]
+        fn truncated_cancel_port_suggest_reject_and_allowed_fast_are_rejected() {
+            assert!(Message::deserialize(&[8, 0, 0, 0, 1]).is_err(), "Cancel");
+            assert!(Message::deserialize(&[9, 0]).is_err(), "Port");
+            assert!(Message::deserialize(&[13, 0]).is_err(), "SuggestPiece");
+            assert!(Message::deserialize(&[16, 0, 0]).is_err(), "RejectRequest");
+            assert!(Message::deserialize(&[17, 0, 0, 0]).is_err(), "AllowedFast");
+        }
+
+        #[test]
+        fn handshake_length_boundary_is_exact() {
+            let full = Handshake::new([7u8; 20], [8u8; 20]).serialize();
+            assert_eq!(full.len(), 68);
+            // One byte short must fail; the exact length must succeed.
+            assert!(Handshake::deserialize(&full[..67]).is_err(), "67 bytes rejected");
+            assert!(Handshake::deserialize(&full).is_ok(), "68 bytes accepted");
+        }
+    }
+
+    mod metadata_messages {
+        use super::*;
+
+        #[test]
+        fn metadata_request_roundtrip() {
+            let payload = build_metadata_request(3);
+            let (msg_type, piece, total_size, trailing) =
+                parse_metadata_message(&payload).unwrap();
+            assert_eq!(msg_type, METADATA_REQUEST);
+            assert_eq!(piece, 3);
+            assert_eq!(total_size, None);
+            assert!(trailing.is_empty(), "requests carry no trailing data");
+        }
+
+        #[test]
+        fn non_dict_metadata_payload_is_rejected() {
+            assert!(parse_metadata_message(b"li0ee").is_err());
+        }
+
+        #[test]
+        fn metadata_dict_missing_msg_type_is_rejected() {
+            let err = parse_metadata_message(b"d5:piecei0ee").unwrap_err();
+            assert!(
+                format!("{:#}", err).contains("msg_type"),
+                "unexpected error: {:#}",
+                err
+            );
+        }
+
+        #[test]
+        fn metadata_dict_missing_piece_is_rejected() {
+            let err = parse_metadata_message(b"d8:msg_typei0ee").unwrap_err();
+            assert!(
+                format!("{:#}", err).contains("piece"),
+                "unexpected error: {:#}",
+                err
+            );
+        }
+
+        #[test]
+        fn metadata_data_message_returns_trailing_bytes() {
+            let mut payload = b"d8:msg_typei1e5:piecei0e10:total_sizei4ee".to_vec();
+            payload.extend_from_slice(b"INFO");
+            let (msg_type, piece, total_size, trailing) =
+                parse_metadata_message(&payload).unwrap();
+            assert_eq!(msg_type, METADATA_DATA);
+            assert_eq!(piece, 0);
+            assert_eq!(total_size, Some(4));
+            assert_eq!(trailing, b"INFO");
+        }
+
+        #[test]
+        fn oversized_string_length_terminates_the_dict_scan() {
+            // A crafted length that overflows `usize` (or simply runs past the
+            // buffer) must make the scan bail out immediately rather than
+            // wrapping and spinning forever.
+            let overflow = format!("d{}:x", u64::MAX);
+            assert_eq!(find_bencode_dict_end(overflow.as_bytes()), None);
+
+            let past_end = b"d99999999:x";
+            assert_eq!(find_bencode_dict_end(past_end), None);
+
+            // Sanity: a well-formed dict still reports its true end, and the
+            // trailing bytes after it are what a BEP 9 data message carries.
+            let ok = b"d1:ai0eeTRAILING";
+            assert_eq!(find_bencode_dict_end(ok), Some(8));
+
+            // A non-dict payload yields None (parse_metadata_message then
+            // falls back to an empty trailing slice rather than panicking).
+            assert_eq!(find_bencode_dict_end(b"i0e"), None);
+        }
+    }
+
+    mod extension_handshake_negative {
+        use super::*;
+
+        #[test]
+        fn non_dict_extension_handshakes_are_rejected() {
+            assert!(parse_extension_handshake(b"i42e").is_err(), "integer");
+            assert!(parse_extension_handshake(b"5:hello").is_err(), "byte string");
+            assert!(parse_extension_handshake(b"d").is_err(), "truncated dict");
+        }
+
+        #[test]
+        fn metadata_size_roundtrips_at_realistic_sizes() {
+            for size in [1usize, 10 * 1024 * 1024] {
+                let payload =
+                    build_extension_handshake_with_metadata_size(None, true, Some(size));
+                let hs = parse_extension_handshake(&payload).unwrap();
+                assert_eq!(hs.metadata_size, Some(size), "size {}", size);
+            }
+
+            // Zero is a legitimate (if useless) value and must survive as
+            // Some(0), not collapse into None.
+            let zero = build_extension_handshake_with_metadata_size(None, true, Some(0));
+            assert_eq!(parse_extension_handshake(&zero).unwrap().metadata_size, Some(0));
+
+            // Omitting it entirely leaves the field absent.
+            let none = build_extension_handshake_with_metadata_size(None, true, None);
+            assert_eq!(parse_extension_handshake(&none).unwrap().metadata_size, None);
+        }
+    }
+
+    mod pex_negative {
+        use super::*;
+
+        #[test]
+        fn non_dict_pex_payloads_are_rejected() {
+            assert!(parse_pex_message(b"le").is_err(), "list");
+            assert!(parse_pex_message(b"i0e").is_err(), "integer");
+        }
+
+        #[test]
+        fn compact_peers_skips_zero_ports_and_partial_chunks() {
+            let mut data = Vec::new();
+            // Port 0 is not a connectable peer and must be dropped.
+            data.extend_from_slice(&[192, 168, 1, 1, 0, 0]);
+            // A real peer.
+            data.extend_from_slice(&[10, 0, 0, 1, 0x1A, 0xE1]); // port 6881
+            // A trailing partial chunk (4 of 6 bytes) must be ignored.
+            data.extend_from_slice(&[1, 2, 3, 4]);
+
+            let peers = decode_compact_peers(&data);
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0], "10.0.0.1:6881".parse::<SocketAddr>().unwrap());
         }
     }
 }

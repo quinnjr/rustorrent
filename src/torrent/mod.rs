@@ -1,20 +1,19 @@
 //! Core torrent management module
 //! Handles parsing, metadata extraction, and torrent file operations
 
-pub mod parser;
 mod metadata;
+pub mod parser;
 pub mod piece;
 
+pub use metadata::{FileInfo, FilePriority, TorrentMetadata};
 pub use parser::TorrentParser;
-pub use metadata::{TorrentMetadata, FileInfo, FilePriority};
 
-use std::path::PathBuf;
-use serde::{Deserialize, Serialize};
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// Status of a torrent in the system
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TorrentStatus {
     /// Queued for download
     #[default]
@@ -36,7 +35,6 @@ pub enum TorrentStatus {
     /// Fetching metadata from peers (magnet link)
     FetchingMetadata,
 }
-
 
 impl std::fmt::Display for TorrentStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -97,6 +95,10 @@ pub struct ManagedTorrent {
     pub category: Option<String>,
     /// Tags
     pub tags: Vec<String>,
+    /// Download pieces in order (sequential download).
+    pub sequential: bool,
+    /// Prioritize the first and last pieces (for streaming/previews).
+    pub first_last_first: bool,
 }
 
 impl ManagedTorrent {
@@ -127,6 +129,8 @@ impl ManagedTorrent {
             trackers: Vec::new(),
             category: None,
             tags: Vec::new(),
+            sequential: false,
+            first_last_first: false,
         }
     }
 
@@ -170,7 +174,9 @@ impl ManagedTorrent {
             return None;
         }
         let remaining = self.remaining();
-        Some(std::time::Duration::from_secs(remaining / self.download_speed))
+        Some(std::time::Duration::from_secs(
+            remaining / self.download_speed,
+        ))
     }
 
     /// Set error state with message
@@ -204,5 +210,66 @@ impl ManagedTorrent {
         self.progress = 1.0;
         self.downloaded = self.metadata.total_size;
         self.completed_at = Some(Utc::now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn test_torrent(total_size: u64) -> ManagedTorrent {
+        let metadata = TorrentMetadata {
+            info_hash: "1234567890abcdef1234567890abcdef12345678".to_string(),
+            name: "Test".to_string(),
+            total_size,
+            piece_length: 16384,
+            num_pieces: 0,
+            piece_hashes: Arc::new(Vec::new()),
+            files: Vec::new(),
+            is_single_file: true,
+            announce: None,
+            announce_list: Vec::new(),
+            comment: None,
+            created_by: None,
+            creation_date: None,
+            is_private: false,
+        };
+        ManagedTorrent::new(metadata, PathBuf::from("/downloads"), "test".to_string())
+    }
+
+    #[test]
+    fn eta_is_none_at_zero_speed() {
+        let mut t = test_torrent(1000);
+        t.download_speed = 0;
+        // Must not divide by zero.
+        assert_eq!(t.eta(), None);
+    }
+
+    #[test]
+    fn eta_uses_remaining_over_speed() {
+        let mut t = test_torrent(1000);
+        t.downloaded = 200;
+        t.download_speed = 100;
+        assert_eq!(t.eta(), Some(std::time::Duration::from_secs(8)));
+    }
+
+    #[test]
+    fn ratio_is_zero_when_nothing_downloaded() {
+        let mut t = test_torrent(1000);
+        t.downloaded = 0;
+        t.uploaded = 500;
+        // Must be 0.0, not infinity/NaN.
+        let r = t.ratio();
+        assert!(r.is_finite(), "ratio must not be infinite");
+        assert_eq!(r, 0.0);
+    }
+
+    #[test]
+    fn ratio_divides_uploaded_by_downloaded() {
+        let mut t = test_torrent(1000);
+        t.downloaded = 1000;
+        t.uploaded = 500;
+        assert_eq!(t.ratio(), 0.5);
     }
 }
