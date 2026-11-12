@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "rustorrent"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "assert_fs",
@@ -2972,7 +2972,7 @@ dependencies = [
 
 [[package]]
 name = "rustorrent-mdns"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chrono",
  "hostname",
@@ -2987,7 +2987,7 @@ dependencies = [
 
 [[package]]
 name = "rustorrent-rss"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "chrono",
