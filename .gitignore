@@ -2,8 +2,8 @@
 /data
 *.redb
 
-# Svelte frontend build artifacts
-frontend/node_modules/
+# Dependency and build artifacts
+node_modules/
 frontend/dist/
 
 # Git worktrees
