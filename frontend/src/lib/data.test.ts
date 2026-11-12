@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { createCategory } from "./data";
+import { get } from "svelte/store";
+import { createCategory, fetchCategories } from "./data";
+import { categories } from "./stores";
 
 describe("createCategory", () => {
   let originalLocation: Location;
@@ -58,5 +60,34 @@ describe("createCategory", () => {
     vi.stubGlobal("fetch", fetchMock);
     await expect(createCategory("Movies")).resolves.toBeUndefined();
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("fetchCategories", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("sorts categories alphabetically, case-insensitively", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => [
+          { name: "movies", save_path: "" },
+          { name: "Books", save_path: "" },
+          { name: "Anime", save_path: "" },
+        ],
+      })),
+    );
+
+    await fetchCategories();
+
+    expect(get(categories).map((c) => c.name)).toEqual([
+      "Anime",
+      "Books",
+      "movies",
+    ]);
   });
 });

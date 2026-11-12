@@ -23,7 +23,11 @@ export async function fetchConfig(): Promise<void> {
 export async function fetchCategories(): Promise<void> {
   try {
     const raw = await api<CategoryEntry[]>("/api/categories");
-    categories.set(raw.sort((a, b) => b.name.localeCompare(a.name)));
+    categories.set(
+      [...raw].sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+      ),
+    );
   } catch (e) {
     console.error("Failed to fetch categories:", e);
   }
