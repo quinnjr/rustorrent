@@ -118,7 +118,7 @@ async fn main() -> ExitCode {
     let config_path = config::resolve_config_path(args.config_path.as_deref());
     tracing::info!("Loading config from {}", config_path.display());
 
-    let cfg = match config::Config::load(&config_path) {
+    let mut cfg = match config::Config::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
             tracing::error!("Failed to load config: {:#}", e);
@@ -127,19 +127,17 @@ async fn main() -> ExitCode {
         }
     };
 
-    // Resolve API password: config field > environment variable
-    let api_password = cfg.api_password.clone()
-        .or_else(|| std::env::var("RUSTORRENT_ADMIN_PASSWORD").ok())
-        .filter(|p| !p.is_empty());
+    let mut api_password = resolve_api_password(&cfg);
 
     if api_password.is_some() {
         tracing::info!("API authentication enabled");
     }
 
+    // No enabled feeds is not a reason to exit: the web UI and API add feeds
+    // to this file while the monitor runs, and each cycle re-reads it.
     let enabled_feeds: Vec<_> = cfg.feeds.iter().filter(|(_, f)| f.enabled).collect();
     if enabled_feeds.is_empty() {
-        tracing::warn!("No enabled feeds configured");
-        return ExitCode::SUCCESS;
+        tracing::warn!("No enabled feeds configured yet; watching the config for new ones");
     }
 
     tracing::info!(
@@ -200,8 +198,6 @@ async fn main() -> ExitCode {
         }
     }
 
-    let poll_interval = tokio::time::Duration::from_secs(cfg.poll_interval);
-
     // Immediately run the first poll. Race it against SIGINT/SIGTERM so a
     // shutdown signal during a (potentially long) first poll still exits
     // promptly; the seen-state is flushed unconditionally below regardless
@@ -237,7 +233,13 @@ async fn main() -> ExitCode {
     // Poll loop
     loop {
         tokio::select! {
-            _ = tokio::time::sleep(poll_interval) => {
+            _ = tokio::time::sleep(tokio::time::Duration::from_secs(cfg.poll_interval)) => {
+                // Pick up feeds added, edited or toggled through the web UI or
+                // API since the last cycle: the server writes them to this
+                // file, and without a re-read they would wait for a restart.
+                if reload_config(&config_path, &mut cfg) {
+                    api_password = resolve_api_password(&cfg);
+                }
                 if let Err(e) = poll_cycle(&client, &cfg, &mut seen, args.dry_run, api_password.as_deref()).await {
                     tracing::error!("Poll cycle error: {:#}", e);
                 }
@@ -256,6 +258,49 @@ async fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// API password: the config field, else `$RUSTORRENT_ADMIN_PASSWORD`.
+fn resolve_api_password(cfg: &config::Config) -> Option<String> {
+    cfg.api_password
+        .clone()
+        .or_else(|| std::env::var("RUSTORRENT_ADMIN_PASSWORD").ok())
+        .filter(|p| !p.is_empty())
+}
+
+/// Re-read the config file, replacing `cfg` when it changed. Returns whether
+/// it did. A file that fails to read or validate (mid-write, or a bad edit)
+/// keeps the running config, so one broken save never stops the monitor.
+fn reload_config(path: &std::path::Path, cfg: &mut config::Config) -> bool {
+    let fresh = match config::Config::load(path) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("Keeping the current config; reload failed: {:#}", e);
+            return false;
+        }
+    };
+    if fresh == *cfg {
+        return false;
+    }
+    for (label, feed) in &fresh.feeds {
+        match cfg.feeds.get(label) {
+            None => tracing::info!("  + [{}] {} (search: {})", label, feed.url, feed.search),
+            Some(old) if old != feed => {
+                tracing::info!("  ~ [{}] {} (search: {})", label, feed.url, feed.search)
+            }
+            Some(_) => {}
+        }
+    }
+    for label in cfg.feeds.keys().filter(|l| !fresh.feeds.contains_key(*l)) {
+        tracing::info!("  - [{}]", label);
+    }
+    tracing::info!(
+        "Config reloaded: {} feed(s), {} enabled",
+        fresh.feeds.len(),
+        fresh.feeds.values().filter(|f| f.enabled).count()
+    );
+    *cfg = fresh;
+    true
 }
 
 /// Resolves when either SIGINT (Ctrl-C, all platforms) or SIGTERM (unix
@@ -455,5 +500,51 @@ fn handle_init() -> ExitCode {
             eprintln!("Failed to write config: {}", e);
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &std::path::Path, feeds: &str) {
+        std::fs::write(
+            path,
+            format!("api_url = \"http://localhost:8080\"\npoll_interval = 60\n{feeds}"),
+        )
+        .unwrap();
+    }
+
+    const FEED_A: &str = "[feeds.a]\nurl = \"https://nyaa.si/?page=rss&q=A\"\nsearch = \"A\"\ncategory = \"Anime\"\n";
+    const FEED_B: &str = "[feeds.b]\nurl = \"https://nyaa.si/?page=rss&q=B\"\nsearch = \"B\"\ncategory = \"Anime\"\n";
+
+    #[test]
+    fn reload_picks_up_a_feed_added_while_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write(&path, FEED_A);
+        let mut cfg = config::Config::load(&path).unwrap();
+
+        assert!(!reload_config(&path, &mut cfg), "an unchanged file is not a reload");
+
+        write(&path, &format!("{FEED_A}{FEED_B}"));
+        assert!(reload_config(&path, &mut cfg));
+        assert!(cfg.feeds.contains_key("b"), "the new feed is polled next cycle");
+    }
+
+    #[test]
+    fn a_broken_file_keeps_the_running_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write(&path, FEED_A);
+        let mut cfg = config::Config::load(&path).unwrap();
+
+        std::fs::write(&path, "feeds = [not toml").unwrap();
+        assert!(!reload_config(&path, &mut cfg));
+        assert!(cfg.feeds.contains_key("a"));
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(!reload_config(&path, &mut cfg));
+        assert!(cfg.feeds.contains_key("a"));
     }
 }

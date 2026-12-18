@@ -10,12 +10,20 @@ use crate::state::{SeenItem, SeenState};
 /// Matches batch/season-release keywords and explicitly-marked ranges
 /// (e.g. "Batch", "Complete Series", "S01-S03") that are never confusable
 /// with a date, so they can be trusted on their own.
+///
+/// A season or volume range is either marked on both ends ("S01 - S03",
+/// "Season 1 ~ Season 3") or written without spaces ("S1-3", "Vol.1-4").
+/// A spaced dash after a single marker is the title separator before an
+/// episode number: "Show S2 - 05" and "Show Season 2 - 05" are episode 5
+/// of season 2, the usual way sequels are released, and must never be
+/// skipped (and marked seen) as a batch.
 static BATCH_KEYWORD_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?ix)
         \b(batch|complete\s*series|complete\s*season|complete\s*collection)\b
-        | \bS\d{1,2}\s*[-~]\s*S?\d{1,2}\b
-        | \b(?:vol(?:ume)?\.?|season)\s*\d+\s*[-~]\s*\d+\b
+        | \bS\d{1,2}(?:\s*[-~]\s*S\d{1,2}|[-~]\d{1,2})\b
+        | \b(?:vol(?:ume)?\.?|season)\s*\d+
+            (?:\s*[-~]\s*(?:vol(?:ume)?\.?|season)\s*\d+|[-~]\d+)\b
         ",
     )
     .expect("static batch keyword pattern is valid regex")
@@ -247,6 +255,35 @@ mod tests {
         assert!(is_batch_release("[Group] My Anime Show (01~24) [1080p]"));
         // Four-digit absolute episode ranges (long-running series).
         assert!(is_batch_release("[Group] Long Show (1071-1090) [1080p]"));
+    }
+
+    #[test]
+    fn test_sequel_episode_not_batch() {
+        // Sequels are released as "S2 - 05" / "Season 2 - 05": a season
+        // marker, the title separator, then the episode. Reading that as the
+        // range "2 - 05" dropped every episode of every sequel.
+        assert!(!is_batch_release(
+            "[SubsPlease] Otonari no Tenshi-sama ni Itsunomanika Dame Ningen ni Sareteita Ken S2 - 12 (1080p) [1C882FDF].mkv"
+        ));
+        assert!(!is_batch_release(
+            "[SubsPlease] Azur Lane - Bisoku Zenshin! S2 - 05 (1080p) [B5E225C6].mkv"
+        ));
+        assert!(!is_batch_release("[Erai-raws] Show Season 2 - 05 [1080p].mkv"));
+        assert!(!is_batch_release("[Group] Show S02E05 [1080p].mkv"));
+        assert!(!is_batch_release("[Group] Show Vol.2 - 05 [1080p].mkv"));
+        // A sequel's real batch is still one.
+        assert!(is_batch_release(
+            "[SubsPlease] Azur Lane - Bisoku Zenshin! S2 (01-12) (1080p) [Batch]"
+        ));
+    }
+
+    #[test]
+    fn test_season_and_volume_ranges_detected() {
+        assert!(is_batch_release("[Group] Show S01 - S03 [1080p]"));
+        assert!(is_batch_release("[Group] Show S1-3 [1080p]"));
+        assert!(is_batch_release("[Group] Show Season 1-3 [1080p]"));
+        assert!(is_batch_release("[Group] Show Season 1 ~ Season 3 [1080p]"));
+        assert!(is_batch_release("[Group] Show Vol.1-4 [BD]"));
     }
 
     #[test]
