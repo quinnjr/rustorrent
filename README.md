@@ -161,6 +161,22 @@ rustorrent-mdns --json | jq '.name'
 
 ## Deployment
 
+### Docker image from GitHub (NAS)
+
+`.github/workflows/docker.yml` builds the image (server, `rustorrent-rss` and
+`rustorrent-mdns`) on every push to `develop` or `main` and every `v*` tag, and
+publishes it to `ghcr.io/quinnjr/rustorrent` tagged with the branch, `sha-<short>`,
+the version, and `latest` for `main`.
+
+```bash
+scripts/deploy-image-to-nas.sh            # pull :develop on the NAS, recreate both containers
+scripts/deploy-image-to-nas.sh 0.3.2      # or any published tag
+```
+
+The package is private, so the NAS needs a one-time `docker login ghcr.io` with a
+token that has `read:packages`. `docker-compose.yml` runs `RUSTORRENT_IMAGE` when
+it is set (the script pins it in the NAS's `.env`) and a local build otherwise.
+
 ### Systemd (Arch Linux)
 
 Arch PKGBUILDs are provided in `pkg/`. After building and installing:
