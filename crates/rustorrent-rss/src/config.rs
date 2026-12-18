@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Top-level configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     /// Rustorrent API base URL (default: `http://localhost:8080`)
     #[serde(default = "default_api_url")]
@@ -34,7 +34,7 @@ pub struct Config {
 }
 
 /// Configuration for a single RSS feed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FeedConfig {
     /// RSS/Atom feed URL
     pub url: String,
