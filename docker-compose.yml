@@ -3,7 +3,9 @@ version: "3"
 services:
   rustorrent:
     build: .
-    image: rustorrent:latest
+    # A local build by default. Set RUSTORRENT_IMAGE (e.g. in .env) to run the
+    # image GitHub publishes instead: ghcr.io/quinnjr/rustorrent:develop.
+    image: ${RUSTORRENT_IMAGE:-rustorrent:latest}
     container_name: rustorrent
     restart: unless-stopped
     volumes:
@@ -22,7 +24,7 @@ services:
     network_mode: host
 
   rustorrent-rss:
-    image: rustorrent:latest
+    image: ${RUSTORRENT_IMAGE:-rustorrent:latest}
     container_name: rustorrent-rss
     restart: unless-stopped
     entrypoint: ["tini", "--"]
