@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use sha1::{Sha1, Digest};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, RwLock};
 use tokio::task::JoinHandle;
@@ -55,6 +55,15 @@ const MAX_NEW_SESSIONS_PER_TICK: usize = 5;
 const PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PEER_MSG_TIMEOUT: Duration = Duration::from_secs(120);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
+/// How often an otherwise silent peer loop wakes up to look for work. Without
+/// it, a peer with no outstanding requests never notices blocks freed by
+/// another peer and sits idle until it is disconnected.
+const PEER_TICK: Duration = Duration::from_secs(2);
+/// Drop a peer that holds outstanding requests but delivers no block for this
+/// long, even if it keeps the connection alive with other messages.
+const REQUEST_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Max peers the same block may be requested from at once during endgame.
+const MAX_ENDGAME_REQUESTS: u8 = 3;
 
 // ─── Internal snapshot types ────────────────────────────────────────
 
@@ -658,13 +667,12 @@ impl DownloadEngine {
                 });
 
                 let s = session.clone();
-                let has_progress = snap.downloaded > 0;
                 let meta = metadata;
                 let sp = snap.save_path.clone();
                 tokio::spawn(async move {
-                    if has_progress {
-                        s.initial_verify(&meta, &sp).await;
-                    }
+                    // Always verify: persisted progress can lag behind what
+                    // is on disk. Missing files fail fast.
+                    s.initial_verify(&meta, &sp).await;
                     s.run().await;
                 });
 
@@ -1261,6 +1269,71 @@ impl Drop for PeerCountGuard {
 //  Torrent Session  (per-torrent download coordinator)
 // ═══════════════════════════════════════════════════════════════════
 
+/// Connection history for one known peer address.
+#[derive(Debug, Clone, Copy, Default)]
+struct PeerRecord {
+    /// Consecutive connections that delivered no data.
+    failures: u32,
+    /// Whether the most recent connection delivered data.
+    useful: bool,
+    last_attempt: Option<Instant>,
+    /// Not eligible for another attempt before this time.
+    retry_at: Option<Instant>,
+}
+
+/// Peers learned from trackers / DHT / PeX, with enough history to rotate
+/// through them. Most addresses in a large swarm are unreachable, so picking
+/// without memory lets the same dead peers occupy every slot forever.
+#[derive(Default)]
+struct PeerBook {
+    peers: HashMap<SocketAddr, PeerRecord>,
+}
+
+impl PeerBook {
+    /// Add an address; a peer already known keeps its history.
+    fn insert(&mut self, addr: SocketAddr) {
+        self.peers.entry(addr).or_default();
+    }
+
+    fn len(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// Backoff after consecutive failures: 30s, 1m, 2m, 4m, 8m, then 16m.
+    fn backoff(failures: u32) -> Duration {
+        Duration::from_secs(30u64 << failures.saturating_sub(1).min(5))
+    }
+
+    /// Pick up to `max` eligible peers: fewest failures first, then peers that
+    /// delivered data last time, then never-tried / least recently tried.
+    fn candidates(
+        &self,
+        now: Instant,
+        connected: &HashSet<SocketAddr>,
+        max: usize,
+    ) -> Vec<SocketAddr> {
+        let mut eligible: Vec<(&SocketAddr, &PeerRecord)> = self
+            .peers
+            .iter()
+            .filter(|(a, r)| !connected.contains(a) && r.retry_at.is_none_or(|t| t <= now))
+            .collect();
+        eligible.sort_unstable_by_key(|(_, r)| (r.failures, !r.useful, r.last_attempt));
+        eligible.into_iter().take(max).map(|(a, _)| *a).collect()
+    }
+
+    fn record_attempt(&mut self, addr: SocketAddr, now: Instant) {
+        self.peers.entry(addr).or_default().last_attempt = Some(now);
+    }
+
+    /// Record how a connection ended and schedule the earliest retry.
+    fn record_result(&mut self, addr: SocketAddr, delivered: bool, now: Instant) {
+        let rec = self.peers.entry(addr).or_default();
+        rec.useful = delivered;
+        rec.failures = if delivered { 0 } else { rec.failures.saturating_add(1) };
+        rec.retry_at = Some(now + Self::backoff(rec.failures));
+    }
+}
+
 struct TorrentSession {
     info_hash: String,
     info_hash_bytes: [u8; 20],
@@ -1282,7 +1355,7 @@ struct TorrentSession {
     /// so a fresh session re-verifies the save dir.
     epoch: u64,
     /// Peer addresses learned from trackers / DHT / PeX.
-    known_peers: Arc<StdMutex<HashSet<SocketAddr>>>,
+    known_peers: Arc<StdMutex<PeerBook>>,
     /// Currently connected peer addresses (prevents duplicate connections).
     connected_addrs: Arc<StdMutex<HashSet<SocketAddr>>>,
     /// Stop flag.
@@ -1329,7 +1402,7 @@ impl TorrentSession {
             event_tx,
             epoch: 0,
             piece_tracker: Arc::new(StdMutex::new(piece_tracker)),
-            known_peers: Arc::new(StdMutex::new(HashSet::new())),
+            known_peers: Arc::new(StdMutex::new(PeerBook::default())),
             connected_addrs: Arc::new(StdMutex::new(HashSet::new())),
             running: Arc::new(AtomicBool::new(true)),
             peer_count: Arc::new(AtomicU64::new(0)),
@@ -1549,7 +1622,8 @@ impl TorrentSession {
                 break;
             }
 
-            let current = self.peer_count.load(Ordering::Relaxed) as usize;
+            // Includes connections still being established.
+            let current = self.connected_addrs.lock().unwrap().len();
             if current >= MAX_PEERS_PER_TORRENT {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
@@ -1558,12 +1632,7 @@ impl TorrentSession {
             let to_connect: Vec<SocketAddr> = {
                 let known = self.known_peers.lock().unwrap();
                 let connected = self.connected_addrs.lock().unwrap();
-                known
-                    .iter()
-                    .filter(|a| !connected.contains(a))
-                    .take(MAX_PEERS_PER_TORRENT - current)
-                    .copied()
-                    .collect()
+                known.candidates(Instant::now(), &connected, MAX_PEERS_PER_TORRENT - current)
             };
 
             if to_connect.is_empty() {
@@ -1583,12 +1652,21 @@ impl TorrentSession {
                     }
                     connected.insert(addr);
                 }
+                self.known_peers.lock().unwrap().record_attempt(addr, Instant::now());
 
                 let s = self.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = s.run_peer(addr).await {
+                    let delivered = AtomicBool::new(false);
+                    if let Err(e) = s.run_peer(addr, &delivered).await {
                         tracing::debug!("Peer {} ({}): {:#}", addr, s.metadata.name, e);
                     }
+                    // Record the result before freeing the address, so the
+                    // connector can't re-pick it without its backoff.
+                    s.known_peers.lock().unwrap().record_result(
+                        addr,
+                        delivered.load(Ordering::Relaxed),
+                        Instant::now(),
+                    );
                     s.connected_addrs.lock().unwrap().remove(&addr);
                     let _ = s.event_tx.send(DownloadEvent::PeerDisconnected {
                         info_hash: s.info_hash.clone(),
@@ -1603,7 +1681,8 @@ impl TorrentSession {
 
     // ── single peer lifecycle ───────────────────────────────────
 
-    async fn run_peer(&self, addr: SocketAddr) -> Result<()> {
+    /// `delivered` is set once the peer has sent us at least one block.
+    async fn run_peer(&self, addr: SocketAddr, delivered: &AtomicBool) -> Result<()> {
         // 1. TCP connect.
         let mut stream = tokio::time::timeout(
             PEER_CONNECT_TIMEOUT,
@@ -1660,7 +1739,7 @@ impl TorrentSession {
 
         // 5. Wrap in BufReader for cancellation-safe reads, then enter message loop.
         let mut buf_stream = BufReader::new(stream);
-        self.peer_message_loop(&mut buf_stream, addr).await
+        self.peer_message_loop(&mut buf_stream, addr, delivered).await
     }
 
     /// The core per-peer message loop.
@@ -1668,11 +1747,13 @@ impl TorrentSession {
     /// NOTE: No tokio::select! — read_exact is not cancellation-safe.
     /// When select! cancels a partial read_exact, bytes are consumed from the
     /// TCP stream and lost, causing message framing to go out of sync.
-    /// Instead, recv_msg has its own built-in timeout.
+    /// Instead, we wait on `fill_buf` (which is cancellation-safe) with a short
+    /// tick, and only call recv_msg once bytes are available.
     async fn peer_message_loop(
         &self,
         stream: &mut BufReader<TcpStream>,
         addr: SocketAddr,
+        delivered: &AtomicBool,
     ) -> Result<()> {
         let mut peer_choking = true;
         let mut am_interested = false;
@@ -1680,6 +1761,9 @@ impl TorrentSession {
         let is_seed = Arc::new(AtomicBool::new(false));
         let pending: Arc<StdMutex<Vec<BlockRequest>>> = Arc::new(StdMutex::new(Vec::new()));
         let mut last_keepalive = tokio::time::Instant::now();
+        let mut last_message = Instant::now();
+        // Last time a block arrived, or the pipeline went from empty to busy.
+        let mut last_block_progress = Instant::now();
 
         // Download throttle: resolved once per peer connection (not per block).
         // Awaiting it on each received block caps this torrent's (and, via the
@@ -1747,35 +1831,83 @@ impl TorrentSession {
                 return Ok(());
             }
 
+            // Cancel requests another peer already satisfied (endgame).
+            let obsolete: Vec<BlockRequest> = {
+                let mut p = pending.lock().unwrap();
+                let t = self.piece_tracker.lock().unwrap();
+                let (keep, done) = p.drain(..).partition(|r| t.is_block_needed(r));
+                *p = keep;
+                done
+            };
+            for req in obsolete {
+                send_msg(
+                    stream,
+                    &Message::Cancel {
+                        index: req.piece_idx as u32,
+                        begin: req.offset,
+                        length: req.length,
+                    },
+                )
+                .await?;
+            }
+
             // Fill the request pipeline when unchoked.
             let pending_len = pending.lock().unwrap().len();
             if !peer_choking && am_interested && pending_len < PIPELINE_DEPTH {
+                if pending_len == 0 {
+                    last_block_progress = Instant::now();
+                }
                 let fill = PIPELINE_DEPTH - pending_len;
                 for _ in 0..fill {
-                    let block = {
+                    // Record the request as pending *before* sending it: if the
+                    // send fails, PendingGuard must release the block or no
+                    // other peer would ever be asked for it.
+                    let request = {
+                        let mut p = pending.lock().unwrap();
                         let mut t = self.piece_tracker.lock().unwrap();
-                        t.next_block(|idx| peer_has_piece(&peer_bitfield, idx, is_seed.load(Ordering::Relaxed)))
+                        t.next_block(
+                            |idx| peer_has_piece(&peer_bitfield, idx, is_seed.load(Ordering::Relaxed)),
+                            &p,
+                        )
+                        .map(|req| {
+                            let msg = Message::Request {
+                                index: req.piece_idx as u32,
+                                begin: req.offset,
+                                length: req.length,
+                            };
+                            p.push(req);
+                            msg
+                        })
                     };
-                    match block {
-                        Some(req) => {
-                            send_msg(
-                                stream,
-                                &Message::Request {
-                                    index: req.piece_idx as u32,
-                                    begin: req.offset,
-                                    length: req.length,
-                                },
-                            )
-                            .await?;
-                            pending.lock().unwrap().push(req);
-                        }
+                    match request {
+                        Some(msg) => send_msg(stream, &msg).await?,
                         None => break,
                     }
                 }
             }
 
-            // Receive next message (has built-in 120s timeout).
-            let msg = recv_msg(stream).await;
+            if !pending.lock().unwrap().is_empty()
+                && last_block_progress.elapsed() > REQUEST_STALL_TIMEOUT
+            {
+                anyhow::bail!("Peer stalled: no block received for outstanding requests");
+            }
+
+            // Wait for data, waking periodically to re-check for work.
+            // `fill_buf` is cancellation-safe: a timeout here loses no bytes.
+            let readable = match tokio::time::timeout(PEER_TICK, stream.fill_buf()).await {
+                Ok(buf) => {
+                    buf.context("Read")?;
+                    true
+                }
+                Err(_) => false,
+            };
+            let msg = if readable {
+                Some(recv_msg(stream).await)
+            } else if last_message.elapsed() > PEER_MSG_TIMEOUT {
+                anyhow::bail!("Read timeout");
+            } else {
+                None
+            };
 
             // Send keepalive if overdue.
             if last_keepalive.elapsed() > Duration::from_secs(90) {
@@ -1783,7 +1915,9 @@ impl TorrentSession {
                 last_keepalive = tokio::time::Instant::now();
             }
 
+            let Some(msg) = msg else { continue };
             let msg = msg?;
+            last_message = Instant::now();
             match msg {
                 Message::Bitfield(bf) => {
                     {
@@ -1857,6 +1991,8 @@ impl TorrentSession {
                     // then global). Sustained-average: we wait after receiving
                     // the block, which slows how fast new blocks are requested.
                     dl_throttle.consume(data.len() as u64).await;
+                    last_block_progress = Instant::now();
+                    delivered.store(true, Ordering::Relaxed);
 
                     let piece_idx = index as usize;
                     let offset = begin;
@@ -1881,12 +2017,19 @@ impl TorrentSession {
                         let valid = if let Some(ref d) = piece_data {
                             let hash: [u8; 20] = Sha1::digest(d).into();
                             let mut t = self.piece_tracker.lock().unwrap();
-                            t.verify_piece(piece_idx, hash)
+                            let ok = t.hash_matches(piece_idx, &hash);
+                            if !ok {
+                                t.reset_piece(piece_idx);
+                            }
+                            ok
                         } else {
                             false
                         };
 
                         if valid {
+                            // Write first, then mark verified: otherwise the
+                            // torrent can complete (and be moved) without its
+                            // last piece, or despite a failed write.
                             if let Some(pd) = piece_data {
                                 if let Err(e) = write_piece_to_disk(
                                     piece_idx,
@@ -1900,8 +2043,11 @@ impl TorrentSession {
                                         "Failed to write piece {} for {}: {:#}",
                                         piece_idx, self.metadata.name, e,
                                     );
+                                    self.piece_tracker.lock().unwrap().reset_piece(piece_idx);
+                                    return Err(e.context("Write piece"));
                                 }
                             }
+                            self.piece_tracker.lock().unwrap().mark_verified(piece_idx);
 
                             // Broadcast Have to this peer.
                             let _ = send_msg(stream, &Message::Have { index }).await;
@@ -2114,7 +2260,8 @@ enum PieceDlState {
 #[derive(Clone, Copy, PartialEq)]
 enum BlockReqState {
     Missing,
-    Requested,
+    /// Outstanding with this many peers (more than one only in endgame).
+    Requested(u8),
     Received,
 }
 
@@ -2274,8 +2421,14 @@ impl PieceTracker {
     /// Pick the next block to request.
     ///
     /// Prioritises blocks from pieces already being downloaded (to
-    /// finish them quickly), then picks the rarest missing piece.
-    fn next_block(&mut self, peer_has: impl Fn(usize) -> bool) -> Option<BlockRequest> {
+    /// finish them quickly), then picks the rarest missing piece. Once every
+    /// remaining piece is in progress, falls back to endgame duplicates.
+    /// `own_pending` is what the asking peer already has outstanding.
+    fn next_block(
+        &mut self,
+        peer_has: impl Fn(usize) -> bool,
+        own_pending: &[BlockRequest],
+    ) -> Option<BlockRequest> {
         // 1. Blocks from in-progress pieces.
         let active_indices: Vec<usize> = self.active_pieces.keys().copied().collect();
         for idx in active_indices {
@@ -2290,7 +2443,7 @@ impl PieceTracker {
                         let length = remaining.min(BLOCK_SIZE);
 
                         self.active_pieces.get_mut(&idx).unwrap().blocks[bi] =
-                            BlockReqState::Requested;
+                            BlockReqState::Requested(1);
 
                         return Some(BlockRequest {
                             piece_idx: idx,
@@ -2303,9 +2456,12 @@ impl PieceTracker {
         }
 
         // 2. Pick a new missing piece — rarest first (O(n) scan, no sort).
-        let idx = (0..self.num_pieces)
+        let Some(idx) = (0..self.num_pieces)
             .filter(|&i| self.selected[i] && self.states[i] == PieceDlState::Missing && peer_has(i))
-            .min_by_key(|&i| self.availability[i])?;
+            .min_by_key(|&i| self.availability[i])
+        else {
+            return self.next_endgame_block(peer_has, own_pending);
+        };
         let pl = self.actual_piece_length(idx);
         let num_blocks = pl.div_ceil(BLOCK_SIZE as u64) as usize;
 
@@ -2314,7 +2470,7 @@ impl PieceTracker {
             blocks: vec![BlockReqState::Missing; num_blocks],
             piece_length: pl,
         };
-        ap.blocks[0] = BlockReqState::Requested;
+        ap.blocks[0] = BlockReqState::Requested(1);
         self.states[idx] = PieceDlState::Downloading;
         self.active_pieces.insert(idx, ap);
 
@@ -2326,12 +2482,68 @@ impl PieceTracker {
         })
     }
 
-    /// Cancel a previously-requested block (e.g. on choke).
+    /// Endgame: with no unstarted pieces left, also request blocks that are
+    /// outstanding with other (possibly slow or dead) peers, so a few stuck
+    /// peers can't hold up completion. Least-duplicated blocks go first.
+    fn next_endgame_block(
+        &mut self,
+        peer_has: impl Fn(usize) -> bool,
+        own_pending: &[BlockRequest],
+    ) -> Option<BlockRequest> {
+        let unstarted = (0..self.num_pieces)
+            .any(|i| self.selected[i] && self.states[i] == PieceDlState::Missing);
+        if unstarted {
+            return None;
+        }
+
+        let (count, piece_idx, bi) = self
+            .active_pieces
+            .iter()
+            .filter(|(idx, _)| self.selected[**idx] && peer_has(**idx))
+            .flat_map(|(idx, ap)| {
+                ap.blocks.iter().enumerate().filter_map(move |(bi, st)| match st {
+                    BlockReqState::Requested(n) if *n < MAX_ENDGAME_REQUESTS => {
+                        Some((*n, *idx, bi))
+                    }
+                    _ => None,
+                })
+            })
+            .filter(|(_, idx, bi)| {
+                !own_pending
+                    .iter()
+                    .any(|r| r.piece_idx == *idx && r.offset == *bi as u32 * BLOCK_SIZE)
+            })
+            .min()?;
+
+        let ap = self.active_pieces.get_mut(&piece_idx)?;
+        ap.blocks[bi] = BlockReqState::Requested(count + 1);
+        let offset = bi as u32 * BLOCK_SIZE;
+        Some(BlockRequest {
+            piece_idx,
+            offset,
+            length: (ap.piece_length as u32 - offset).min(BLOCK_SIZE),
+        })
+    }
+
+    /// Whether a requested block is still outstanding (not yet received).
+    fn is_block_needed(&self, req: &BlockRequest) -> bool {
+        self.active_pieces
+            .get(&req.piece_idx)
+            .and_then(|ap| ap.blocks.get((req.offset / BLOCK_SIZE) as usize))
+            .is_some_and(|st| *st != BlockReqState::Received)
+    }
+
+    /// Release one peer's request for a block (e.g. on choke). The block is
+    /// up for grabs again once no peer has it outstanding.
     fn cancel_block(&mut self, piece_idx: usize, offset: u32) {
         if let Some(ap) = self.active_pieces.get_mut(&piece_idx) {
             let bi = (offset / BLOCK_SIZE) as usize;
-            if bi < ap.blocks.len() && ap.blocks[bi] == BlockReqState::Requested {
-                ap.blocks[bi] = BlockReqState::Missing;
+            if let Some(BlockReqState::Requested(n)) = ap.blocks.get(bi).copied() {
+                ap.blocks[bi] = if n > 1 {
+                    BlockReqState::Requested(n - 1)
+                } else {
+                    BlockReqState::Missing
+                };
             }
         }
     }
@@ -2343,7 +2555,9 @@ impl PieceTracker {
             None => return false,
         };
         let bi = (offset / BLOCK_SIZE) as usize;
-        if bi >= ap.blocks.len() {
+        // Endgame duplicates: the first copy wins, and only the block that
+        // finishes the piece may report it complete.
+        if bi >= ap.blocks.len() || ap.blocks[bi] == BlockReqState::Received {
             return false;
         }
 
@@ -2373,32 +2587,19 @@ impl PieceTracker {
         self.active_pieces.remove(&piece_idx).map(|ap| ap.buffer)
     }
 
-    /// Verify a piece hash. Marks as Verified or resets to Missing.
-    fn verify_piece(&mut self, piece_idx: usize, hash: [u8; 20]) -> bool {
-        if piece_idx >= self.num_pieces {
-            return false;
-        }
-        // `num_pieces` and `piece_hashes` can disagree: bulk-restored torrents
-        // carry the piece count but an empty hash list, so bounding only
-        // against `num_pieces` would index out of range and panic here.
-        if piece_idx >= self.piece_hashes.len() {
-            return false;
-        }
+    /// Whether `hash` is the expected hash of the piece. `piece_hashes` can be
+    /// shorter than `num_pieces` for bulk-restored torrents.
+    fn hash_matches(&self, piece_idx: usize, hash: &[u8; 20]) -> bool {
+        self.piece_hashes.get(piece_idx) == Some(hash)
+    }
 
-        if hash == self.piece_hashes[piece_idx] {
-            self.states[piece_idx] = PieceDlState::Verified;
-            self.active_pieces.remove(&piece_idx);
-            self.verified_count += 1;
-            self.verified_bytes += self.actual_piece_length(piece_idx);
-            if self.selected[piece_idx] {
-                self.verified_selected += 1;
-                self.verified_selected_bytes += self.actual_piece_length(piece_idx);
+    /// Put a piece back up for download (bad hash or failed write).
+    fn reset_piece(&mut self, piece_idx: usize) {
+        self.active_pieces.remove(&piece_idx);
+        if let Some(state) = self.states.get_mut(piece_idx) {
+            if *state != PieceDlState::Verified {
+                *state = PieceDlState::Missing;
             }
-            true
-        } else {
-            self.states[piece_idx] = PieceDlState::Missing;
-            self.active_pieces.remove(&piece_idx);
-            false
         }
     }
 
@@ -2674,7 +2875,7 @@ mod tests {
         let meta = metadata(1, 16384, 100, vec![[0u8; 20]], vec![file(100, 0, FilePriority::Normal)]);
         let mut tracker = PieceTracker::new(&meta);
 
-        let req = tracker.next_block(|_| true).expect("the only piece must be requestable");
+        let req = tracker.next_block(|_| true, &[]).expect("the only piece must be requestable");
         assert_eq!(req.piece_idx, 0);
         assert_eq!(req.length, 100, "the short last piece bounds the block length");
 
@@ -2696,20 +2897,32 @@ mod tests {
     /// has the piece count but no hashes. Bounding only against `num_pieces`
     /// would index out of range.
     #[test]
-    fn verify_piece_handles_missing_piece_hashes() {
+    fn hash_matches_handles_missing_piece_hashes() {
         let meta = metadata(10, 16384, 163840, Vec::new(), vec![]);
-        let mut tracker = PieceTracker::new(&meta);
+        let tracker = PieceTracker::new(&meta);
 
-        assert!(!tracker.verify_piece(0, [0u8; 20]), "no hash to compare against");
-        assert!(!tracker.verify_piece(9, [0u8; 20]));
-        assert!(!tracker.verify_piece(10, [0u8; 20]), "past num_pieces");
-        assert_eq!(tracker.verified_count, 0);
+        assert!(!tracker.hash_matches(0, &[0u8; 20]), "no hash to compare against");
+        assert!(!tracker.hash_matches(9, &[0u8; 20]));
+        assert!(!tracker.hash_matches(10, &[0u8; 20]), "past num_pieces");
 
         // Not vacuous: with hashes present, a matching hash still verifies.
         let meta = metadata(1, 16384, 16384, vec![[3u8; 20]], vec![]);
-        let mut tracker = PieceTracker::new(&meta);
-        assert!(!tracker.verify_piece(0, [4u8; 20]), "wrong hash must not verify");
-        assert!(tracker.verify_piece(0, [3u8; 20]), "matching hash must verify");
+        let tracker = PieceTracker::new(&meta);
+        assert!(!tracker.hash_matches(0, &[4u8; 20]), "wrong hash must not verify");
+        assert!(tracker.hash_matches(0, &[3u8; 20]), "matching hash must verify");
+    }
+
+    #[test]
+    fn reset_piece_requeues_unverified_pieces_only() {
+        let meta = metadata(1, 16384, 100, vec![[0u8; 20]], vec![file(100, 0, FilePriority::Normal)]);
+        let mut t = PieceTracker::new(&meta);
+        t.next_block(|_| true, &[]).unwrap();
+        t.reset_piece(0);
+        t.reset_piece(99);
+        assert!(t.next_block(|_| true, &[]).is_some(), "requestable again");
+        t.mark_verified(0);
+        t.reset_piece(0);
+        assert!(t.is_complete());
     }
 
     #[test]
@@ -2895,5 +3108,191 @@ mod tests {
             !stale_handle.running.load(std::sync::atomic::Ordering::Relaxed),
             "evicted session stopped"
         );
+    }
+
+    fn addr(n: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], n))
+    }
+
+    #[test]
+    fn peer_book_rotates_past_dead_peers() {
+        let mut book = PeerBook::default();
+        for n in 1..=500 {
+            book.insert(addr(n));
+        }
+        let now = Instant::now();
+        let mut tried = HashSet::new();
+        for _ in 0..10 {
+            let batch = book.candidates(now, &HashSet::new(), 50);
+            assert_eq!(batch.len(), 50);
+            for a in batch {
+                assert!(tried.insert(a), "{a} retried before every peer had a turn");
+                book.record_attempt(a, now);
+                book.record_result(a, false, now);
+            }
+        }
+        assert_eq!(tried.len(), 500);
+        assert!(book.candidates(now, &HashSet::new(), 50).is_empty(), "all backing off");
+        let later = now + Duration::from_secs(31);
+        assert_eq!(book.candidates(later, &HashSet::new(), 50).len(), 50);
+    }
+
+    #[test]
+    fn peer_book_prefers_useful_peers_and_keeps_backoff_on_reinsert() {
+        let mut book = PeerBook::default();
+        for n in 1..=3 {
+            book.insert(addr(n));
+        }
+        let now = Instant::now();
+        book.record_result(addr(1), false, now);
+        book.record_result(addr(2), true, now);
+        book.insert(addr(1));
+        assert_eq!(book.candidates(now, &HashSet::new(), 9), vec![addr(3)]);
+        let later = now + Duration::from_secs(31);
+        assert_eq!(
+            book.candidates(later, &HashSet::new(), 9),
+            vec![addr(2), addr(3), addr(1)]
+        );
+        assert_eq!(
+            book.candidates(later, &HashSet::from([addr(2)]), 9),
+            vec![addr(3), addr(1)]
+        );
+        assert_eq!(PeerBook::backoff(1), Duration::from_secs(30));
+        assert_eq!(PeerBook::backoff(u32::MAX), Duration::from_secs(960));
+    }
+
+    #[test]
+    fn endgame_duplicates_only_after_all_pieces_started() {
+        let two_pieces = metadata(
+            2,
+            16384,
+            32768,
+            vec![[0u8; 20]; 2],
+            vec![file(32768, 1, FilePriority::Normal)],
+        );
+        let mut t = PieceTracker::new(&two_pieces);
+        let a = t.next_block(|i| i == 0, &[]).unwrap();
+        assert!(t.next_block(|i| i == 0, &[]).is_none(), "piece 1 is unstarted");
+        let b = t.next_block(|_| true, &[]).unwrap();
+        assert_eq!(b.piece_idx, 1);
+
+        // Everything in flight: another peer may duplicate, the holder may not.
+        let own = [BlockRequest { piece_idx: 0, offset: 0, length: 16384 }];
+        assert!(t.next_block(|i| i == 0, &own).is_none());
+        let dup = t.next_block(|i| i == 0, &[]).unwrap();
+        assert_eq!(dup.piece_idx, a.piece_idx);
+        assert!(t.next_block(|i| i == 0, &[]).is_some());
+        assert!(t.next_block(|i| i == 0, &[]).is_none(), "duplicate cap");
+
+        // The block only becomes missing once every requester released it.
+        for _ in 0..3 {
+            assert!(t.active_pieces[&0].blocks[0] != BlockReqState::Missing);
+            t.cancel_block(0, 0);
+        }
+        assert!(t.active_pieces[&0].blocks[0] == BlockReqState::Missing);
+    }
+
+    #[test]
+    fn duplicate_block_is_ignored() {
+        let meta = metadata(1, 16384, 100, vec![[0u8; 20]], vec![file(100, 0, FilePriority::Normal)]);
+        let mut t = PieceTracker::new(&meta);
+        let req = t.next_block(|_| true, &[]).unwrap();
+        assert!(t.is_block_needed(&req));
+        assert!(t.receive_block(0, 0, &[7u8; 100]));
+        assert!(!t.is_block_needed(&req));
+        assert!(!t.receive_block(0, 0, &[9u8; 100]), "only one peer completes the piece");
+        assert_eq!(t.take_piece_buffer(0).unwrap(), vec![7u8; 100]);
+    }
+
+    /// Minimal seed: handshakes, offers everything, unchokes. Answers requests
+    /// only when `serve` is set; signals `asked` on the first request.
+    async fn fake_seed(
+        serve: Option<Vec<u8>>,
+        num_pieces: usize,
+        piece_length: usize,
+        asked: Arc<tokio::sync::Notify>,
+    ) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut hs = [0u8; 68];
+            s.read_exact(&mut hs).await.unwrap();
+            s.write_all(&Handshake::new([0u8; 20], [1u8; 20]).serialize()).await.unwrap();
+            send_msg_raw(&mut s, &Message::Bitfield(vec![0xFF; num_pieces.div_ceil(8)]))
+                .await
+                .unwrap();
+            send_msg_raw(&mut s, &Message::Unchoke).await.unwrap();
+            let mut s = BufReader::new(s);
+            while let Ok(msg) = recv_msg(&mut s).await {
+                if let Message::Request { index, begin, length } = msg {
+                    asked.notify_one();
+                    if let Some(content) = &serve {
+                        let start = index as usize * piece_length + begin as usize;
+                        let data = content[start..start + length as usize].to_vec();
+                        if send_msg(&mut s, &Message::Piece { index, begin, data }).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        local
+    }
+
+    /// Regression: a peer that accepted requests and went silent used to hold
+    /// the last blocks while healthy seeds sat idle, so downloads hung at ~98%.
+    #[tokio::test]
+    async fn silent_peer_does_not_block_completion() {
+        const PIECE: usize = 32768;
+        const PIECES: usize = 8;
+        let content: Vec<u8> = (0..PIECE * PIECES).map(|i| (i % 251) as u8).collect();
+        let hashes = content.chunks(PIECE).map(|c| Sha1::digest(c).into()).collect();
+        let size = content.len() as u64;
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::broadcast::channel(64);
+        let session = Arc::new(TorrentSession::new(
+            "0".repeat(40),
+            [0u8; 20],
+            metadata(
+                PIECES,
+                PIECE as u64,
+                size,
+                hashes,
+                vec![file(size, PIECES - 1, FilePriority::Normal)],
+            ),
+            dir.path().to_path_buf(),
+            vec![],
+            [2u8; 20],
+            6881,
+            tx,
+            reqwest::Client::new(),
+            None,
+            false,
+            crate::download::Bandwidth::new(0, 0),
+        ));
+
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let silent = fake_seed(None, PIECES, PIECE, asked.clone()).await;
+        let healthy = fake_seed(Some(content), PIECES, PIECE, Arc::default()).await;
+
+        let s = session.clone();
+        let stuck = tokio::spawn(async move {
+            let delivered = AtomicBool::new(false);
+            let _ = s.run_peer(silent, &delivered).await;
+            delivered.into_inner()
+        });
+        // The silent peer must be holding blocks before the healthy one joins.
+        asked.notified().await;
+
+        let delivered = AtomicBool::new(false);
+        tokio::time::timeout(Duration::from_secs(20), session.run_peer(healthy, &delivered))
+            .await
+            .expect("download hung on blocks held by the silent peer")
+            .unwrap();
+
+        assert!(session.piece_tracker.lock().unwrap().is_complete());
+        assert!(delivered.into_inner());
+        assert!(!stuck.await.unwrap(), "silent peer is not credited with data");
     }
 }

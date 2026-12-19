@@ -4,7 +4,7 @@
 mod file_checker;
 pub mod hash_verifier;
 
-pub use file_checker::FileChecker;
+pub use file_checker::{FileChecker, ScanResult};
 pub use hash_verifier::HashVerifier;
 use serde::{Deserialize, Serialize};
 
