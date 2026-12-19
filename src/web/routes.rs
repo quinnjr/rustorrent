@@ -827,11 +827,18 @@ pub async fn pause_torrent(
     Ok(Json(serde_json::json!({"message": "Torrent paused"})))
 }
 
-/// Quick recheck torrent files (size-based only)
+/// Recheck a torrent's files against its piece hashes and apply the result:
+/// damaged or partial data goes back to the download queue.
 pub async fn recheck_torrent(
     State(state): State<AppState>,
     Path(hash): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // Bulk-restored torrents have no hashes in memory; without them the
+    // recheck can only compare sizes, which partial files pass.
+    if let Err(e) = state.download_manager.hydrate_metadata(&state.db, &hash).await {
+        tracing::warn!("Recheck of {hash} is size-only, no piece hashes: {e:#}");
+    }
+
     state
         .download_manager
         .recheck(&hash)
@@ -840,8 +847,13 @@ pub async fn recheck_torrent(
 
     // Persist state after recheck
     persist_torrent_state(&state, &hash).await;
-    // Register with seeding engine if now seeding
-    maybe_register_seeding(&state, &hash).await;
+    // Register with the seeding engine if now seeding; otherwise make sure it
+    // stops offering data that just failed the check.
+    if state.download_manager.seed_entry_for(&hash).await.is_some() {
+        maybe_register_seeding(&state, &hash).await;
+    } else {
+        state.seeding_engine.remove(&hash).await;
+    }
 
     Ok(Json(serde_json::json!({"message": "Recheck completed"})))
 }

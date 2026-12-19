@@ -15,7 +15,7 @@ use super::{DownloadConfig, DownloadEvent, DownloadStats, TrackerClient, info_ha
 use crate::config::{AppConfig, TorrentState};
 use crate::db::AppDatabase;
 use crate::scanner::hash_verifier::PieceVerification;
-use crate::scanner::{CompletionStatus, FileChecker, HashVerifier, ScanOptions};
+use crate::scanner::{CompletionStatus, FileChecker, HashVerifier, ScanOptions, ScanResult};
 use crate::torrent::piece::PieceManager;
 use crate::torrent::{FileInfo, FilePriority, ManagedTorrent, TorrentMetadata, TorrentStatus};
 
@@ -380,15 +380,20 @@ impl DownloadManager {
         let checker = self.file_checker.clone();
         let meta_c = metadata.clone();
         let sp_c = save_path.clone();
-        let scan_result = tokio::task::spawn_blocking(move || checker.scan(&meta_c, &sp_c))
-            .await
-            .expect("spawn_blocking panicked");
-        let already_complete = scan_result.should_skip_download();
+        // Files that are all there by size are used (or repaired) in place,
+        // even when some pieces turn out bad: downloading into staging would
+        // leave the damaged copy behind.
+        let (scan_result, use_save_path) = tokio::task::spawn_blocking(move || {
+            let full_size = checker.scan(&meta_c, &sp_c).should_skip_download();
+            (scan_verified(&checker, &meta_c, &sp_c), full_size)
+        })
+        .await
+        .expect("spawn_blocking panicked");
 
         // Decide where to actually download: incomplete dir or final path
         let incomplete_dir = self.incomplete_path.read().await.clone();
         let (active_path, final_path) = match incomplete_dir {
-            Some(inc) if !already_complete => {
+            Some(inc) if !use_save_path => {
                 if let Err(e) = std::fs::create_dir_all(&inc) {
                     tracing::warn!("Failed to create incomplete dir {}: {}", inc.display(), e);
                 }
@@ -432,7 +437,7 @@ impl DownloadManager {
                 let checker = self.file_checker.clone();
                 let meta_c = metadata.clone();
                 let ap_c = active_path.clone();
-                let inc_scan = tokio::task::spawn_blocking(move || checker.scan(&meta_c, &ap_c))
+                let inc_scan = tokio::task::spawn_blocking(move || scan_verified(&checker, &meta_c, &ap_c))
                     .await
                     .expect("spawn_blocking panicked");
                 match &inc_scan.status {
@@ -589,8 +594,6 @@ impl DownloadManager {
         // recovered magnet silently bypasses the configured incomplete
         // directory and downloads straight into the library.
         let is_completed = is_completed && !metadata.needs_metadata();
-
-        let final_save_path = state.save_path.clone();
 
         // If the torrent is NOT complete and an incomplete path is
         // configured, the active path should be the incomplete dir.
@@ -758,38 +761,30 @@ impl DownloadManager {
         // The download engine will do proper piece verification when
         // it actually starts a session for a queued torrent.
         //
-        // Skipped entirely for a metadata-less torrent: the probe ends in
-        // `mark_already_complete()`, which would undo the reroute above and
-        // re-mark the magnet as a 100% seed on every single restart.
-        //
-        // Also skipped for explicitly user-pinned states: a paused (or
-        // errored) torrent with complete files on disk must stay put —
-        // promoting it here would resurrect the pause as Seeding across
-        // the restart.
+        // Skipped for metadata-less torrents (nothing to verify against) and
+        // for explicitly user-pinned states (paused / errored).
         if dl_state != DownloadState::Seeding
             && !metadata_missing
             && !matches!(status, TorrentStatus::Paused | TorrentStatus::Error)
         {
-            // The names are untrusted; probe where the data would actually
-            // have been written (see `safe_name_path`).
-            let dir = final_save_path.join(safe_name_path(&metadata.name));
-            let single = final_save_path.join(safe_name_path(&torrent.name));
-            if dir.is_dir() || single.is_file() {
-                tracing::debug!(
-                    "Restored torrent {} found on disk — promoting to Seeding",
-                    info_hash,
-                );
-                torrent.save_path = final_save_path.clone();
-                // `mark_already_complete` stamps `completed_at` with "now";
-                // keep the persisted timestamp when the record already had
-                // one (e.g. a completed torrent restored as Paused/Error).
-                let persisted_completed_at = torrent.completed_at;
-                torrent.mark_already_complete();
-                if persisted_completed_at.is_some() {
-                    torrent.completed_at = persisted_completed_at;
+            // Presence is NOT completeness: pieces arrive out of order, so a
+            // partial file already has its full size. Data found at the
+            // destination (and none in staging) is resumed in place, and the
+            // engine hash-verifies it when the session starts — finished data
+            // then completes immediately, partial data keeps downloading.
+            if let Some(dest) = final_path.clone().filter(|d| *d != active_path) {
+                let present = |base: &Path| {
+                    files_present_at(base, &metadata.name) || files_present_at(base, &torrent.name)
+                };
+                if present(&dest) && !present(&active_path) {
+                    tracing::info!(
+                        "Restored torrent {} has data at its destination — resuming there",
+                        info_hash,
+                    );
+                    torrent.save_path = dest.clone();
+                    active_path = dest;
+                    final_path = None;
                 }
-                status = TorrentStatus::Seeding;
-                dl_state = DownloadState::Seeding;
             }
         }
 
@@ -1484,7 +1479,7 @@ impl DownloadManager {
         // mid-scan restores the pre-recheck state (see RecheckGuard).
         let _guard = guard;
 
-        // Quick file-presence + size scan off the runtime.
+        // File scan plus piece-hash verification, off the runtime.
         //
         // When metadata.files is empty (magnet-only imports that never
         // fetched the file list from peers), the scanner can't check
@@ -1495,7 +1490,7 @@ impl DownloadManager {
         let scan_metadata = metadata.clone();
         let scan_save_path = save_path.clone();
         let scan = tokio::task::spawn_blocking(move || {
-            checker.scan(&scan_metadata, &scan_save_path)
+            scan_verified(&checker, &scan_metadata, &scan_save_path)
         })
         .await;
 
@@ -3180,6 +3175,45 @@ fn safe_name_path(name: &str) -> PathBuf {
     }
 }
 
+/// Scan files on disk and, when they look complete by size, confirm it by
+/// hashing every piece. Size alone proves nothing: pieces are written out of
+/// order, so a partial download is already a full-length (sparse) file.
+///
+/// Without piece hashes (records stripped by a bulk restore) the size-based
+/// verdict stands; callers that can should `hydrate_metadata` first.
+fn scan_verified(checker: &FileChecker, metadata: &TorrentMetadata, base: &Path) -> ScanResult {
+    let mut result = checker.scan(metadata, base);
+    if !matches!(result.status, CompletionStatus::PresentUnverified)
+        || metadata.piece_hashes.is_empty()
+    {
+        return result;
+    }
+    let pieces = HashVerifier::new(metadata, base).verify_all();
+    let bad = pieces
+        .iter()
+        .filter(|p| matches!(p, PieceVerification::Invalid | PieceVerification::ReadError))
+        .count() as u64;
+    if bad > 0 {
+        tracing::warn!(
+            "{} at {} is incomplete: {}/{} pieces failed verification",
+            metadata.name,
+            base.display(),
+            bad,
+            pieces.len(),
+        );
+        result.bytes_present =
+            result.bytes_total.saturating_sub(bad.saturating_mul(metadata.piece_length));
+        let files = result.file_statuses.len();
+        result.status = CompletionStatus::Partial {
+            present: files,
+            total: files,
+            bytes_present: result.bytes_present,
+            bytes_total: result.bytes_total,
+        };
+    }
+    result
+}
+
 /// True iff the torrent's data is present at `save_path` — either as
 /// a `save_path/name` directory (multi-file) or as a `save_path/name`
 /// file (single-file). Conservative: empty in-memory file lists
@@ -3550,6 +3584,13 @@ mod tests {
                 },
             ],
             is_single_file: false,
+            // Contents the tests stage: a.bin = 0xab.., b.bin = 0xcd..
+            piece_hashes: Arc::new(
+                [0xabu8, 0xcd]
+                    .iter()
+                    .map(|b| <sha1::Sha1 as sha1::Digest>::digest(vec![*b; 4096]).into())
+                    .collect(),
+            ),
             ..test_metadata(info_hash)
         }
     }
@@ -5926,5 +5967,138 @@ mod tests {
         let task = tasks.get("ee01").unwrap();
         assert_eq!(task.torrent.save_path, library);
         assert!(task.final_save_path.is_none());
+    }
+
+    /// Single-file, two-piece torrent with real hashes, plus its content.
+    fn hashed_torrent(info_hash: &str) -> (TorrentMetadata, Vec<u8>) {
+        use sha1::{Digest, Sha1};
+        let content: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        let mut meta = test_metadata(info_hash);
+        meta.total_size = 8192;
+        meta.num_pieces = 2;
+        meta.piece_hashes =
+            Arc::new(content.chunks(4096).map(|c| Sha1::digest(c).into()).collect());
+        meta.files[0].path = PathBuf::from("Test Torrent");
+        meta.files[0].size = 8192;
+        meta.files[0].end_piece = 1;
+        (meta, content)
+    }
+
+    /// Full length but only the last piece written — how partial downloads
+    /// look on disk when pieces arrive out of order.
+    fn holed(content: &[u8]) -> Vec<u8> {
+        let mut partial = vec![0u8; content.len()];
+        partial[4096..].copy_from_slice(&content[4096..]);
+        partial
+    }
+
+    fn unfinished_state(
+        metadata: TorrentMetadata,
+        save_path: &Path,
+        final_save_path: Option<PathBuf>,
+    ) -> TorrentState {
+        TorrentState {
+            name: "Test Torrent".to_string(),
+            completed: false,
+            downloaded: 4096,
+            metadata: Some(metadata.clone()),
+            status: Some("Downloading".to_string()),
+            progress: Some(0.5),
+            completed_at: None,
+            final_save_path,
+            ..bogus_complete_magnet_state(&metadata.info_hash, save_path)
+        }
+    }
+
+    /// Regression: the staging dir itself was probed for the file name, so
+    /// every restart declared in-progress downloads complete and moved the
+    /// partial files into the library.
+    #[tokio::test]
+    async fn restoring_a_partial_download_in_staging_keeps_downloading() {
+        let root = tempfile::tempdir().unwrap();
+        let (staging, library) = (root.path().join("incomplete"), root.path().join("library"));
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        let (meta, content) = hashed_torrent("rs01");
+        std::fs::write(staging.join("Test Torrent"), holed(&content)).unwrap();
+
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.set_incomplete_path(Some(staging.clone())).await;
+        mgr.restore_torrent(&unfinished_state(meta, &staging, Some(library.clone())))
+            .await
+            .unwrap();
+        mgr.retry_pending_moves().await;
+
+        let tasks = mgr.tasks.read().await;
+        let task = &tasks["rs01"];
+        assert_eq!(task.state, DownloadState::Downloading);
+        assert_eq!(task.torrent.progress, 0.5);
+        assert_eq!(task.torrent.save_path, staging);
+        assert_eq!(task.final_save_path.as_ref(), Some(&library));
+        assert!(staging.join("Test Torrent").is_file());
+        assert!(!library.join("Test Torrent").exists(), "partial data must not be moved");
+    }
+
+    #[tokio::test]
+    async fn restoring_with_data_only_at_the_destination_resumes_there() {
+        let root = tempfile::tempdir().unwrap();
+        let (staging, library) = (root.path().join("incomplete"), root.path().join("library"));
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        let (meta, content) = hashed_torrent("rs02");
+        std::fs::write(library.join("Test Torrent"), holed(&content)).unwrap();
+
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.set_incomplete_path(Some(staging)).await;
+        // Legacy shape: `save_path` is the destination, nothing pending.
+        mgr.restore_torrent(&unfinished_state(meta, &library, None)).await.unwrap();
+
+        let tasks = mgr.tasks.read().await;
+        let task = &tasks["rs02"];
+        assert_eq!(task.state, DownloadState::Downloading, "unverified data is not seeded");
+        assert_eq!(task.torrent.save_path, library);
+        assert_eq!(task.final_save_path, None);
+    }
+
+    #[tokio::test]
+    async fn recheck_requeues_full_size_files_with_bad_pieces() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Test Torrent");
+        let (meta, content) = hashed_torrent("rs03");
+        std::fs::write(&path, &content).unwrap();
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.add_torrent(meta, dir.path().to_path_buf(), "test".into(), None).await.unwrap();
+        assert_eq!(mgr.tasks.read().await["rs03"].state, DownloadState::Seeding);
+
+        std::fs::write(&path, holed(&content)).unwrap();
+        mgr.recheck("rs03").await.unwrap();
+        {
+            let tasks = mgr.tasks.read().await;
+            assert_eq!(tasks["rs03"].state, DownloadState::Queued);
+            assert_eq!(tasks["rs03"].torrent.progress, 0.5);
+            assert_eq!(tasks["rs03"].torrent.save_path, dir.path());
+        }
+
+        std::fs::write(&path, &content).unwrap();
+        mgr.recheck("rs03").await.unwrap();
+        assert_eq!(mgr.tasks.read().await["rs03"].state, DownloadState::Seeding);
+    }
+
+    #[tokio::test]
+    async fn adding_over_a_damaged_file_repairs_it_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        let (staging, library) = (root.path().join("incomplete"), root.path().join("library"));
+        std::fs::create_dir_all(&library).unwrap();
+        let (meta, content) = hashed_torrent("rs04");
+        std::fs::write(library.join("Test Torrent"), holed(&content)).unwrap();
+
+        let mgr = DownloadManager::new(DownloadConfig::default());
+        mgr.set_incomplete_path(Some(staging)).await;
+        mgr.add_torrent(meta, library.clone(), "test".into(), None).await.unwrap();
+
+        let tasks = mgr.tasks.read().await;
+        assert_ne!(tasks["rs04"].state, DownloadState::Seeding);
+        assert_eq!(tasks["rs04"].torrent.save_path, library);
+        assert_eq!(tasks["rs04"].final_save_path, None);
     }
 }
