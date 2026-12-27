@@ -21,7 +21,7 @@ Rustorrent is designed to run as a background service on a NAS or home server, e
 
 ## Building
 
-Requires **Rust 1.85+** (edition 2024) and **pnpm** for the frontend.
+Requires **Rust 1.88+** (edition 2024) and **pnpm** for the frontend.
 
 ```bash
 # Build the frontend first
@@ -178,7 +178,7 @@ The systemd unit runs as a dedicated `rustorrent` user with hardened sandboxing,
 ### Docker (manual)
 
 ```dockerfile
-FROM rust:1.85 AS build
+FROM rust:1.88 AS build
 WORKDIR /src
 COPY . .
 RUN npm install -g pnpm && cd frontend && pnpm install && pnpm build && cd ..

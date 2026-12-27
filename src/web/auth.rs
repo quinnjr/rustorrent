@@ -64,8 +64,10 @@ impl AuthState {
             let secret = load_or_create_secret(&secret_path);
             Arc::new(AuthInner {
                 password: pw,
-                encoding_key: EncodingKey::from_secret(&secret),
-                decoding_key: DecodingKey::from_secret(&secret),
+                encoding_key: EncodingKey::from_secret(&secret)
+                    .expect("the JWT secret holds at least 32 bytes"),
+                decoding_key: DecodingKey::from_secret(&secret)
+                    .expect("the JWT secret holds at least 32 bytes"),
             })
         });
         Self { inner }
